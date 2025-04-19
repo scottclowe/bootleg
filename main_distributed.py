@@ -78,11 +78,11 @@ def launch():
         slurm_max_num_timeout=20)
     executor.update_parameters(
         slurm_partition=args.partition,
-        slurm_mem_per_gpu='55G',
+        slurm_mem_per_gpu='40G',
         timeout_min=args.time,
         nodes=args.nodes,
         tasks_per_node=args.tasks_per_node,
-        cpus_per_task=10,
+        cpus_per_task=8,
         gpus_per_node=args.tasks_per_node)
 
     config_fnames = [args.fname]
