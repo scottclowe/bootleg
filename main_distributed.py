@@ -43,6 +43,15 @@ parser.add_argument(
 parser.add_argument(
     '--time', type=int, default=4300,
     help='time in minutes to run job')
+parser.add_argument(
+    '--mem-per-gpu', type=str, default='40G',
+    help='memory per gpu to request for job')
+parser.add_argument(
+    '--cpus-per-task', type=int, default=8,
+    help='num. cpus to request for each task')
+parser.add_argument(
+    '--qos', type=str,
+    help='quality of service to request for job')
 
 
 class Trainer:
@@ -78,12 +87,14 @@ def launch():
         slurm_max_num_timeout=20)
     executor.update_parameters(
         slurm_partition=args.partition,
-        slurm_mem_per_gpu='40G',
+        slurm_mem_per_gpu=args.mem_per_gpu,
         timeout_min=args.time,
         nodes=args.nodes,
         tasks_per_node=args.tasks_per_node,
-        cpus_per_task=8,
-        gpus_per_node=args.tasks_per_node)
+        cpus_per_task=args.cpus_per_task,
+        gpus_per_node=args.tasks_per_node,
+        slurm_qos=args.qos,
+    )
 
     config_fnames = [args.fname]
 
