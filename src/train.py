@@ -78,6 +78,8 @@ def main(args, resume_preempt=False):
     copy_data = args['meta']['copy_data']
     pred_depth = args['meta']['pred_depth']
     pred_emb_dim = args['meta']['pred_emb_dim']
+    num_register_tokens = args['meta'].get('num_register_tokens', 0)
+    pred_register_tokens = args['meta'].get('pred_register_tokens', num_register_tokens)
     if not torch.cuda.is_available():
         device = torch.device('cpu')
     else:
@@ -166,7 +168,10 @@ def main(args, resume_preempt=False):
         crop_size=crop_size,
         pred_depth=pred_depth,
         pred_emb_dim=pred_emb_dim,
-        model_name=model_name)
+        model_name=model_name,
+        num_register_tokens=num_register_tokens,
+        pred_register_tokens=pred_register_tokens,
+    )
     target_encoder = copy.deepcopy(encoder)
 
     # -- make data transforms

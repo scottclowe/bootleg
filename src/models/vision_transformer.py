@@ -234,6 +234,7 @@ class VisionTransformerPredictor(nn.Module):
         drop_path_rate=0.0,
         norm_layer=nn.LayerNorm,
         init_std=0.02,
+        num_register_tokens=0,
         **kwargs
     ):
         super().__init__()
@@ -260,6 +261,15 @@ class VisionTransformerPredictor(nn.Module):
         trunc_normal_(self.mask_token, std=self.init_std)
         self.apply(self._init_weights)
         self.fix_init_weight()
+        # --
+        # See "Vision Transformers Need Registers" (2023). https://arxiv.org/abs/2309.16588
+        assert num_register_tokens >= 0
+        self.num_register_tokens = num_register_tokens
+        if num_register_tokens:
+            self.register_tokens = nn.Parameter(torch.zeros(1, num_register_tokens, predictor_embed_dim))
+            nn.init.normal_(self.register_tokens, std=1e-6)
+        else:
+            self.register_tokens = None
 
     def fix_init_weight(self):
         def rescale(param, layer_id):
@@ -314,10 +324,18 @@ class VisionTransformerPredictor(nn.Module):
         x = x.repeat(len(masks), 1, 1)
         x = torch.cat([x, pred_tokens], dim=1)
 
+        # -- add register tokens
+        if self.register_tokens is not None:
+            x = torch.cat((x, self.register_tokens.expand(x.shape[0], -1, -1)), dim=1)
+
         # -- fwd prop
         for blk in self.predictor_blocks:
             x = blk(x)
         x = self.predictor_norm(x)
+
+        # -- remove register tokens
+        if self.register_tokens is not None:
+            x = x[:, :-self.register_tokens.shape[1]]
 
         # -- return preds for mask tokens
         x = x[:, N_ctxt:]
@@ -346,6 +364,7 @@ class VisionTransformer(nn.Module):
         drop_path_rate=0.0,
         norm_layer=nn.LayerNorm,
         init_std=0.02,
+        num_register_tokens=0,
         **kwargs
     ):
         super().__init__()
@@ -376,6 +395,15 @@ class VisionTransformer(nn.Module):
         self.init_std = init_std
         self.apply(self._init_weights)
         self.fix_init_weight()
+        # --
+        # See "Vision Transformers Need Registers" (2023). https://arxiv.org/abs/2309.16588
+        assert num_register_tokens >= 0
+        self.num_register_tokens = num_register_tokens
+        if num_register_tokens:
+            self.register_tokens = nn.Parameter(torch.zeros(1, num_register_tokens, embed_dim))
+            nn.init.normal_(self.register_tokens, std=1e-6)
+        else:
+            self.register_tokens = None
 
     def fix_init_weight(self):
         def rescale(param, layer_id):
@@ -415,12 +443,20 @@ class VisionTransformer(nn.Module):
         if masks is not None:
             x = apply_masks(x, masks)
 
+        # -- add register tokens
+        if self.register_tokens is not None:
+            x = torch.cat((x, self.register_tokens.expand(x.shape[0], -1, -1)), dim=1)
+
         # -- fwd prop
         for i, blk in enumerate(self.blocks):
             x = blk(x)
 
         if self.norm is not None:
             x = self.norm(x)
+
+        # -- remove register tokens
+        if self.register_tokens is not None:
+            x = x[:, :-self.register_tokens.shape[1]]
 
         return x
 
