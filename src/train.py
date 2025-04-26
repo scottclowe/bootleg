@@ -172,8 +172,8 @@ def main(args, resume_preempt=False):
 
         wandb_run_name = os.path.basename(folder.strip("/"))
         wandb_run_id = os.environ.get("SLURM_JOB_ID", None)
-        if wandb_run_id is not None:
-            wandb_run_id = os.environ.get("SLURM_CLUSTER_NAME", "") + wandb_run_id
+        if wandb_run_id is not None and os.environ.get("SLURM_CLUSTER_NAME", "") != "":
+            wandb_run_id = os.environ["SLURM_CLUSTER_NAME"] + "." + wandb_run_id
         wandb.init(
             project="xjepa",
             name=wandb_run_name,
@@ -298,6 +298,9 @@ def main(args, resume_preempt=False):
 
     # -- TRAINING LOOP
     for epoch in range(start_epoch, num_epochs):
+        # Initialize epoch timer
+        t_start_epoch = time.time()
+
         logger.info('Epoch %d' % (epoch + 1))
 
         # -- update distributed-data-loader epoch
@@ -391,9 +394,9 @@ def main(args, resume_preempt=False):
             time_meter.update(etime)
 
             # -- Logging
-            def log_stats():
+            def log_stats(force=False):
                 csv_logger.log(epoch + 1, itr, loss, maskA_meter.val, maskB_meter.val, etime)
-                if (itr % log_freq == 0) or np.isnan(loss) or np.isinf(loss):
+                if force or (itr % log_freq == 0) or np.isnan(loss) or np.isinf(loss):
                     logger.info('[%d/%d, %5d/%5d] loss: %.3f '
                                 'masks: %.1f %.1f '
                                 '[wd: %.2e] [lr: %.2e] '
@@ -433,18 +436,17 @@ def main(args, resume_preempt=False):
                             "Pretraining/stepwise/lr": _new_lr,
                             "Pretraining/stepwise/wd": _new_wd,
                             "Pretraining/stepwise/loss": loss,
+                            "Pretraining/stepwise/mask_enc_len": maskA_meter.val,
+                            "Pretraining/stepwise/mask_pred_len": maskB_meter.val,
+                            "Pretraining/stepwise/duration/dataloader": etime_data,
+                            "Pretraining/stepwise/duration/model": etime / 1000,
+                            "Pretraining/stepwise/duration/overall": time.time() - t_end_batch,
                         }
                         if grad_stats is not None:
                             log_dict["Pretraining/stepwise/grad_stats/first_layer"] = grad_stats.first_layer
                             log_dict["Pretraining/stepwise/grad_stats/last_layer"] = grad_stats.last_layer
                             log_dict["Pretraining/stepwise/grad_stats/min"] = grad_stats.min
                             log_dict["Pretraining/stepwise/grad_stats/max"] = grad_stats.max
-                        log_dict["Pretraining/stepwise/mask_enc_len"] = maskA_meter.val
-                        log_dict["Pretraining/stepwise/mask_pred_len"] = maskB_meter.val
-                        # Record how long it took to do each step in the pipeline
-                        log_dict["Pretraining/stepwise/duration/dataloader"] = etime_data
-                        log_dict["Pretraining/stepwise/duration/model"] = etime / 1000
-                        log_dict["Pretraining/stepwise/duration/overall"] = time.time() - t_end_batch
                         # Send to wandb
                         wandb.log(log_dict, step=total_batches)
 
@@ -459,6 +461,31 @@ def main(args, resume_preempt=False):
         logger.info('avg. loss %.3f' % loss_meter.avg)
         save_checkpoint(epoch+1)
 
+        # -- Log end-of-epoch stats
+        log_stats(force=True)
+
+        if use_wandb:
+            # Throughput is the number of samples processed per second
+            batch_size_all = len(imgs) * world_size
+            throughput = batch_size_all * ipe / (time.time() - t_start_epoch)
+            total_batches = epoch * ipe + itr + 1
+            n_samples_seen = total_batches * batch_size_all
+            # Record the stats
+            log_dict = {
+                "Pretraining/stepwise/epoch": epoch,
+                "Pretraining/stepwise/epoch_progress": epoch + 1,
+                "Pretraining/stepwise/n_samples_seen": n_samples_seen,
+                "Pretraining/epochwise/epoch": epoch,
+                "Pretraining/epochwise/n_samples_seen": n_samples_seen,
+                "Pretraining/epochwise/throughput": throughput,
+                "Pretraining/epochwise/loss": loss_meter.avg,
+                "Pretraining/epochwise/mask_enc_len": maskA_meter.avg,
+                "Pretraining/epochwise/mask_pred_len": maskB_meter.avg,
+                "Pretraining/epochwise/duration/model": time_meter.avg / 1000,
+                "Pretraining/epochwise/duration/overall": time.time() - t_start_epoch,
+            }
+            # Send to wandb
+            wandb.log(log_dict, step=total_batches)
 
 if __name__ == "__main__":
     main()
