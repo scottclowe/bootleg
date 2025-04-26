@@ -29,7 +29,9 @@ class MaskCollator(object):
         nenc=1,
         npred=2,
         min_keep=4,
-        allow_overlap=False
+        allow_overlap=False,
+        debias_truncation_enc=0,
+        debias_truncation_pred=0,
     ):
         super(MaskCollator, self).__init__()
         if not isinstance(input_size, tuple):
@@ -42,6 +44,8 @@ class MaskCollator(object):
         self.nenc = nenc
         self.npred = npred
         self.min_keep = min_keep  # minimum number of patches to keep
+        self.debias_truncation_enc = debias_truncation_enc  # shuffle masks before truncating
+        self.debias_truncation_pred = debias_truncation_pred  # shuffle masks before truncating
         self.allow_overlap = allow_overlap  # whether to allow overlap b/w enc and pred masks
         self._itr_counter = Value('i', -1)  # collator is shared across worker processes
 
@@ -161,10 +165,40 @@ class MaskCollator(object):
                 min_keep_enc = min(min_keep_enc, len(mask))
             collated_masks_enc.append(masks_e)
 
+        if self.debias_truncation_pred >= 2:
+            # Shuffle masks before truncating, so we will drop random tokens within the mask
+            collated_masks_pred = [
+                [cm[torch.randperm(len(cm), generator=g)] for cm in cm_list]
+                for cm_list in collated_masks_pred
+            ]
+        elif self.debias_truncation_pred > 0:
+            # Reflect masks before truncating, so we will drop a contiguous region from either the start or end
+            collated_masks_pred = [
+                [cm.flip(0) if torch.rand(1, generator=g) > 0.5 else cm for cm in cm_list]
+                for cm_list in collated_masks_pred
+            ]
         collated_masks_pred = [[cm[:min_keep_pred] for cm in cm_list] for cm_list in collated_masks_pred]
+        if self.debias_truncation_pred > 0:
+            # Sort mask indices (shouldn't make an impact, but just in case)
+            collated_masks_pred = [[cm.sort().values for cm in cm_list] for cm_list in collated_masks_pred]
         collated_masks_pred = torch.utils.data.default_collate(collated_masks_pred)
         # --
+        if self.debias_truncation_enc >= 2:
+            # Shuffle masks before truncating, so we will drop random tokens within the mask
+            collated_masks_enc = [
+                [cm[torch.randperm(len(cm), generator=g)] for cm in cm_list]
+                for cm_list in collated_masks_enc
+            ]
+        elif self.debias_truncation_enc > 0:
+            # Reflect masks before truncating, so we will drop a contiguous region from either the start or end
+            collated_masks_enc = [
+                [cm.flip(0) if torch.rand(1, generator=g) > 0.5 else cm for cm in cm_list]
+                for cm_list in collated_masks_enc
+            ]
         collated_masks_enc = [[cm[:min_keep_enc] for cm in cm_list] for cm_list in collated_masks_enc]
+        if self.debias_truncation_enc > 0:
+            # Sort mask indices (shouldn't make an impact, but just in case)
+            collated_masks_enc = [[cm.sort().values for cm in cm_list] for cm_list in collated_masks_enc]
         collated_masks_enc = torch.utils.data.default_collate(collated_masks_enc)
 
         return collated_batch, collated_masks_enc, collated_masks_pred
