@@ -6,6 +6,7 @@
 #
 
 import os
+import time
 
 # -- FOR DISTRIBUTED TRAINING ENSURE ONLY 1 DEVICE VISIBLE PER PROCESS
 try:
@@ -126,6 +127,7 @@ def main(args, resume_preempt=False):
     # -- LOGGING
     folder = args['logging']['folder']
     tag = args['logging']['write_tag']
+    use_wandb = args['logging'].get('use_wandb', False)
 
     os.makedirs(folder, exist_ok=True)
     dump = os.path.join(folder, 'params-ijepa.yaml')
@@ -143,6 +145,7 @@ def main(args, resume_preempt=False):
     logger.info(f'Initialized (rank/world-size) {rank}/{world_size}')
     if rank > 0:
         logger.setLevel(logging.ERROR)
+        use_wandb = False
 
     # -- log/checkpointing paths
     log_file = os.path.join(folder, f'{tag}_r{rank}.csv')
@@ -160,6 +163,25 @@ def main(args, resume_preempt=False):
                            ('%.5f', 'mask-A'),
                            ('%.5f', 'mask-B'),
                            ('%d', 'time (ms)'))
+
+    # -- make wandb logger
+    if use_wandb:
+        import wandb
+
+        wandb_run_name = os.path.basename(folder.strip("/"))
+        wandb_run_id = os.environ.get("SLURM_JOB_ID", None)
+        if wandb_run_id is not None:
+            wandb_run_id = os.environ.get("SLURM_CLUSTER_NAME", "") + wandb_run_id
+        wandb.init(
+            project="xjepa",
+            name=wandb_run_name,
+            id=wandb_run_id,
+            config=args,
+            dir=folder,
+            job_type="pretrain",
+            tags=["pretrain"],
+            resume="allow",
+        )
 
     # -- init model
     encoder, predictor = init_model(
@@ -281,6 +303,9 @@ def main(args, resume_preempt=False):
         maskB_meter = AverageMeter()
         time_meter = AverageMeter()
 
+        # Initialize batch timer
+        t_end_batch = time.time()
+
         for itr, (udata, masks_enc, masks_pred) in enumerate(unsupervised_loader):
 
             def load_imgs():
@@ -292,6 +317,9 @@ def main(args, resume_preempt=False):
             imgs, masks_enc, masks_pred = load_imgs()
             maskA_meter.update(len(masks_enc[0][0]))
             maskB_meter.update(len(masks_pred[0][0]))
+
+            # Measure time taken to load the batch
+            etime_data = time.time() - t_end_batch
 
             def train_step():
                 _new_lr = scheduler.step()
@@ -372,9 +400,44 @@ def main(args, resume_preempt=False):
                                        grad_stats.min,
                                        grad_stats.max))
 
+                    if use_wandb:
+                        # Epoch progress interpolates smoothly between epochs
+                        epoch_progress = epoch + (itr + 1) / ipe
+                        # Throughput is the number of samples processed per second
+                        batch_size_all = len(imgs) * world_size
+                        throughput = batch_size_all / (time.time() - t_end_batch)
+                        total_batches = epoch * ipe + itr + 1
+                        n_samples_seen = total_batches * batch_size_all
+                        # Record the stats
+                        log_dict = {
+                            "Pretraining/stepwise/epoch": epoch,
+                            "Pretraining/stepwise/epoch_progress": epoch_progress,
+                            "Pretraining/stepwise/n_samples_seen": n_samples_seen,
+                            "Pretraining/stepwise/throughput": throughput,
+                            "Pretraining/stepwise/lr": _new_lr,
+                            "Pretraining/stepwise/wd": _new_wd,
+                            "Pretraining/stepwise/loss": loss,
+                        }
+                        if grad_stats is not None:
+                            log_dict["Pretraining/stepwise/grad_stats/first_layer"] = grad_stats.first_layer
+                            log_dict["Pretraining/stepwise/grad_stats/last_layer"] = grad_stats.last_layer
+                            log_dict["Pretraining/stepwise/grad_stats/min"] = grad_stats.min
+                            log_dict["Pretraining/stepwise/grad_stats/max"] = grad_stats.max
+                        log_dict["Pretraining/stepwise/mask_enc_len"] = maskA_meter.val
+                        log_dict["Pretraining/stepwise/mask_pred_len"] = maskB_meter.val
+                        # Record how long it took to do each step in the pipeline
+                        log_dict["Pretraining/stepwise/duration/dataloader"] = etime_data
+                        log_dict["Pretraining/stepwise/duration/model"] = etime / 1000
+                        log_dict["Pretraining/stepwise/duration/overall"] = time.time() - t_end_batch
+                        # Send to wandb
+                        wandb.log(log_dict, step=total_batches)
+
             log_stats()
 
             assert not np.isnan(loss), 'loss is nan'
+
+            # Record the time when we finished this batch
+            t_end_batch = time.time()
 
         # -- Save Checkpoint after every epoch
         logger.info('avg. loss %.3f' % loss_meter.avg)
