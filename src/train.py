@@ -318,6 +318,9 @@ def main(args, resume_preempt=False):
             maskA_meter.update(len(masks_enc[0][0]))
             maskB_meter.update(len(masks_pred[0][0]))
 
+            if itr == 0:
+                logger.info(f"imgs input shape...........: {imgs.shape}")
+
             # Measure time taken to load the batch
             etime_data = time.time() - t_end_batch
 
@@ -331,14 +334,22 @@ def main(args, resume_preempt=False):
                         h = target_encoder(imgs)
                         h = F.layer_norm(h, (h.size(-1),))  # normalize over feature-dim
                         B = len(h)
+                        if itr == 0:
+                            logger.info(f"target encoder output shape: {h.shape}")
                         # -- create targets (masked regions of h)
                         h = apply_masks(h, masks_pred)
                         h = repeat_interleave_batch(h, B, repeat=len(masks_enc))
+                        if itr == 0:
+                            logger.info(f"target encoder reshaped....: {h.shape}")
                         return h
 
                 def forward_context():
                     z = encoder(imgs, masks_enc)
+                    if itr == 0:
+                        logger.info(f"encoder output shape.......: {z.shape}")
                     z = predictor(z, masks_enc, masks_pred)
+                    if itr == 0:
+                        logger.info(f"predictor output shape.....: {z.shape}")
                     return z
 
                 def loss_fn(z, h):
@@ -378,12 +389,12 @@ def main(args, resume_preempt=False):
             def log_stats():
                 csv_logger.log(epoch + 1, itr, loss, maskA_meter.val, maskB_meter.val, etime)
                 if (itr % log_freq == 0) or np.isnan(loss) or np.isinf(loss):
-                    logger.info('[%d, %5d] loss: %.3f '
+                    logger.info('[%d/%d, %5d/%5d] loss: %.3f '
                                 'masks: %.1f %.1f '
                                 '[wd: %.2e] [lr: %.2e] '
                                 '[mem: %.2e] '
                                 '(%.1f ms)'
-                                % (epoch + 1, itr,
+                                % (epoch + 1, num_epochs, itr, len(unsupervised_loader),
                                    loss_meter.avg,
                                    maskA_meter.avg,
                                    maskB_meter.avg,
@@ -393,8 +404,8 @@ def main(args, resume_preempt=False):
                                    time_meter.avg))
 
                     if grad_stats is not None:
-                        logger.info('[%d, %5d] grad_stats: [%.2e %.2e] (%.2e, %.2e)'
-                                    % (epoch + 1, itr,
+                        logger.info('[%d/%d, %5d/%5d] grad_stats: [%.2e %.2e] (%.2e, %.2e)'
+                                    % (epoch + 1, num_epochs, itr, len(unsupervised_loader),
                                        grad_stats.first_layer,
                                        grad_stats.last_layer,
                                        grad_stats.min,
