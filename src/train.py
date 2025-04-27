@@ -156,6 +156,18 @@ def main(args, resume_preempt=False):
     load_path = None
     if load_model:
         load_path = os.path.join(folder, r_file) if r_file is not None else latest_path
+        if os.path.exists(load_path):
+            if r_file is not None:
+                logger.info(f'Will load checkpoint from {load_path}')
+            else:
+                logger.info(f'Will load latest checkpoint from {load_path}')
+            pass
+        elif os.path.exists(load_model):
+            load_path = load_model
+            logger.info(f'Loading initial checkpoint from {load_path}')
+        else:
+            logger.info(f'Checkpoint not found at {load_path}')
+            load_model = False
 
     # -- make csv_logger
     csv_logger = CSVLogger(log_file,

@@ -55,6 +55,9 @@ parser.add_argument(
 parser.add_argument(
     '--exclude', type=str,
     help='Explicitly exclude certain nodes from the resources granted to the job.')
+parser.add_argument(
+    '--resume-from', type=str,
+    help='path to checkpoint to resume from')
 
 
 class Trainer:
@@ -105,7 +108,7 @@ def launch():
     jobs, trainers = [], []
     with executor.batch():
         for cf in config_fnames:
-            fb_trainer = Trainer(cf)
+            fb_trainer = Trainer(cf, args.resume_from)
             job = executor.submit(fb_trainer,)
             trainers.append(fb_trainer)
             jobs.append(job)
