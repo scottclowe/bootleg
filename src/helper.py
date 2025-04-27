@@ -32,6 +32,7 @@ def load_checkpoint(
     try:
         checkpoint = torch.load(r_path, map_location=torch.device('cpu'))
         epoch = checkpoint['epoch']
+        run_id = checkpoint.get('run_id', None)
 
         # -- loading encoder
         pretrained_dict = checkpoint['encoder']
@@ -62,7 +63,7 @@ def load_checkpoint(
         logger.info(f'Encountered exception when loading checkpoint {e}')
         epoch = 0
 
-    return encoder, predictor, target_encoder, opt, scaler, epoch
+    return encoder, predictor, target_encoder, opt, scaler, epoch, run_id
 
 
 def init_model(

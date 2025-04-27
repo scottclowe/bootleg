@@ -166,25 +166,6 @@ def main(args, resume_preempt=False):
                            ('%.5f', 'mask-B'),
                            ('%d', 'time (ms)'))
 
-    # -- make wandb logger
-    if use_wandb:
-        import wandb
-
-        wandb_run_name = os.path.basename(folder.strip("/"))
-        wandb_run_id = os.environ.get("SLURM_JOB_ID", None)
-        if wandb_run_id is not None and os.environ.get("SLURM_CLUSTER_NAME", "") != "":
-            wandb_run_id = os.environ["SLURM_CLUSTER_NAME"] + "." + wandb_run_id
-        wandb.init(
-            project="xjepa",
-            name=wandb_run_name,
-            id=wandb_run_id,
-            config=args,
-            dir=folder,
-            job_type="pretrain",
-            tags=["pretrain"],
-            resume="allow",
-        )
-
     # -- init model
     encoder, predictor = init_model(
         device=device,
@@ -262,9 +243,10 @@ def main(args, resume_preempt=False):
                           for i in range(int(ipe*num_epochs*ipe_scale)+1))
 
     start_epoch = 0
+    wandb_run_id = None
     # -- load training checkpoint
     if load_model:
-        encoder, predictor, target_encoder, optimizer, scaler, start_epoch = load_checkpoint(
+        encoder, predictor, target_encoder, optimizer, scaler, start_epoch, wandb_run_id = load_checkpoint(
             device=device,
             r_path=load_path,
             encoder=encoder,
@@ -278,6 +260,26 @@ def main(args, resume_preempt=False):
             next(momentum_scheduler)
             mask_collator.step()
 
+    # -- make wandb logger
+    if use_wandb:
+        import wandb
+
+        wandb_run_name = os.path.basename(folder.strip("/"))
+        if wandb_run_id is None:
+            wandb_run_id = os.environ.get("SLURM_JOB_ID", None)
+            if wandb_run_id is not None and os.environ.get("SLURM_CLUSTER_NAME", "") != "":
+                wandb_run_id = os.environ["SLURM_CLUSTER_NAME"] + "." + wandb_run_id
+        wandb.init(
+            project="xjepa",
+            name=wandb_run_name,
+            id=wandb_run_id,
+            config=args,
+            dir=folder,
+            job_type="pretrain",
+            tags=["pretrain"],
+            resume="allow",
+        )
+
     def save_checkpoint(epoch):
         save_dict = {
             'encoder': encoder.state_dict(),
@@ -289,7 +291,8 @@ def main(args, resume_preempt=False):
             'loss': loss_meter.avg,
             'batch_size': batch_size,
             'world_size': world_size,
-            'lr': lr
+            'lr': lr,
+            'run_id': wandb_run_id,
         }
         if rank == 0:
             torch.save(save_dict, latest_path)
