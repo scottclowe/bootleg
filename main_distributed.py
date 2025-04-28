@@ -93,7 +93,8 @@ class Trainer:
 def launch():
     executor = submitit.AutoExecutor(
         folder=os.path.join(args.folder, 'job_%j'),
-        slurm_max_num_timeout=20)
+        slurm_max_num_timeout=200,
+    )
     executor.update_parameters(
         slurm_partition=args.partition,
         slurm_mem_per_gpu=args.mem_per_gpu,
