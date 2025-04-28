@@ -162,7 +162,7 @@ def main(args, resume_preempt=False):
             else:
                 logger.info(f'Will load latest checkpoint from {load_path}')
             pass
-        elif os.path.exists(load_model):
+        elif os.path.exists(load_model) and str(load_model) != "True":
             load_path = load_model
             logger.info(f'Loading initial checkpoint from {load_path}')
         else:
