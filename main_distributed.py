@@ -74,7 +74,7 @@ class Trainer:
         # -- load script params
         params = None
         with open(fname, 'r') as y_file:
-            params = yaml.load(y_file, Loader=yaml.FullLoader)
+            self.params = params = yaml.load(y_file, Loader=yaml.FullLoader)
             logger.info('loaded params...')
             pp = pprint.PrettyPrinter(indent=4)
             pp.pprint(params)
@@ -83,6 +83,9 @@ class Trainer:
         app_main(args=params, resume_preempt=resume_preempt)
 
     def checkpoint(self):
+        if hasattr(self, "params") and self.params['logging'].get('use_wandb', False):
+            import wandb
+            wandb.mark_preempting()
         fb_trainer = Trainer(self.fname, True)
         return submitit.helpers.DelayedSubmission(fb_trainer,)
 
