@@ -75,7 +75,7 @@ class MaskCollator(object):
 
         return (h, w)
 
-    def _sample_block_mask(self, b_size, acceptable_regions=None):
+    def _sample_block_mask(self, b_size, acceptable_regions=None, generator=None):
         h, w = b_size
 
         def constrain_mask(mask, tries=0):
@@ -90,8 +90,8 @@ class MaskCollator(object):
         valid_mask = False
         while not valid_mask:
             # -- Sample block top-left corner
-            top = torch.randint(0, self.height - h + 1, (1,))
-            left = torch.randint(0, self.width - w + 1, (1,))
+            top = torch.randint(0, self.height - h + 1, (1,), generator=generator)
+            left = torch.randint(0, self.width - w + 1, (1,), generator=generator)
             mask = torch.zeros((self.height, self.width), dtype=torch.int32)
             mask[top:top+h, left:left+w] = 1
             # -- Constrain mask to a set of acceptable regions
@@ -118,8 +118,8 @@ class MaskCollator(object):
         Create encoder and predictor masks when collating imgs into a batch
         # 1. sample enc block (size + location) using seed
         # 2. sample pred block (size) using seed
-        # 3. sample several enc block locations for each image (w/o seed)
-        # 4. sample several pred block locations for each image (w/o seed)
+        # 3. sample several enc block locations for each image (updated to use seed)
+        # 4. sample several pred block locations for each image (updated to use seed)
         # 5. return enc mask and pred mask
         '''
         B = len(batch)
@@ -145,7 +145,7 @@ class MaskCollator(object):
 
             masks_p, masks_C = [], []
             for _ in range(self.npred):
-                mask, mask_C = self._sample_block_mask(p_size)
+                mask, mask_C = self._sample_block_mask(p_size, generator=g)
                 masks_p.append(mask)
                 masks_C.append(mask_C)
                 min_keep_pred = min(min_keep_pred, len(mask))
@@ -160,7 +160,7 @@ class MaskCollator(object):
 
             masks_e = []
             for _ in range(self.nenc):
-                mask, _ = self._sample_block_mask(e_size, acceptable_regions=acceptable_regions)
+                mask, _ = self._sample_block_mask(e_size, acceptable_regions=acceptable_regions, generator=g)
                 masks_e.append(mask)
                 min_keep_enc = min(min_keep_enc, len(mask))
             collated_masks_enc.append(masks_e)
