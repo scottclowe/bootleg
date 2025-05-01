@@ -455,9 +455,8 @@ class VisionTransformer(nn.Module):
         return imgs
 
     def forward(self, x, masks=None):
-        if masks is not None:
-            if not isinstance(masks, list):
-                masks = [masks]
+        if masks is not None and not isinstance(masks, list):
+            masks = [masks]
 
         # -- patchify x
         x = self.patch_embed(x)
