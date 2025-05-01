@@ -68,10 +68,8 @@ class MaskCollator(object):
         # -- Compute block height and width (given scale and aspect-ratio)
         h = int(round(math.sqrt(max_keep * aspect_ratio)))
         w = int(round(math.sqrt(max_keep / aspect_ratio)))
-        while h >= self.height:
-            h -= 1
-        while w >= self.width:
-            w -= 1
+        h = min(h, self.height)
+        w = min(w, self.width)
 
         return (h, w)
 
