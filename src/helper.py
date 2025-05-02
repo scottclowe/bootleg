@@ -75,6 +75,7 @@ def init_model(
     pred_emb_dim=384,
     num_register_tokens=0,
     pred_register_tokens=None,
+    target_names=None,
 ):
     pred_register_tokens = pred_register_tokens or num_register_tokens
     encoder = vit.__dict__[model_name](
@@ -82,6 +83,18 @@ def init_model(
         patch_size=patch_size,
         num_register_tokens=num_register_tokens,
     )
+
+    if target_names is None:
+        target_dim = encoder.embed_dim
+    else:
+        input_dim = (patch_size ** 2) * 3
+        target_dim = 0
+        for k in target_names:
+            if 'image' in k:
+                target_dim += input_dim
+            else:
+                target_dim += encoder.embed_dim
+
     predictor = vit.__dict__['vit_predictor'](
         num_patches=encoder.patch_embed.num_patches,
         embed_dim=encoder.embed_dim,
@@ -89,6 +102,7 @@ def init_model(
         depth=pred_depth,
         num_heads=encoder.num_heads,
         num_register_tokens=pred_register_tokens,
+        target_dim=target_dim,
     )
 
     def init_weights(m):

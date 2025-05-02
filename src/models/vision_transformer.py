@@ -6,6 +6,7 @@
 #
 
 import math
+from collections import OrderedDict
 from functools import partial
 import numpy as np
 
@@ -162,13 +163,18 @@ class Block(nn.Module):
         mlp_hidden_dim = int(dim * mlp_ratio)
         self.mlp = MLP(in_features=dim, hidden_features=mlp_hidden_dim, act_layer=act_layer, drop=drop)
 
-    def forward(self, x, return_attention=False):
-        y, attn = self.attn(self.norm1(x))
-        if return_attention:
+    def forward(self, x, return_attention=False, return_intermediaries=False):
+        xn1 = self.norm1(x)
+        r1, attn = self.attn(xn1)
+        if return_attention and not return_intermediaries:
             return attn
-        x = x + self.drop_path(y)
-        x = x + self.drop_path(self.mlp(self.norm2(x)))
-        return x
+        x = x + self.drop_path(r1)
+        xn2 = self.norm2(x)
+        r2 = self.mlp(xn2)
+        x = x + self.drop_path(r2)
+        if not return_intermediaries:
+            return x
+        return x, OrderedDict([("norm1", xn1), ("attn", attn), ("res1", r1), ("norm2", xn2), ("res2", r2), ("out", x)])
 
 
 class PatchEmbed(nn.Module):
@@ -235,9 +241,11 @@ class VisionTransformerPredictor(nn.Module):
         norm_layer=nn.LayerNorm,
         init_std=0.02,
         num_register_tokens=0,
+        target_dim=None,
         **kwargs
     ):
         super().__init__()
+        target_dim = target_dim or embed_dim
         self.predictor_embed = nn.Linear(embed_dim, predictor_embed_dim, bias=True)
         self.mask_token = nn.Parameter(torch.zeros(1, 1, predictor_embed_dim))
         dpr = [x.item() for x in torch.linspace(0, drop_path_rate, depth)]  # stochastic depth decay rule
@@ -255,7 +263,7 @@ class VisionTransformerPredictor(nn.Module):
                 drop=drop_rate, attn_drop=attn_drop_rate, drop_path=dpr[i], norm_layer=norm_layer)
             for i in range(depth)])
         self.predictor_norm = norm_layer(predictor_embed_dim)
-        self.predictor_proj = nn.Linear(predictor_embed_dim, embed_dim, bias=True)
+        self.predictor_proj = nn.Linear(predictor_embed_dim, target_dim, bias=True)
         # ------
         self.init_std = init_std
         trunc_normal_(self.mask_token, std=self.init_std)
@@ -454,7 +462,12 @@ class VisionTransformer(nn.Module):
         imgs = x.reshape(shape=(x.shape[0], 3, h * p, h * p))
         return imgs
 
-    def forward(self, x, masks=None):
+    def forward_layers(self, x, masks=None, layers=None):
+        reps = OrderedDict([])
+        requested = {"final"} if layers is None else set(layers)
+        if not requested:
+            return reps
+
         if masks is not None and not isinstance(masks, list):
             masks = [masks]
 
@@ -474,18 +487,77 @@ class VisionTransformer(nn.Module):
         if self.register_tokens is not None:
             x = torch.cat((x, self.register_tokens.expand(x.shape[0], -1, -1)), dim=1)
 
+        reps["tokenize.out"] = x
+
         # -- fwd prop
         for i, blk in enumerate(self.blocks):
-            x = blk(x)
+            if not requested.difference(reps.keys()):
+                return reps
+            x, hidden = blk(x, return_intermediaries=True)
+            for k, v in hidden.items():
+                reps[f"block{i}.{k}"] = v
 
         if self.norm is not None:
             x = self.norm(x)
+            reps[f"block{i}.out.norm"] = v
+
+        reps["final"] = x
+        return reps
+
+    def forward(self, x, masks=None, target_names=None, remove_register_tokens=True):
+        if target_names is not None:
+            return self.forward_targets(
+                x, masks=masks, target_names=target_names, remove_register_tokens=remove_register_tokens
+            )
+
+        x = self.forward_layers(x, masks=masks)["final"]
 
         # -- remove register tokens
-        if self.register_tokens is not None:
+        if remove_register_tokens and self.register_tokens is not None:
             x = x[:, :-self.register_tokens.shape[1]]
 
         return x
+
+    def forward_targets(self, imgs, masks=None, target_names=None, remove_register_tokens=True):
+        if masks is not None and not isinstance(masks, list):
+            masks = [masks]
+
+        target_names = {"final"} if target_names is None else set(target_names)
+        targets = OrderedDict()
+
+        image_key = "image"
+        image_npl_key = "image.norm_pix"
+        if image_key in target_names or image_npl_key in target_names:
+            # patchify and mask input images to make pixel reconstruction targets
+            im_target = self.patchify(imgs)
+            if masks is not None:
+                im_target = apply_masks(im_target, masks)
+            if image_key in target_names:
+                targets[image_key] = im_target
+
+        if image_npl_key in target_names:
+            # "norm_pix_loss" version of the image, as used in MAE paper https://arxiv.org/abs/2111.06377
+            # Here the pixels values are standardized *within each patch*, not across the whole image or dataset
+            mean = im_target.mean(dim=-1, keepdim=True)
+            var = im_target.var(dim=-1, keepdim=True)
+            npl_target = (im_target - mean) / (var + 1.e-6)**.5
+            targets[image_npl_key] = npl_target
+
+        # -- run the model, recording hidden layers, stopping early if possible
+        reps = self.forward_layers(
+            imgs, masks=masks, layers=target_names.difference(targets.keys())
+        )
+
+        # -- keep only the requested hidden layers
+        for k, v in reps.items():
+            if k not in target_names:
+                continue
+            if remove_register_tokens and self.register_tokens is not None:
+                # -- remove register tokens from hidden layers
+                v = v[:, :-self.register_tokens.shape[1]]
+            targets[k] = v
+
+        return targets
 
     def interpolate_pos_encoding(self, x, pos_embed):
         npatch = x.shape[1] - 1

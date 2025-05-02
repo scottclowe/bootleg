@@ -84,6 +84,7 @@ def main(args, resume_preempt=False):
     pred_emb_dim = args['meta']['pred_emb_dim']
     num_register_tokens = args['meta'].get('num_register_tokens', 0)
     pred_register_tokens = args['meta'].get('pred_register_tokens', num_register_tokens)
+    target_names = args['meta'].get('targets', ['final'])
     if not torch.cuda.is_available():
         device = torch.device('cpu')
     else:
@@ -191,6 +192,7 @@ def main(args, resume_preempt=False):
         model_name=model_name,
         num_register_tokens=num_register_tokens,
         pred_register_tokens=pred_register_tokens,
+        target_names=target_names,
     )
     target_encoder = copy.deepcopy(encoder)
 
@@ -357,7 +359,8 @@ def main(args, resume_preempt=False):
 
                 def forward_target():
                     with torch.no_grad():
-                        h = target_encoder(imgs)
+                        hs = target_encoder(imgs, target_names=target_names)
+                        h = torch.cat([hs[k] for k in target_names], dim=-1)  # concat targets
                         h = F.layer_norm(h, (h.size(-1),))  # normalize over feature-dim
                         B = len(h)
                         if itr == 0:
