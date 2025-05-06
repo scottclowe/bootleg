@@ -62,9 +62,10 @@ parser.add_argument(
 
 class Trainer:
 
-    def __init__(self, fname='configs.yaml', load_model=None):
+    def __init__(self, fname='configs.yaml', load_model=None, cpus_per_task=8):
         self.fname = fname
         self.load_model = load_model
+        self.cpus_per_task = cpus_per_task
 
     def __call__(self):
         fname = self.fname
@@ -78,6 +79,9 @@ class Trainer:
             logger.info('loaded params...')
             pp = pprint.PrettyPrinter(indent=4)
             pp.pprint(params)
+
+        # -- overwrite number of data workers
+        params['data']['num_workers'] = min(params['data']['num_workers'], self.cpus_per_task)
 
         resume_preempt = False if load_model is None else load_model
         app_main(args=params, resume_preempt=resume_preempt)
@@ -112,7 +116,7 @@ def launch():
     jobs, trainers = [], []
     with executor.batch():
         for cf in config_fnames:
-            fb_trainer = Trainer(cf, args.resume_from)
+            fb_trainer = Trainer(cf, args.resume_from, cpus_per_task=args.cpus_per_task)
             job = executor.submit(fb_trainer,)
             trainers.append(fb_trainer)
             jobs.append(job)
