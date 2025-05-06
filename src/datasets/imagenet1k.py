@@ -119,8 +119,7 @@ class ImageNet(torchvision.datasets.ImageFolder):
             mint = None
             self.target_indices = []
             for t in range(len(self.classes)):
-                indices = np.squeeze(np.argwhere(
-                    self.targets == t)).tolist()
+                indices = np.squeeze(np.argwhere(self.targets == t)).tolist()
                 self.target_indices.append(indices)
                 mint = len(indices) if mint is None else min(mint, len(indices))
                 logger.debug(f'num-labeled target {t} {len(indices)}')
