@@ -121,6 +121,7 @@ def main(args, resume_preempt=False):
 
     # -- OPTIMIZATION
     ema = args['optimization']['ema']
+    debias_ema = args['optimization'].get('debias_ema', False)  # whether to debias the EMA for target_encoder
     ipe_scale = args['optimization']['ipe_scale']  # scheduler scale factor (def: 1.0)
     wd = float(args['optimization']['weight_decay'])
     final_wd = float(args['optimization']['final_weight_decay'])
@@ -261,6 +262,7 @@ def main(args, resume_preempt=False):
 
     start_epoch = 0
     wandb_run_id = None
+    ema_bias = 1.0
     # -- load training checkpoint
     if load_model:
         encoder, predictor, target_encoder, optimizer, scaler, start_epoch, wandb_run_id = load_checkpoint(
@@ -274,7 +276,7 @@ def main(args, resume_preempt=False):
         for _ in range(start_epoch*ipe):
             scheduler.step()
             wd_scheduler.step()
-            next(momentum_scheduler)
+            ema_bias *= next(momentum_scheduler)
             mask_collator.step()
 
     # -- make wandb logger
@@ -406,8 +408,16 @@ def main(args, resume_preempt=False):
                 # Step 3. momentum update of target encoder
                 with torch.no_grad():
                     m = next(momentum_scheduler)
+                    nonlocal ema_bias
+                    ema_bias_new = ema_bias * m
+                    a = m
+                    b = 1.0 - m
+                    if debias_ema:
+                        a *= (1.0 - ema_bias) / (1.0 - ema_bias_new)
+                        b /= (1.0 - ema_bias_new)
                     for param_q, param_k in zip(encoder.parameters(), target_encoder.parameters()):
-                        param_k.data.mul_(m).add_((1.-m) * param_q.detach().data)
+                        param_k.data.mul_(a).add_(b * param_q.detach().data)
+                    ema_bias = ema_bias_new
 
                 return (float(loss), _new_lr, _new_wd, grad_stats)
             (loss, _new_lr, _new_wd, grad_stats), etime = gpu_timer(train_step)
