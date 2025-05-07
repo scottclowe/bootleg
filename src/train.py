@@ -85,6 +85,7 @@ def main(args, resume_preempt=False):
     num_register_tokens = args['meta'].get('num_register_tokens', 0)
     pred_register_tokens = args['meta'].get('pred_register_tokens', num_register_tokens)
     target_names = args['meta'].get('targets', ['final'])
+    target_standardization = args['meta'].get('target_standardization', 'layer_norm')
     if not torch.cuda.is_available():
         device = torch.device('cpu')
     else:
@@ -363,7 +364,12 @@ def main(args, resume_preempt=False):
                     with torch.no_grad():
                         hs = target_encoder(imgs, target_names=target_names)
                         h = torch.cat([hs[k] for k in target_names], dim=-1)  # concat targets
-                        h = F.layer_norm(h, (h.size(-1),))  # normalize over feature-dim
+                        if target_standardization == 'layer_norm':
+                            h = F.layer_norm(h, (h.size(-1),))  # normalize over feature-dim
+                        elif target_standardization == 'noop':
+                            pass
+                        else:
+                            raise ValueError(f"Unknown target standardization: {target_standardization}")
                         B = len(h)
                         if itr == 0:
                             logger.info(f"target encoder output shape: {h.shape}")
