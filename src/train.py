@@ -213,6 +213,8 @@ def main(args, resume_preempt=False):
         alternating_orientation=alternating_orientation,
         debias_truncation_enc=debias_truncation_enc,
         debias_truncation_pred=debias_truncation_pred,
+        world_size=world_size,
+        rank=rank,
     )
 
     transform = make_transforms(

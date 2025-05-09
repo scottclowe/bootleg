@@ -10,6 +10,7 @@ from multiprocessing import Value
 from logging import getLogger
 
 import torch
+import torch.distributed as dist
 
 _GLOBAL_SEED = 0
 logger = getLogger()
@@ -22,6 +23,8 @@ class MaskCollator(object):
         ratio=(0.4, 0.6),
         input_size=(224, 224),
         patch_size=16,
+        world_size=None,
+        rank=None,
     ):
         super(MaskCollator, self).__init__()
         if not isinstance(input_size, tuple):
@@ -29,6 +32,20 @@ class MaskCollator(object):
         self.patch_size = patch_size
         self.height, self.width = input_size[0] // patch_size, input_size[1] // patch_size
         self.ratio = ratio
+        if world_size is None:
+            if not dist.is_available():
+                raise RuntimeError("Requires distributed package to be available")
+            world_size = dist.get_world_size()
+        if rank is None:
+            if not dist.is_available():
+                raise RuntimeError("Requires distributed package to be available")
+            rank = dist.get_rank()
+        if rank >= world_size or rank < 0:
+            raise ValueError(
+                f"Invalid rank {rank}, rank should be in the interval [0, {world_size - 1}]"
+            )
+        self.world_size = world_size
+        self.rank = rank
         self._itr_counter = Value('i', -1)  # collator is shared across worker processes
 
     def step(self):
@@ -51,7 +68,10 @@ class MaskCollator(object):
 
         collated_batch = torch.utils.data.default_collate(batch)
 
-        seed = self.step()
+        # We declare the seed_offset depending on the GPU and the worker id for this GPU.
+        # Step is incremented by 1 each call for each worker on this GPU, and scaled by the total number of GPUs.
+        seed = _GLOBAL_SEED + self.rank + self.step() * self.world_size
+        seed = seed % 0x1_0000_0000_0000_0000  # Don't exceed maximum value of 2**64-1
         g = torch.Generator()
         g.manual_seed(seed)
         ratio = self.ratio

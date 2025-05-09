@@ -12,6 +12,7 @@ from multiprocessing import Value
 from logging import getLogger
 
 import torch
+import torch.distributed as dist
 
 _GLOBAL_SEED = 0
 logger = getLogger()
@@ -33,6 +34,8 @@ class MaskCollator(object):
         alternating_orientation=False,
         debias_truncation_enc=0,
         debias_truncation_pred=0,
+        world_size=None,  # Number of GPUs
+        rank=None,  # Global ordinal of this GPU
     ):
         super(MaskCollator, self).__init__()
         if not isinstance(input_size, tuple):
@@ -49,6 +52,20 @@ class MaskCollator(object):
         self.alternating_orientation = alternating_orientation  # whether orientation of masks should alternate
         self.debias_truncation_enc = debias_truncation_enc  # shuffle masks before truncating
         self.debias_truncation_pred = debias_truncation_pred  # shuffle masks before truncating
+        if world_size is None:
+            if not dist.is_available():
+                raise RuntimeError("Requires distributed package to be available")
+            world_size = dist.get_world_size()
+        if rank is None:
+            if not dist.is_available():
+                raise RuntimeError("Requires distributed package to be available")
+            rank = dist.get_rank()
+        if rank >= world_size or rank < 0:
+            raise ValueError(
+                f"Invalid rank {rank}, rank should be in the interval [0, {world_size - 1}]"
+            )
+        self.world_size = world_size
+        self.rank = rank
         self._itr_counter = Value('i', -1)  # collator is shared across worker processes
 
     def step(self):
@@ -126,7 +143,10 @@ class MaskCollator(object):
 
         collated_batch = torch.utils.data.default_collate(batch)
 
-        seed = self.step()
+        # We declare the seed_offset depending on the GPU and the worker id for this GPU.
+        # Step is incremented by 1 each call for each worker on this GPU, and scaled by the total number of GPUs.
+        seed = _GLOBAL_SEED + self.rank + self.step() * self.world_size
+        seed = seed % 0x1_0000_0000_0000_0000  # Don't exceed maximum value of 2**64-1
         g = torch.Generator()
         g.manual_seed(seed)
         p_size = self._sample_block_size(
