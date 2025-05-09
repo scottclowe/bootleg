@@ -30,6 +30,7 @@ class MaskCollator(object):
         npred=2,
         min_keep=4,
         allow_overlap=False,
+        alternating_orientation=False,
         debias_truncation_enc=0,
         debias_truncation_pred=0,
     ):
@@ -44,9 +45,10 @@ class MaskCollator(object):
         self.nenc = nenc
         self.npred = npred
         self.min_keep = min_keep  # minimum number of patches to keep
+        self.allow_overlap = allow_overlap  # whether to allow overlap b/w enc and pred masks
+        self.alternating_orientation = alternating_orientation  # whether orientation of masks should alternate
         self.debias_truncation_enc = debias_truncation_enc  # shuffle masks before truncating
         self.debias_truncation_pred = debias_truncation_pred  # shuffle masks before truncating
-        self.allow_overlap = allow_overlap  # whether to allow overlap b/w enc and pred masks
         self._itr_counter = Value('i', -1)  # collator is shared across worker processes
 
     def step(self):
@@ -147,6 +149,9 @@ class MaskCollator(object):
                 masks_p.append(mask)
                 masks_C.append(mask_C)
                 min_keep_pred = min(min_keep_pred, len(mask))
+                if self.alternating_orientation:
+                    h, w = p_size
+                    p_size = (w, h)
             collated_masks_pred.append(masks_p)
 
             acceptable_regions = masks_C
@@ -161,6 +166,9 @@ class MaskCollator(object):
                 mask, _ = self._sample_block_mask(e_size, acceptable_regions=acceptable_regions, generator=g)
                 masks_e.append(mask)
                 min_keep_enc = min(min_keep_enc, len(mask))
+                if self.alternating_orientation:
+                    h, w = e_size
+                    e_size = (w, h)
             collated_masks_enc.append(masks_e)
 
         if self.debias_truncation_pred >= 2:

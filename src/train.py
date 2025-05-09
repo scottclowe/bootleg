@@ -116,6 +116,7 @@ def main(args, resume_preempt=False):
     num_pred_masks = args['mask']['num_pred_masks']  # number of target blocks
     pred_mask_scale = args['mask']['pred_mask_scale']  # scale of target blocks
     aspect_ratio = args['mask']['aspect_ratio']  # aspect ratio of target blocks
+    alternating_orientation = args['mask'].get('alternating_orientation', False)  # whether to alternate orientation of target blocks
     debias_truncation_enc = args['mask'].get('debias_truncation_enc', 0)  # shuffle encoder masks before truncating
     debias_truncation_pred = args['mask'].get('debias_truncation_pred', 0)  # shuffle predictor masks before truncating
     # --
@@ -207,8 +208,9 @@ def main(args, resume_preempt=False):
         aspect_ratio=aspect_ratio,
         nenc=num_enc_masks,
         npred=num_pred_masks,
-        allow_overlap=allow_overlap,
         min_keep=min_keep,
+        allow_overlap=allow_overlap,
+        alternating_orientation=alternating_orientation,
         debias_truncation_enc=debias_truncation_enc,
         debias_truncation_pred=debias_truncation_pred,
     )
