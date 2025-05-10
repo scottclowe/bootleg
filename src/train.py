@@ -199,6 +199,10 @@ def main(args, resume_preempt=False):
     )
     target_encoder = copy.deepcopy(encoder)
 
+    # -- seed each GPU worker with a different seed, to remove correlated randomness
+    np.random.seed(_GLOBAL_SEED + rank)
+    torch.manual_seed(_GLOBAL_SEED + rank)
+
     # -- make data transforms
     mask_collator = MBMaskCollator(
         input_size=crop_size,
