@@ -341,6 +341,7 @@ def main(args, resume_preempt=False):
         maskA_meter = AverageMeter()
         maskB_meter = AverageMeter()
         time_meter = AverageMeter()
+        time_data = AverageMeter()
         time_target_meter = AverageMeter()
         time_enc_meter = AverageMeter()
         time_pred_meter = AverageMeter()
@@ -365,6 +366,7 @@ def main(args, resume_preempt=False):
 
             # Measure time taken to load the batch
             etime_data = time.time() - t_end_batch
+            time_data.update(etime_data)
 
             def train_step():
                 _new_lr = scheduler.step()
@@ -550,6 +552,7 @@ def main(args, resume_preempt=False):
                 "Pretraining/epochwise/loss": loss_meter.avg,
                 "Pretraining/epochwise/mask_enc_len": maskA_meter.avg,
                 "Pretraining/epochwise/mask_pred_len": maskB_meter.avg,
+                "Pretraining/epochwise/duration/dataloader": time_data.sum,
                 "Pretraining/epochwise/duration/model": time_meter.sum / 1000,
                 "Pretraining/epochwise/duration/target": time_target_meter.sum / 1000,
                 "Pretraining/epochwise/duration/encoder": time_enc_meter.sum / 1000,
