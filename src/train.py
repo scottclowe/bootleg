@@ -526,7 +526,7 @@ def main(args, resume_preempt=False):
                 "Pretraining/epochwise/loss": loss_meter.avg,
                 "Pretraining/epochwise/mask_enc_len": maskA_meter.avg,
                 "Pretraining/epochwise/mask_pred_len": maskB_meter.avg,
-                "Pretraining/epochwise/duration/model": time_meter.avg / 1000,
+                "Pretraining/epochwise/duration/model": time_meter.sum / 1000,
                 "Pretraining/epochwise/duration/overall": time.time() - t_start_epoch,
             }
             # Send to wandb
