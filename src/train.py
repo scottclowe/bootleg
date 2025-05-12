@@ -341,6 +341,9 @@ def main(args, resume_preempt=False):
         maskA_meter = AverageMeter()
         maskB_meter = AverageMeter()
         time_meter = AverageMeter()
+        time_target_meter = AverageMeter()
+        time_enc_meter = AverageMeter()
+        time_pred_meter = AverageMeter()
 
         # Initialize batch timer
         t_end_batch = time.time()
@@ -389,13 +392,28 @@ def main(args, resume_preempt=False):
                         return h
 
                 def forward_context():
+                    if log_timings:
+                        start = torch.cuda.Event(enable_timing=True)
+                        mid = torch.cuda.Event(enable_timing=True)
+                        end = torch.cuda.Event(enable_timing=True)
+                        start.record()
+                    else:
+                        etime_enc = etime_pred = -1.
                     z = encoder(imgs, masks_enc)
                     if itr == 0:
                         logger.info(f"encoder output shape.......: {z.shape}")
+                    if log_timings:
+                        mid.record()
+                        torch.cuda.synchronize()
+                        etime_enc = start.elapsed_time(mid)
                     z = predictor(z, masks_enc, masks_pred)
                     if itr == 0:
                         logger.info(f"predictor output shape.....: {z.shape}")
-                    return z
+                    if log_timings:
+                        end.record()
+                        torch.cuda.synchronize()
+                        etime_pred = mid.elapsed_time(end)
+                    return z, etime_enc, etime_pred
 
                 def loss_fn(z, h):
                     loss = F.smooth_l1_loss(z, h)
@@ -404,8 +422,8 @@ def main(args, resume_preempt=False):
 
                 # Step 1. Forward
                 with torch.cuda.amp.autocast(dtype=torch.bfloat16, enabled=use_bfloat16):
-                    h = forward_target()
-                    z = forward_context()
+                    h, etime_target = gpu_timer(forward_target, log_timings=log_timings)
+                    (z, etime_enc, etime_pred), etime_context = gpu_timer(forward_context, log_timings=log_timings)
                     loss = loss_fn(z, h)
 
                 #  Step 2. Backward & step
@@ -433,10 +451,13 @@ def main(args, resume_preempt=False):
                         param_k.data.mul_(a).add_(b * param_q.detach().data)
                     ema_bias = ema_bias_new
 
-                return (float(loss), _new_lr, _new_wd, grad_stats)
-            (loss, _new_lr, _new_wd, grad_stats), etime = gpu_timer(train_step)
+                return (float(loss), _new_lr, _new_wd, grad_stats, etime_target, etime_enc, etime_pred)
+            (loss, _new_lr, _new_wd, grad_stats, etime_target, etime_enc, etime_pred), etime = gpu_timer(train_step)
             loss_meter.update(loss)
             time_meter.update(etime)
+            time_target_meter.update(etime_target)
+            time_enc_meter.update(etime_enc)
+            time_pred_meter.update(etime_pred)
 
             # -- Logging
             def log_stats(force=False):
@@ -485,6 +506,9 @@ def main(args, resume_preempt=False):
                             "Pretraining/stepwise/mask_pred_len": maskB_meter.val,
                             "Pretraining/stepwise/duration/dataloader": etime_data,
                             "Pretraining/stepwise/duration/model": etime / 1000,
+                            "Pretraining/stepwise/duration/target": etime_target / 1000,
+                            "Pretraining/stepwise/duration/encoder": etime_enc / 1000,
+                            "Pretraining/stepwise/duration/predictor": etime_pred / 1000,
                             "Pretraining/stepwise/duration/overall": time.time() - t_end_batch,
                         }
                         if grad_stats is not None:
@@ -527,6 +551,9 @@ def main(args, resume_preempt=False):
                 "Pretraining/epochwise/mask_enc_len": maskA_meter.avg,
                 "Pretraining/epochwise/mask_pred_len": maskB_meter.avg,
                 "Pretraining/epochwise/duration/model": time_meter.sum / 1000,
+                "Pretraining/epochwise/duration/target": time_target_meter.sum / 1000,
+                "Pretraining/epochwise/duration/encoder": time_enc_meter.sum / 1000,
+                "Pretraining/epochwise/duration/predictor": time_pred_meter.sum / 1000,
                 "Pretraining/epochwise/duration/overall": time.time() - t_start_epoch,
             }
             # Send to wandb
