@@ -53,6 +53,9 @@ parser.add_argument(
     '--qos', type=str,
     help='quality of service to request for job')
 parser.add_argument(
+    '--account', type=str,
+    help='account to use for job')
+parser.add_argument(
     '--exclude', type=str,
     help='Explicitly exclude certain nodes from the resources granted to the job.')
 parser.add_argument(
@@ -108,6 +111,7 @@ def launch():
         cpus_per_task=args.cpus_per_task,
         gpus_per_node=args.tasks_per_node,
         slurm_qos=args.qos,
+        slurm_account=args.account,
         slurm_exclude=args.exclude,
     )
 
