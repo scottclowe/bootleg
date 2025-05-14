@@ -6,7 +6,7 @@ data:
   - 1.0
   crop_size: 224
   image_folder: imagenet/
-  num_workers: 4
+  num_workers: 1
   pin_mem: true
   root_path: /datasets/
   use_color_distortion: false
