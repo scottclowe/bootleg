@@ -86,6 +86,9 @@ class Trainer:
         # -- overwrite number of data workers
         params['data']['num_workers'] = min(params['data']['num_workers'], self.cpus_per_task)
 
+        # -- add config file name to params
+        params['config_file'] = fname
+
         resume_preempt = False if load_model is None else load_model
         app_main(args=params, resume_preempt=resume_preempt)
 

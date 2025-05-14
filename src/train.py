@@ -138,6 +138,11 @@ def main(args, resume_preempt=False):
     tag = args['logging']['write_tag']
     use_wandb = args['logging'].get('use_wandb', False)
 
+    # -- if folder has no subdir, use the config file name to add one
+    if folder and (os.path.sep not in folder.strip(os.path.sep)) and args.get('config_file', False):
+        config_filename = os.path.splitext(os.path.basename(args['config_file']))[0]
+        folder = args['logging']['folder'] = os.path.join(folder, config_filename)
+
     os.makedirs(folder, exist_ok=True)
     dump = os.path.join(folder, 'params-ijepa.yaml')
     with open(dump, 'w') as f:
