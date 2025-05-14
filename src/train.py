@@ -336,6 +336,10 @@ def main(args, resume_preempt=False):
 
         # -- update distributed-data-loader epoch
         unsupervised_sampler.set_epoch(epoch)
+        # -- seed each GPU worker's RNG with a seed based on the epoch number
+        #    to ensure stability in augmentations even in the event of preemption
+        np.random.seed(_GLOBAL_SEED + rank + epoch * world_size)
+        torch.manual_seed(_GLOBAL_SEED + rank + epoch * world_size)
 
         loss_meter = AverageMeter()
         maskA_meter = AverageMeter()
