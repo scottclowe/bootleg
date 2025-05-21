@@ -72,6 +72,10 @@ class MaskCollator(object):
         self.fix_size_bug = fix_size_bug  # whether to correct the bug in block size sampling
         self.fix_place_bug = fix_place_bug  # whether to correct the bug in block placement sampling
 
+        self.occurrence_rates_enc = torch.zeros(self.height * self.width, dtype=torch.int32)
+        self.occurrence_rates_pred = torch.zeros(self.height * self.width, dtype=torch.int32)
+        self.occurrence_rates_prior = 10
+
     def step(self):
         i = self._itr_counter
         with i.get_lock():
@@ -139,6 +143,28 @@ class MaskCollator(object):
         # --
         return mask, mask_complement
 
+    def subsample_mask(self, options, num_samples, mtype='enc', generator=None):
+        # -- Get occurrence rates to use for sampling weights
+        if mtype == 'enc':
+            occurrence_rates = self.occurrence_rates_enc
+        elif mtype == "pred":
+            occurrence_rates = self.occurrence_rates_pred
+        else:
+            raise ValueError(f"Invalid type {mtype}, must be 'enc' or 'pred'")
+        # -- Sample
+        if len(options) == num_samples:
+            # We would select everything, so no need to sample
+            selected = options
+        else:
+            weights = 1. / (occurrence_rates[options] + self.occurrence_rates_prior)
+            select_indices = torch.multinomial(
+                weights, num_samples=num_samples, replacement=False, generator=generator
+            )
+            selected = options[select_indices]
+        # -- Update occurrence rates
+        occurrence_rates[selected] += 1
+        return selected
+
     def __call__(self, batch):
         '''
         Create encoder and predictor masks when collating imgs into a batch
@@ -200,7 +226,13 @@ class MaskCollator(object):
                     e_size = (w, h)
             collated_masks_enc.append(masks_e)
 
-        if self.debias_truncation_pred >= 2:
+        if self.debias_truncation_pred == 3:
+            # Select random samples, weighted based on occurrence rates
+            collated_masks_pred = [
+                [self.subsample_mask(cm, mtype='pred', num_samples=min_keep_pred, generator=g) for cm in cm_list]
+                for cm_list in collated_masks_pred
+            ]
+        elif self.debias_truncation_pred >= 2:
             # Shuffle masks before truncating, so we will drop random tokens within the mask
             collated_masks_pred = [
                 [cm[torch.randperm(len(cm), generator=g)] for cm in cm_list]
@@ -218,7 +250,13 @@ class MaskCollator(object):
             collated_masks_pred = [[cm.sort().values for cm in cm_list] for cm_list in collated_masks_pred]
         collated_masks_pred = torch.utils.data.default_collate(collated_masks_pred)
         # --
-        if self.debias_truncation_enc >= 2:
+        if self.debias_truncation_enc == 3:
+            # Select random samples, weighted based on occurrence rates
+            collated_masks_enc = [
+                [self.subsample_mask(cm, mtype='enc', num_samples=min_keep_enc, generator=g) for cm in cm_list]
+                for cm_list in collated_masks_enc
+            ]
+        elif self.debias_truncation_enc >= 2:
             # Shuffle masks before truncating, so we will drop random tokens within the mask
             collated_masks_enc = [
                 [cm[torch.randperm(len(cm), generator=g)] for cm in cm_list]
