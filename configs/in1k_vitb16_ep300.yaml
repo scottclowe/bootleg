@@ -31,6 +31,8 @@ mask:
   pred_mask_scale:
   - 0.15
   - 0.2
+  fix_size_bug: true
+  fix_place_bug: true
   alternating_orientation: false
   debias_truncation_enc: 0
   debias_truncation_pred: 0

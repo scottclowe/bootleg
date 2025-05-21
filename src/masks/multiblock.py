@@ -36,6 +36,8 @@ class MaskCollator(object):
         debias_truncation_pred=0,
         world_size=None,  # Number of GPUs
         rank=None,  # Global ordinal of this GPU
+        fix_size_bug=True,
+        fix_place_bug=True,
     ):
         super(MaskCollator, self).__init__()
         if not isinstance(input_size, tuple):
@@ -67,6 +69,8 @@ class MaskCollator(object):
         self.world_size = world_size
         self.rank = rank
         self._itr_counter = Value('i', -1)  # collator is shared across worker processes
+        self.fix_size_bug = fix_size_bug  # whether to correct the bug in block size sampling
+        self.fix_place_bug = fix_place_bug  # whether to correct the bug in block placement sampling
 
     def step(self):
         i = self._itr_counter
@@ -87,6 +91,11 @@ class MaskCollator(object):
         # -- Compute block height and width (given scale and aspect-ratio)
         h = int(round(math.sqrt(max_keep * aspect_ratio)))
         w = int(round(math.sqrt(max_keep / aspect_ratio)))
+        if not self.fix_size_bug:
+            while h >= self.height:
+                h -= 1
+            while w >= self.width:
+                w -= 1
         h = min(h, self.height)
         w = min(w, self.width)
 
@@ -107,8 +116,8 @@ class MaskCollator(object):
         valid_mask = False
         while not valid_mask:
             # -- Sample block top-left corner
-            top = torch.randint(0, self.height - h + 1, (1,), generator=generator)
-            left = torch.randint(0, self.width - w + 1, (1,), generator=generator)
+            top = torch.randint(0, self.height - h + (1 if self.fix_place_bug else 0), (1,), generator=generator)
+            left = torch.randint(0, self.width - w + (1 if self.fix_place_bug else 0), (1,), generator=generator)
             mask = torch.zeros((self.height, self.width), dtype=torch.int32)
             mask[top:top+h, left:left+w] = 1
             # -- Constrain mask to a set of acceptable regions
