@@ -306,6 +306,12 @@ def main(args, resume_preempt=False):
             wandb_run_id = os.environ.get("SLURM_JOB_ID", None)
             if wandb_run_id is not None and os.environ.get("SLURM_CLUSTER_NAME", "") != "":
                 wandb_run_id = os.environ["SLURM_CLUSTER_NAME"] + "." + wandb_run_id
+        wandb_args = {}
+        if start_epoch == 0:
+            wandb_args["resume"] = "never"
+        else:
+            total_batches = start_epoch * ipe
+            wandb_args["resume_from"] = f"{wandb_run_id}?_step={total_batches}"
         wandb.init(
             project="xjepa",
             name=wandb_run_name,
@@ -314,7 +320,7 @@ def main(args, resume_preempt=False):
             dir=folder,
             job_type="pretrain",
             tags=["pretrain"],
-            resume="allow",
+            **wandb_args,
         )
 
     def save_checkpoint(epoch):
