@@ -306,22 +306,30 @@ def main(args, resume_preempt=False):
             wandb_run_id = os.environ.get("SLURM_JOB_ID", None)
             if wandb_run_id is not None and os.environ.get("SLURM_CLUSTER_NAME", "") != "":
                 wandb_run_id = os.environ["SLURM_CLUSTER_NAME"] + "." + wandb_run_id
-        wandb_args = {}
+        wandb_args = {
+            "project": "xjepa",
+            "name": wandb_run_name,
+            "id": wandb_run_id,
+            "config": args,
+            "dir": folder,
+            "job_type": "pretrain",
+            "tags": ["pretrain"],
+        }
         if start_epoch == 0:
             wandb_args["resume"] = "never"
         else:
             total_batches = start_epoch * ipe
             wandb_args["resume_from"] = f"{wandb_run_id}?_step={total_batches}"
-        wandb.init(
-            project="xjepa",
-            name=wandb_run_name,
-            id=wandb_run_id,
-            config=args,
-            dir=folder,
-            job_type="pretrain",
-            tags=["pretrain"],
-            **wandb_args,
-        )
+        try:
+            wandb.init(**wandb_args)
+        except Exception as e:
+            logger.info(f"Failed to initialize wandb: {e}\nWhile using arguments: {wandb_args}")
+            if "resume_from" in wandb_args:
+                logger.info("Falling back to allow resuming from the latest run, instead of using resume_from.")
+                wandb_args.pop("resume_from")
+                wandb_args["resume"] = "allow"
+                logger.info(f"Reinitializing wandb using arguments: {wandb_args}")
+            wandb.init(**wandb_args)
 
     def save_checkpoint(epoch):
         save_dict = {
