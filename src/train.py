@@ -8,6 +8,8 @@
 import os
 import time
 
+_GLOBAL_T0 = time.time()
+
 # -- SET ENV VARS FOR NCCL
 os.environ["TORCH_NCCL_TRACE_BUFFER_SIZE"] = "1048576"  # 1MB buffer size
 
@@ -68,7 +70,7 @@ logging.basicConfig(stream=sys.stdout, level=logging.INFO)
 logger = logging.getLogger()
 
 
-def main(args, resume_preempt=False):
+def main(args, resume_preempt=False, timeout=None):
 
     # ----------------------------------------------------------------------- #
     #  PASSED IN PARAMS FROM CONFIG FILE
@@ -617,6 +619,33 @@ def main(args, resume_preempt=False):
             }
             # Send to wandb
             wandb.log(log_dict, step=total_batches)
+
+        if epoch + 1 < num_epochs and timeout is not None:
+            # If this isn't the last epoch, check to see if we have time to do another epoch
+            # Time elapsed since the start of the epoch
+            time_epoch = time.time() - t_start_epoch
+            # Time elapsed since the job was launched
+            time_elapsed = time.time() -_GLOBAL_T0 + 5
+            # timeout is in minutes, so we have to convert it to seconds
+            time_remaining = timeout * 60 - time_elapsed
+            if time_epoch * 1.02 > time_remaining:
+                logger.info(
+                    f"Only {time_remaining / 60:.1f} minutes remaining for the job,"
+                    f" but an epoch takes {time_epoch / 60:.1f} minutes."
+                )
+                if use_wandb:
+                    wandb.mark_preempting()
+                if rank != 0:
+                    pass
+                elif "SLURM_JOB_ID" not in os.environ:
+                    logger.info("Not running on SLURM, so can not requeue.")
+                else:
+                    SLURM_JOB_ID = os.environ["SLURM_JOB_ID"]
+                    logger.info(f"Requeuing job {SLURM_JOB_ID}...")
+                    import subprocess
+                    subprocess.run(["scontrol", "requeue", SLURM_JOB_ID], check=True)
+                    logger.info(f"Waiting for job to be requeued.")
+                    time.sleep(120)  # wait for the job to be requeued
 
 if __name__ == "__main__":
     main()

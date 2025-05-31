@@ -65,10 +65,11 @@ parser.add_argument(
 
 class Trainer:
 
-    def __init__(self, fname='configs.yaml', load_model=None, cpus_per_task=8):
+    def __init__(self, fname='configs.yaml', load_model=None, cpus_per_task=8, timeout=None):
         self.fname = fname
         self.load_model = load_model
         self.cpus_per_task = cpus_per_task
+        self.timeout = timeout
 
     def __call__(self):
         fname = self.fname
@@ -90,13 +91,13 @@ class Trainer:
         params['config_file'] = fname
 
         resume_preempt = False if load_model is None else load_model
-        app_main(args=params, resume_preempt=resume_preempt)
+        app_main(args=params, resume_preempt=resume_preempt, timeout=self.timeout)
 
     def checkpoint(self):
         if hasattr(self, "params") and self.params['logging'].get('use_wandb', False):
             import wandb
             wandb.mark_preempting()
-        fb_trainer = Trainer(self.fname, True)
+        fb_trainer = Trainer(self.fname, True, timeout=self.timeout)
         return submitit.helpers.DelayedSubmission(fb_trainer,)
 
 
@@ -123,7 +124,7 @@ def launch():
     jobs, trainers = [], []
     with executor.batch():
         for cf in config_fnames:
-            fb_trainer = Trainer(cf, args.resume_from, cpus_per_task=args.cpus_per_task)
+            fb_trainer = Trainer(cf, args.resume_from, cpus_per_task=args.cpus_per_task, timeout=args.time)
             job = executor.submit(fb_trainer,)
             trainers.append(fb_trainer)
             jobs.append(job)
