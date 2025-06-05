@@ -78,6 +78,7 @@ def main(args, resume_preempt=False, timeout=None):
 
     # -- META
     use_bfloat16 = args['meta']['use_bfloat16']
+    use_sdpa = args['meta'].get('use_sdpa', False)  # whether to use PyTorch's scaled dot-product attention (flash attention)
     model_name = args['meta']['model_name']
     load_model = args['meta']['load_checkpoint'] or resume_preempt
     r_file = args['meta']['read_checkpoint']
@@ -205,6 +206,7 @@ def main(args, resume_preempt=False, timeout=None):
         num_register_tokens=num_register_tokens,
         pred_register_tokens=pred_register_tokens,
         target_names=target_names,
+        use_sdpa=use_sdpa,
     )
     target_encoder = copy.deepcopy(encoder)
 
