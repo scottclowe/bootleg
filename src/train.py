@@ -321,7 +321,8 @@ def main(args, resume_preempt=False, timeout=None):
             wandb_args["resume"] = "never"
         else:
             total_batches = start_epoch * ipe
-            wandb_args["resume_from"] = f"{wandb_run_id}?_step={total_batches}"
+            # wandb_args["resume_from"] = f"{wandb_run_id}?_step={total_batches}"
+            wandb_args["resume"] = "must"
         try:
             wandb.init(**wandb_args)
         except Exception as e:
