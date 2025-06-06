@@ -94,9 +94,6 @@ class Trainer:
         app_main(args=params, resume_preempt=resume_preempt, timeout=self.timeout)
 
     def checkpoint(self):
-        if hasattr(self, "params") and self.params['logging'].get('use_wandb', False):
-            import wandb
-            wandb.mark_preempting()
         fb_trainer = Trainer(self.fname, True, timeout=self.timeout)
         return submitit.helpers.DelayedSubmission(fb_trainer,)
 

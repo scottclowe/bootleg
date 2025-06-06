@@ -636,8 +636,6 @@ def main(args, resume_preempt=False, timeout=None):
                     f"Only {time_remaining / 60:.1f} minutes remaining for the job,"
                     f" but an epoch takes {time_epoch / 60:.1f} minutes."
                 )
-                if use_wandb:
-                    wandb.mark_preempting()
                 if rank != 0:
                     pass
                 elif "SLURM_JOB_ID" not in os.environ:
