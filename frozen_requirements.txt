@@ -37,5 +37,5 @@ triton==3.3.1
 typing-inspection==0.4.1
 typing_extensions==4.14.0
 urllib3==2.4.0
-wandb==0.19.10
+wandb==0.19.6
 wheel==0.45.1
