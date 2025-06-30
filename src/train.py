@@ -624,6 +624,7 @@ def main(args, resume_preempt=False, timeout=None):
             wandb.log(log_dict, step=total_batches)
 
         if epoch + 1 < num_epochs and timeout is not None:
+            logger.info("Checking whether there is enough time for another epoch...")
             # If this isn't the last epoch, check to see if we have time to do another epoch
             # Time elapsed since the start of the epoch
             time_epoch = time.time() - t_start_epoch
