@@ -646,7 +646,7 @@ def main(args, resume_preempt=False, timeout=None):
                     import subprocess
                     subprocess.run(["scontrol", "requeue", SLURM_JOB_ID], check=True)
                     logger.info(f"Waiting for job to be requeued.")
-                    time.sleep(120)  # wait for the job to be requeued
+                time.sleep(120)  # wait for the job to be requeued
 
 if __name__ == "__main__":
     main()
