@@ -5,6 +5,8 @@
 # LICENSE file in the root directory of this source tree.
 #
 
+from collections import OrderedDict
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -45,7 +47,7 @@ class Attention(nn.Module):
         qk_scale=None,
         attn_drop=0.,
         proj_drop=0.,
-        use_sdpa=True
+        use_sdpa=True,
     ):
         super().__init__()
         self.num_heads = num_heads
@@ -60,10 +62,12 @@ class Attention(nn.Module):
 
     def forward(self, x, mask=None):
         B, N, C = x.shape
-        qkv = self.qkv(x).reshape(B, N, 3, self.num_heads, C // self.num_heads).permute(2, 0, 3, 1, 4)
+        qkv = self.qkv(x).view(B, N, 3, self.num_heads, C // self.num_heads).permute(2, 0, 3, 1, 4).contiguous()
         q, k, v = qkv[0], qkv[1], qkv[2]  # [B, num_heads, N, D]
 
         if self.use_sdpa:
+            # Automatically select the most efficient PyTorch implementation of scaled dot-product attention,
+            # including flash attention.
             with torch.backends.cuda.sdp_kernel():
                 x = F.scaled_dot_product_attention(q, k, v, dropout_p=self.proj_drop_prob)
                 attn = None
@@ -78,6 +82,28 @@ class Attention(nn.Module):
         return x, attn
 
 
+def drop_path(x, drop_prob: float = 0., training: bool = False):
+    if drop_prob == 0. or not training:
+        return x
+    keep_prob = 1 - drop_prob
+    shape = (x.shape[0],) + (1,) * (x.ndim - 1)  # work with diff dim tensors, not just 2D ConvNets
+    random_tensor = keep_prob + torch.rand(shape, dtype=x.dtype, device=x.device)
+    random_tensor.floor_()  # binarize
+    output = x.div(keep_prob) * random_tensor
+    return output
+
+
+class DropPath(nn.Module):
+    """Drop paths (Stochastic Depth) per sample  (when applied in main path of residual blocks).
+    """
+    def __init__(self, drop_prob=None):
+        super(DropPath, self).__init__()
+        self.drop_prob = drop_prob
+
+    def forward(self, x):
+        return drop_path(x, self.drop_prob, self.training)
+
+
 class Block(nn.Module):
     def __init__(
         self,
@@ -88,10 +114,10 @@ class Block(nn.Module):
         qk_scale=None,
         drop=0.,
         attn_drop=0.,
+        drop_path=0.,
         act_layer=nn.GELU,
         norm_layer=nn.LayerNorm,
-        grid_size=None,
-        grid_depth=None,
+        use_sdpa=False,
     ):
         super().__init__()
         self.norm1 = norm_layer(dim)
@@ -101,23 +127,31 @@ class Block(nn.Module):
             qkv_bias=qkv_bias,
             qk_scale=qk_scale,
             attn_drop=attn_drop,
-            proj_drop=drop)
-
+            proj_drop=drop,
+            use_sdpa=use_sdpa,
+        )
+        self.drop_path = DropPath(drop_path) if drop_path > 0. else nn.Identity()
         self.norm2 = norm_layer(dim)
         mlp_hidden_dim = int(dim * mlp_ratio)
         self.mlp = MLP(
             in_features=dim,
             hidden_features=mlp_hidden_dim,
             act_layer=act_layer,
-            drop=drop)
+            drop=drop,
+        )
 
-    def forward(self, x, return_attention=False, mask=None):
-        y, attn = self.attn(self.norm1(x), mask=mask)
-        if return_attention:
+    def forward(self, x, return_attention=False, mask=None, return_intermediaries=False):
+        xn1 = self.norm1(x)
+        r1, attn = self.attn(xn1, mask=mask)
+        if return_attention and not return_intermediaries:
             return attn
-        x = x + y
-        x = x + self.mlp(self.norm2(x))
-        return x
+        x = x + self.drop_path(r1)
+        xn2 = self.norm2(x)
+        r2 = self.mlp(xn2)
+        x = x + self.drop_path(r2)
+        if not return_intermediaries:
+            return x
+        return x, OrderedDict([("norm1", xn1), ("attn", attn), ("res1", r1), ("norm2", xn2), ("res2", r2), ("out", x)])
 
 
 class CrossAttention(nn.Module):
