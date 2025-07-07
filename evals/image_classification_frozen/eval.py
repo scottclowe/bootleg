@@ -31,10 +31,8 @@ from torch.nn.parallel import DistributedDataParallel
 from timm.data import create_transform as timm_make_transforms
 
 import src.models.vision_transformer as vit
+from src.datasets.imagenet1k import make_imagenet1k
 from src.models.attentive_pooler import AttentiveClassifier
-from src.datasets.data_manager import (
-    init_data,
-)
 from src.utils.distributed import (
     init_distributed,
     AllReduce
@@ -75,27 +73,31 @@ def main(args_eval, resume_preempt=False):
     ckp_fname = args_pretrain.get('checkpoint', None)
     tag = args_pretrain.get('write_tag', None)
     use_sdpa = args_pretrain.get('use_sdpa', True)
-    use_SiLU = args_pretrain.get('use_silu', False)
-    tight_SiLU = args_pretrain.get('tight_silu', True)
-    uniform_power = args_pretrain.get('uniform_power', False)
+    # use_SiLU = args_pretrain.get('use_silu', False)
+    # tight_SiLU = args_pretrain.get('tight_silu', True)
+    # uniform_power = args_pretrain.get('uniform_power', False)
     pretrained_path = os.path.join(pretrain_folder, ckp_fname)
     # Optional [for Video model]:
-    tubelet_size = args_pretrain.get('tubelet_size', 2)
-    frames_per_clip = args_pretrain.get('frames_per_clip', 1)
+    # tubelet_size = args_pretrain.get('tubelet_size', 2)
+    # frames_per_clip = args_pretrain.get('frames_per_clip', 1)
 
     # -- DATA
     args_data = args_eval.get('data')
+    num_workers = args_data.get('num_workers')
     dataset_name = args_data.get('dataset_name')
     num_classes = args_data.get('num_classes')
     root_path = args_data.get('root_path', None)
     image_folder = args_data.get('image_folder', None)
-    resolution = args_data.get('resolution', 224)
+    crop_size = resolution = args_data.get('resolution', args_data.get('crop_size', 224))
+    crop_scale = args_data.get('crop_scale', (0.08, 1.0))
 
     # -- OPTIMIZATION
     args_opt = args_eval.get('optimization')
     batch_size = args_opt.get('batch_size')
     num_epochs = args_opt.get('num_epochs')
+    ipe_scale = args_opt.get('ipe_scale')  # scheduler scale factor (def: 1.0)
     wd = args_opt.get('weight_decay')
+    final_wd = args_opt.get('final_weight_decay', wd)
     start_lr = args_opt.get('start_lr')
     lr = args_opt.get('lr')
     final_lr = args_opt.get('final_lr')
@@ -103,8 +105,11 @@ def main(args_eval, resume_preempt=False):
     use_bfloat16 = args_opt.get('use_bfloat16')
 
     # -- EXPERIMENT-ID/TAG (optional)
-    resume_checkpoint = args_eval.get('resume_checkpoint', False) or resume_preempt
+    load_model = resume_checkpoint = args_eval.get('resume_checkpoint', False) or resume_preempt
     eval_tag = args_eval.get('tag', None)
+
+    # -- LOGGING
+    args_logging = args_eval.get('logging')
 
     # ----------------------------------------------------------------------- #
 
@@ -147,13 +152,14 @@ def main(args_eval, resume_preempt=False):
         pretrained=pretrained_path,
         model_name=model_name,
         patch_size=patch_size,
-        frames_per_clip=frames_per_clip,
-        tubelet_size=tubelet_size,
-        uniform_power=uniform_power,
+        # frames_per_clip=frames_per_clip,
+        # tubelet_size=tubelet_size,
+        # uniform_power=uniform_power,
         checkpoint_key=checkpoint_key,
-        use_SiLU=use_SiLU,
-        tight_SiLU=tight_SiLU,
-        use_sdpa=use_sdpa)
+        # use_SiLU=use_SiLU,
+        # tight_SiLU=tight_SiLU,
+        use_sdpa=use_sdpa,
+    )
     encoder.eval()
     for p in encoder.parameters():
         p.requires_grad = False
@@ -170,11 +176,14 @@ def main(args_eval, resume_preempt=False):
         dataset_name=dataset_name,
         root_path=root_path,
         resolution=resolution,
+        crop_scale=crop_scale,
         image_folder=image_folder,
         batch_size=batch_size,
         world_size=world_size,
         rank=rank,
-        training=True)
+        num_workers=num_workers,
+        training=True,
+    )
     val_loader = make_dataloader(
         dataset_name=dataset_name,
         root_path=root_path,
@@ -183,7 +192,9 @@ def main(args_eval, resume_preempt=False):
         batch_size=batch_size,
         world_size=world_size,
         rank=rank,
-        training=False)
+        num_workers=num_workers,
+        training=False,
+    )
     ipe = len(train_loader)
     logger.info(f'Dataloader created... iterations per epoch: {ipe}')
 
@@ -191,13 +202,16 @@ def main(args_eval, resume_preempt=False):
     optimizer, scaler, scheduler, wd_scheduler = init_opt(
         classifier=classifier,
         wd=wd,
+        final_wd=final_wd,
         start_lr=start_lr,
         ref_lr=lr,
         final_lr=final_lr,
         iterations_per_epoch=ipe,
         warmup=warmup,
         num_epochs=num_epochs,
-        use_bfloat16=use_bfloat16)
+        use_bfloat16=use_bfloat16,
+        ipe_scale=ipe_scale,
+    )
     classifier = DistributedDataParallel(classifier, static_graph=True)
 
     # -- load training checkpoint
@@ -221,7 +235,8 @@ def main(args_eval, resume_preempt=False):
             'epoch': epoch,
             'batch_size': batch_size,
             'world_size': world_size,
-            'lr': lr
+            'lr': lr,
+            'config': args_eval,
         }
         if rank == 0:
             torch.save(save_dict, latest_path)
@@ -229,6 +244,14 @@ def main(args_eval, resume_preempt=False):
     # TRAIN LOOP
     for epoch in range(start_epoch, num_epochs):
         logger.info('Epoch %d' % (epoch + 1))
+        # -- update distributed-data-loader epoch
+        if hasattr(train_loader.sampler, "set_epoch"):
+            train_loader.sampler.set_epoch(epoch)
+        # -- seed each GPU worker's RNG with a seed based on the epoch number
+        #    to ensure stability in augmentations even in the event of preemption
+        np.random.seed(_GLOBAL_SEED + rank + epoch * world_size)
+        torch.manual_seed(_GLOBAL_SEED + rank + epoch * world_size)
+
         train_acc = run_one_epoch(
             device=device,
             training=True,
@@ -383,7 +406,9 @@ def make_dataloader(
     batch_size,
     world_size,
     rank,
+    num_workers=8,
     resolution=224,
+    crop_scale=(0.08, 1.0),
     training=False,
     subset_file=None
 ):
@@ -394,6 +419,7 @@ def make_dataloader(
         transform = timm_make_transforms(
             input_size=resolution,
             is_training=training,
+            scale=crop_scale,
             auto_augment='original',
             interpolation='bicubic',
             re_prob=0.25,
@@ -408,18 +434,19 @@ def make_dataloader(
             transforms.ToTensor(),
             transforms.Normalize(normalization[0], normalization[1])])
 
-    data_loader, _ = init_data(
-        data=dataset_name,
+    _, data_loader, sampler = make_imagenet1k(
         transform=transform,
         batch_size=batch_size,
+        num_workers=num_workers,
         world_size=world_size,
         rank=rank,
         root_path=root_path,
         image_folder=image_folder,
         training=training,
         copy_data=False,
-        drop_last=False,
-        subset_file=subset_file)
+        drop_last=None,
+        subset_file=subset_file,
+    )
     return data_loader
 
 
@@ -430,7 +457,7 @@ def init_model(
     patch_size=16,
     crop_size=224,
     # Video specific parameters
-    frames_per_clip=16,
+    frames_per_clip=1,
     tubelet_size=2,
     use_sdpa=False,
     use_SiLU=False,
@@ -439,14 +466,14 @@ def init_model(
     checkpoint_key='target_encoder'
 ):
     encoder = vit.__dict__[model_name](
-        img_size=crop_size,
+        img_size=[crop_size],
         patch_size=patch_size,
-        num_frames=frames_per_clip,
-        tubelet_size=tubelet_size,
-        uniform_power=uniform_power,
+        # num_frames=frames_per_clip,
+        # tubelet_size=tubelet_size,
+        # uniform_power=uniform_power,
         use_sdpa=use_sdpa,
-        use_SiLU=use_SiLU,
-        tight_SiLU=tight_SiLU,
+        # use_SiLU=use_SiLU,
+        # tight_SiLU=tight_SiLU,
     )
     if frames_per_clip > 1:
         def forward_prehook(module, input):
@@ -471,7 +498,8 @@ def init_opt(
     wd=1e-6,
     final_wd=1e-6,
     final_lr=0.0,
-    use_bfloat16=False
+    use_bfloat16=False,
+    ipe_scale=1.0,
 ):
     param_groups = [
         {
@@ -493,11 +521,11 @@ def init_opt(
         start_lr=start_lr,
         ref_lr=ref_lr,
         final_lr=final_lr,
-        T_max=int(num_epochs*iterations_per_epoch))
+        T_max=int(ipe_scale*num_epochs*iterations_per_epoch))
     wd_scheduler = CosineWDSchedule(
         optimizer,
         ref_wd=wd,
         final_wd=final_wd,
-        T_max=int(num_epochs*iterations_per_epoch))
+        T_max=int(ipe_scale*num_epochs*iterations_per_epoch))
     scaler = torch.cuda.amp.GradScaler() if use_bfloat16 else None
     return optimizer, scaler, scheduler, wd_scheduler
