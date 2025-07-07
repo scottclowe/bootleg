@@ -348,6 +348,7 @@ def main(args, resume_preempt=False, timeout=None):
             'batch_size': batch_size,
             'world_size': world_size,
             'lr': lr,
+            'config': args,
             'run_id': wandb_run_id,
         }
         if rank == 0:
