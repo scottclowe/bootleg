@@ -50,6 +50,9 @@ parser.add_argument(
     '--cpus-per-task', type=int, default=8,
     help='num. cpus to request for each task')
 parser.add_argument(
+    '--gres', type=str,
+    help='generic resources to request for job, e.g. gpu:a40:2')
+parser.add_argument(
     '--qos', type=str,
     help='quality of service to request for job')
 parser.add_argument(
@@ -111,6 +114,7 @@ def launch():
         tasks_per_node=args.tasks_per_node,
         cpus_per_task=args.cpus_per_task,
         gpus_per_node=args.tasks_per_node,
+        slurm_gres=args.gres,
         slurm_qos=args.qos,
         slurm_account=args.account,
         slurm_exclude=args.exclude,
