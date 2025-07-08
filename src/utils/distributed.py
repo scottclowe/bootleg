@@ -15,7 +15,17 @@ from logging import getLogger
 logger = getLogger()
 
 
-def init_distributed(port=40113, rank_and_world_size=(None, None)):
+def init_distributed(port=None, rank_and_world_size=(None, None)):
+
+    if port is not None:
+        pass
+    elif 'MASTER_PORT' in os.environ:
+        port = int(os.environ.get('MASTER_PORT'))
+    elif 'SLURM_JOB_ID' in os.environ:
+        # Use SLURM_JOB_ID to create a unique port number
+        port = 49152 + (int(os.environ['SLURM_JOB_ID']) % 16384)
+    else:
+        port = 40113
 
     if dist.is_available() and dist.is_initialized():
         return dist.get_world_size(), dist.get_rank()
