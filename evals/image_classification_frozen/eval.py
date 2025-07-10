@@ -415,7 +415,7 @@ def make_dataloader(
     normalization = ((0.485, 0.456, 0.406),
                      (0.229, 0.224, 0.225))
     if training:
-        logger.info('implementing auto-agument strategy')
+        logger.info('implementing auto-augment strategy')
         transform = timm_make_transforms(
             input_size=resolution,
             is_training=training,
