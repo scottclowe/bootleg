@@ -23,6 +23,7 @@ logger = logging.getLogger()
 parser = argparse.ArgumentParser()
 parser.add_argument(
     '--folder', type=str,
+    default='slogs',
     help='location to save submitit logs')
 parser.add_argument(
     '--batch-launch', action='store_true',
