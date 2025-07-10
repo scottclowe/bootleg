@@ -24,7 +24,7 @@ parser = argparse.ArgumentParser()
 parser.add_argument(
     '--folder', type=str,
     help='location to save submitit logs',
-    default='/fsx-jepa/massran/submitit/')
+    default='slogs_eval')
 parser.add_argument(
     '--exclude', type=str,
     help='nodes to exclude from training',
@@ -42,6 +42,28 @@ parser.add_argument(
 parser.add_argument(
     '--time', type=int, default=4300,
     help='time in minutes to run job')
+parser.add_argument(
+    '--nodes', type=int, default=1,
+    help='num. nodes to request for job')
+parser.add_argument(
+    '--tasks-per-node', type=int, default=1,
+    help='num. procs to per node')
+group = parser.add_mutually_exclusive_group()
+group.add_argument(
+    '--mem', "--mem-per-node", type=str,
+    help='memory per node to request for job')
+group.add_argument(
+    '--mem-per-gpu', type=str, default='40G',
+    help='memory per gpu to request for job')
+parser.add_argument(
+    '--cpus-per-task', type=int, default=8,
+    help='num. cpus to request for each task')
+parser.add_argument(
+    '--qos', type=str,
+    help='quality of service to request for job')
+parser.add_argument(
+    '--account', type=str,
+    help='account to use for job')
 
 
 class Trainer:
@@ -73,12 +95,11 @@ class Trainer:
 def launch_evals_with_parsed_args(
     args_for_evals,
     submitit_folder,
-    partition='learnlab,learnfair',
     timeout=4300,
-    nodes=1,
-    tasks_per_node=1,
     delay_seconds=10,
-    exclude_nodes=None
+    mem_per_node=None,
+    mem_per_gpu=None,
+    **kwargs,
 ):
     if not isinstance(args_for_evals, list):
         logger.info(f'Passed in eval-args of type {type(args_for_evals)}')
@@ -90,16 +111,15 @@ def launch_evals_with_parsed_args(
         folder=os.path.join(submitit_folder, 'job_%j'),
         slurm_max_num_timeout=20)
     executor.update_parameters(
-        slurm_partition=partition,
-        slurm_mem_per_gpu='55G',
         timeout_min=timeout,
-        nodes=nodes,
-        tasks_per_node=tasks_per_node,
-        cpus_per_task=12,
-        gpus_per_node=tasks_per_node)
-
-    if exclude_nodes is not None:
-        executor.update_parameters(slurm_exclude=exclude_nodes)
+        **kwargs,
+    )
+    if mem_per_node is not None:
+        executor.update_parameters(slurm_mem=mem_per_node)
+    elif mem_per_gpu is not None:
+        executor.update_parameters(slurm_mem_per_gpu=mem_per_gpu)
+    else:
+        executor.update_parameters(slurm_mem_per_gpu='40G')
 
     jobs, trainers = [], []
     with executor.batch():
@@ -131,13 +151,13 @@ def launch_evals():
     # ---------------------------------------------------------------------- #
     # 2. Parse each yaml config file as a dict and place in list
     # ---------------------------------------------------------------------- #
-    nodes, tasks_per_node = None, None
+    nodes, tasks_per_node = args.nodes, args.tasks_per_node
     configs = []
     for f in config_fnames:
         with open(f, 'r') as y_file:
             _params = yaml.load(y_file, Loader=yaml.FullLoader)
-            nodes = int(_params.get('nodes'))
-            tasks_per_node = int(_params.get('tasks_per_node'))
+            nodes = int(_params.get('nodes', nodes))
+            tasks_per_node = int(_params.get('tasks_per_node', tasks_per_node))
             configs += [_params]
     logger.info(f'Loaded {len(configs)} config files')
     logger.info(f'Running all jobs with {nodes=} / {tasks_per_node=}')
@@ -149,11 +169,18 @@ def launch_evals():
     launch_evals_with_parsed_args(
         args_for_evals=configs,
         submitit_folder=args.folder,
-        partition=args.partition,
         timeout=args.time,
+        slurm_partition=args.partition,
         nodes=nodes,
         tasks_per_node=tasks_per_node,
-        exclude_nodes=args.exclude)
+        cpus_per_task=args.cpus_per_task,
+        gpus_per_node=args.tasks_per_node,
+        mem_per_node=args.mem,
+        mem_per_gpu=args.mem_per_gpu,
+        slurm_qos=args.qos,
+        slurm_account=args.account,
+        slurm_exclude=args.exclude,
+    )
     # ---------------------------------------------------------------------- #
 
 
