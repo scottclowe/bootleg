@@ -429,7 +429,7 @@ def make_dataloader(
             std=normalization[1])
     else:
         transform = transforms.Compose([
-            transforms.Resize(size=int(resolution * 256/224)),
+            transforms.Resize(size=int(np.round(resolution * 256/224))),
             transforms.CenterCrop(size=resolution),
             transforms.ToTensor(),
             transforms.Normalize(normalization[0], normalization[1])])
