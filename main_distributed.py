@@ -44,8 +44,12 @@ parser.add_argument(
 parser.add_argument(
     '--time', type=int, default=4300,
     help='time in minutes to run job')
-parser.add_argument(
-    '--mem-per-gpu', type=str, default='40G',
+group = parser.add_mutually_exclusive_group()
+group.add_argument(
+    '--mem', "--mem-per-node", type=str,
+    help='memory per node to request for job')
+group.add_argument(
+    '--mem-per-gpu', type=str,
     help='memory per gpu to request for job')
 parser.add_argument(
     '--cpus-per-task', type=int, default=8,
@@ -109,7 +113,6 @@ def launch():
     )
     executor.update_parameters(
         slurm_partition=args.partition,
-        slurm_mem_per_gpu=args.mem_per_gpu,
         timeout_min=args.time,
         nodes=args.nodes,
         tasks_per_node=args.tasks_per_node,
@@ -120,6 +123,12 @@ def launch():
         slurm_account=args.account,
         slurm_exclude=args.exclude,
     )
+    if args.mem is not None:
+        executor.update_parameters(slurm_mem=args.mem)
+    elif args.mem_per_gpu is not None:
+        executor.update_parameters(slurm_mem_per_gpu=args.mem_per_gpu)
+    else:
+        executor.update_parameters(slurm_mem_per_gpu='40G')
 
     config_fnames = [args.fname]
 
