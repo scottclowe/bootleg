@@ -36,7 +36,7 @@ def make_imagenet1k(
     subset_file=None
 ):
     if drop_last is None:
-        drop_last = not training
+        drop_last = training
     dataset = ImageNet(
         root=root_path,
         image_folder=image_folder,
