@@ -328,7 +328,7 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
         np.random.seed(_GLOBAL_SEED + rank + epoch * world_size)
         torch.manual_seed(_GLOBAL_SEED + rank + epoch * world_size)
 
-        train_acc = run_one_epoch(
+        train_acc, total_batches = run_one_epoch(
             device=device,
             training=True,
             encoder=encoder,
@@ -344,7 +344,7 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
             use_wandb=use_wandb,
         )
 
-        val_acc = run_one_epoch(
+        val_acc, _ = run_one_epoch(
             device=device,
             training=False,
             encoder=encoder,
@@ -357,6 +357,7 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
             use_bfloat16=use_bfloat16,
             epoch=epoch,
             num_epochs=num_epochs,
+            total_batches=total_batches,
         )
 
         logger.info('[%5d] train: %.3f%% test: %.3f%%' % (epoch + 1, train_acc, val_acc))
@@ -404,15 +405,16 @@ def run_one_epoch(
     epoch=None,
     num_epochs=None,
     use_wandb=False,
+    total_batches=None,
 ):
     if use_wandb:
         if epoch is None:
             raise ValueError("Epoch must be provided when logging with wandb.")
 
         import wandb
-        world_size = torch.distributed.get_world_size() if torch.distributed.is_initialized() else 1
         ipe = len(data_loader)
 
+    world_size = torch.distributed.get_world_size() if torch.distributed.is_initialized() else 1
     log_freq = 20
     partition = "train" if training else "val"
     classifier.train(mode=training)
@@ -424,6 +426,7 @@ def run_one_epoch(
     time_enc_meter = AverageMeter()
     time_clf_meter = AverageMeter()
     time_backward_meter = AverageMeter()
+    epoch_samples_seen = 0
 
     # Initialize batch timer
     t_start_epoch = t_end_batch = time.time()
@@ -499,6 +502,7 @@ def run_one_epoch(
         time_meter.update(etime)
         time_enc_meter.update(etime_enc)
         time_clf_meter.update(etime_clf)
+        epoch_samples_seen += len(imgs) * world_size
 
         # -- Logging
         if (itr % log_freq == 0) or np.isnan(loss) or np.isinf(loss) or itr == len(data_loader) - 1:
@@ -517,7 +521,7 @@ def run_one_epoch(
                 batch_size_all = len(imgs) * world_size
                 throughput = batch_size_all / (time.time() - t_end_batch)
                 total_batches = epoch * ipe + itr + 1
-                n_samples_seen = total_batches * batch_size_all
+                n_samples_seen = epoch * ipe * batch_size_all + epoch_samples_seen
                 # Record the stats
                 log_dict = {
                     f"Eval/AttProbe/stepwise/{partition}/epoch": epoch,
@@ -546,16 +550,13 @@ def run_one_epoch(
     if use_wandb:
         # Throughput is the number of samples processed per second
         batch_size_all = len(imgs) * world_size
-        throughput = batch_size_all * ipe / (time.time() - t_start_epoch)
-        total_batches = epoch * ipe + itr + 1
-        n_samples_seen = total_batches * batch_size_all
+        throughput = epoch_samples_seen / (time.time() - t_start_epoch)
+        if training:
+            total_batches = epoch * ipe + itr + 1
+            n_samples_seen = epoch * ipe * batch_size_all + epoch_samples_seen
         # Record the stats
         log_dict = {
-            f"Eval/AttProbe/stepwise/{partition}/epoch": epoch,
-            f"Eval/AttProbe/stepwise/{partition}/epoch_progress": epoch + 1,
-            f"Eval/AttProbe/stepwise/{partition}/n_samples_seen": n_samples_seen,
-            f"Eval/AttProbe/epochwise/{partition}/epoch": epoch,
-            f"Eval/AttProbe/epochwise/{partition}/n_samples_seen": n_samples_seen,
+            f"Eval/AttProbe/epochwise/epoch": epoch,
             f"Eval/AttProbe/epochwise/{partition}/throughput": throughput,
             f"Eval/AttProbe/epochwise/{partition}/loss": loss_meter.avg,
             f"Eval/AttProbe/epochwise/{partition}/top1": top1_meter.avg,
@@ -566,11 +567,15 @@ def run_one_epoch(
             f"Eval/AttProbe/epochwise/{partition}/duration/overall": time.time() - t_start_epoch,
         }
         if training:
+            log_dict[f"Eval/AttProbe/stepwise/{partition}/epoch"] = epoch
+            log_dict[f"Eval/AttProbe/stepwise/{partition}/epoch_progress"] = epoch + 1
+            log_dict[f"Eval/AttProbe/stepwise/{partition}/n_samples_seen"] = n_samples_seen
+            log_dict[f"Eval/AttProbe/epochwise/{partition}/n_samples_seen"] = n_samples_seen
             log_dict[f"Eval/AttProbe/epochwise/{partition}/duration/backward"] = time_backward_meter.sum / 1000
         # Send to wandb
         wandb.log(log_dict, step=total_batches)
 
-    return top1_meter.avg
+    return top1_meter.avg, total_batches
 
 
 def load_checkpoint(
