@@ -1,7 +1,7 @@
 eval_name: image_classification_frozen
 resume_checkpoint: true
 logging:
-  tag: in1k-attentive-probe
+  tag: in1k-linear-probe
 data:
   root_path: /datasets/
   image_folder: imagenet/
@@ -9,10 +9,11 @@ data:
   resolution: 224
   dataset_name: ImageNet-1k
   num_workers: 8
-  auto_augment: original
-  interpolation: bicubic
-  re_prob: 0.25
+  auto_augment: false
+  interpolation: bilinear
+  re_prob: 0.0
 optimization:
+  classifier_type: linear
   num_epochs: 20
   batch_size: 1024
   weight_decay: 0.001
@@ -29,5 +30,5 @@ pretrain:
   use_sdpa: true
   patch_size: 16
   folder: checkpoints/in1k_vitb16_ep300/
-  checkpoint: jepa-latest.pth.tar  # name of pretrained model file inside folder
-  write_tag: jepa
+  checkpoint: linprobe-latest.pth.tar  # name of pretrained model file inside folder
+  write_tag: linprobe

@@ -106,6 +106,7 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
 
     # -- OPTIMIZATION
     args_opt = args_eval.get('optimization')
+    classifier_type = args_opt.get('classifier_type', 'attentive')
     batch_size = args_opt.get('batch_size')
     num_epochs = args_opt.get('num_epochs')
     ipe_scale = args_opt.get('ipe_scale')  # scheduler scale factor (def: 1.0)
@@ -199,12 +200,27 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
         p.requires_grad = False
 
     # -- init classifier
-    classifier = AttentiveClassifier(
-        embed_dim=encoder.embed_dim,
-        num_heads=encoder.num_heads,
-        depth=1,
-        num_classes=num_classes
-    ).to(device)
+    if classifier_type == "attentive":
+        classifier = AttentiveClassifier(
+            embed_dim=encoder.embed_dim,
+            num_heads=encoder.num_heads,
+            depth=1,
+            num_classes=num_classes
+        )
+        classifier_type_sh = "AP"
+    elif classifier_type == "linear":
+        class AvgPoolDim1(torch.nn.Module):
+            def forward(self, x):
+                return x.mean(dim=1)
+
+        classifier = torch.nn.Sequential(
+            AvgPoolDim1(),
+            torch.nn.Linear(encoder.embed_dim, num_classes),
+        )
+        classifier_type_sh = "LP"
+    else:
+        raise ValueError(f'Unknown classifier type: {classifier_type}')
+    classifier = classifier.to(device)
 
     # -- seed each GPU worker with a different seed, to remove correlated randomness
     np.random.seed(_GLOBAL_SEED + rank)
@@ -274,7 +290,7 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
     if use_wandb:
         import wandb
 
-        wandb_run_name = "attprobe__" + os.path.basename(pretrain_folder.strip("/"))
+        wandb_run_name = f"{classifier_type_sh}__" + os.path.basename(pretrain_folder.strip("/"))
         if wandb_run_id is None:
             wandb_run_id = os.environ.get("SLURM_JOB_ID", None)
             if wandb_run_id is not None and os.environ.get("SLURM_CLUSTER_NAME", "") != "":
@@ -285,8 +301,8 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
             "id": wandb_run_id,
             "config": dict(args_eval, pretrain_id=pretraining_info["run_id"], pretrain_epoch=pretraining_info["epoch"]),
             "dir": folder,
-            "job_type": "attentive_probe",
-            "tags": ["eval", "image_classification_frozen", "attentive_probe"],
+            "job_type": f"{classifier_type}_probe",
+            "tags": ["eval", "image_classification_frozen", f"{classifier_type}_probe"],
         }
         if start_epoch == 0:
             wandb_args["resume"] = "never"
@@ -348,6 +364,7 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
             epoch=epoch,
             num_epochs=num_epochs,
             use_wandb=use_wandb,
+            wandb_prefix=f"{classifier_type.title()}Probe",
         )
 
         val_acc, _ = run_one_epoch(
@@ -364,6 +381,7 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
             epoch=epoch,
             num_epochs=num_epochs,
             total_batches=total_batches,
+            wandb_prefix=f"{classifier_type.title()}Probe",
         )
 
         logger.info('[%5d] train: %.3f%% test: %.3f%%' % (epoch + 1, train_acc, val_acc))
@@ -412,6 +430,7 @@ def run_one_epoch(
     num_epochs=None,
     use_wandb=False,
     total_batches=None,
+    wandb_prefix="Eval",
 ):
     if use_wandb:
         if epoch is None:
@@ -530,20 +549,20 @@ def run_one_epoch(
                 n_samples_seen = epoch * ipe * batch_size_all + epoch_samples_seen
                 # Record the stats
                 log_dict = {
-                    f"Eval/AttProbe/stepwise/{partition}/epoch": epoch,
-                    f"Eval/AttProbe/stepwise/{partition}/epoch_progress": epoch_progress,
-                    f"Eval/AttProbe/stepwise/{partition}/n_samples_seen": n_samples_seen,
-                    f"Eval/AttProbe/stepwise/{partition}/throughput": throughput,
-                    f"Eval/AttProbe/stepwise/{partition}/lr": _new_lr,
-                    f"Eval/AttProbe/stepwise/{partition}/wd": _new_wd,
-                    f"Eval/AttProbe/stepwise/{partition}/loss": loss,
-                    f"Eval/AttProbe/stepwise/{partition}/top1": top1_acc,
-                    f"Eval/AttProbe/stepwise/{partition}/duration/dataloader": etime_data,
-                    f"Eval/AttProbe/stepwise/{partition}/duration/model": etime / 1000,
-                    f"Eval/AttProbe/stepwise/{partition}/duration/encoder": etime_enc / 1000,
-                    f"Eval/AttProbe/stepwise/{partition}/duration/classifier": etime_clf / 1000,
-                    f"Eval/AttProbe/stepwise/{partition}/duration/backward": time_backward_meter.val / 1000,
-                    f"Eval/AttProbe/stepwise/{partition}/duration/overall": time.time() - t_end_batch,
+                    f"{wandb_prefix}/stepwise/{partition}/epoch": epoch,
+                    f"{wandb_prefix}/stepwise/{partition}/epoch_progress": epoch_progress,
+                    f"{wandb_prefix}/stepwise/{partition}/n_samples_seen": n_samples_seen,
+                    f"{wandb_prefix}/stepwise/{partition}/throughput": throughput,
+                    f"{wandb_prefix}/stepwise/{partition}/lr": _new_lr,
+                    f"{wandb_prefix}/stepwise/{partition}/wd": _new_wd,
+                    f"{wandb_prefix}/stepwise/{partition}/loss": loss,
+                    f"{wandb_prefix}/stepwise/{partition}/top1": top1_acc,
+                    f"{wandb_prefix}/stepwise/{partition}/duration/dataloader": etime_data,
+                    f"{wandb_prefix}/stepwise/{partition}/duration/model": etime / 1000,
+                    f"{wandb_prefix}/stepwise/{partition}/duration/encoder": etime_enc / 1000,
+                    f"{wandb_prefix}/stepwise/{partition}/duration/classifier": etime_clf / 1000,
+                    f"{wandb_prefix}/stepwise/{partition}/duration/backward": time_backward_meter.val / 1000,
+                    f"{wandb_prefix}/stepwise/{partition}/duration/overall": time.time() - t_end_batch,
                 }
                 # Send to wandb
                 wandb.log(log_dict, step=total_batches)
@@ -562,22 +581,22 @@ def run_one_epoch(
             n_samples_seen = epoch * ipe * batch_size_all + epoch_samples_seen
         # Record the stats
         log_dict = {
-            f"Eval/AttProbe/epochwise/epoch": epoch,
-            f"Eval/AttProbe/epochwise/{partition}/throughput": throughput,
-            f"Eval/AttProbe/epochwise/{partition}/loss": loss_meter.avg,
-            f"Eval/AttProbe/epochwise/{partition}/top1": top1_meter.avg,
-            f"Eval/AttProbe/epochwise/{partition}/duration/dataloader": time_data.sum,
-            f"Eval/AttProbe/epochwise/{partition}/duration/model": time_meter.sum / 1000,
-            f"Eval/AttProbe/epochwise/{partition}/duration/encoder": time_enc_meter.sum / 1000,
-            f"Eval/AttProbe/epochwise/{partition}/duration/classifier": time_clf_meter.sum / 1000,
-            f"Eval/AttProbe/epochwise/{partition}/duration/overall": time.time() - t_start_epoch,
+            f"{wandb_prefix}/epochwise/epoch": epoch,
+            f"{wandb_prefix}/epochwise/{partition}/throughput": throughput,
+            f"{wandb_prefix}/epochwise/{partition}/loss": loss_meter.avg,
+            f"{wandb_prefix}/epochwise/{partition}/top1": top1_meter.avg,
+            f"{wandb_prefix}/epochwise/{partition}/duration/dataloader": time_data.sum,
+            f"{wandb_prefix}/epochwise/{partition}/duration/model": time_meter.sum / 1000,
+            f"{wandb_prefix}/epochwise/{partition}/duration/encoder": time_enc_meter.sum / 1000,
+            f"{wandb_prefix}/epochwise/{partition}/duration/classifier": time_clf_meter.sum / 1000,
+            f"{wandb_prefix}/epochwise/{partition}/duration/overall": time.time() - t_start_epoch,
         }
         if training:
-            log_dict[f"Eval/AttProbe/stepwise/{partition}/epoch"] = epoch
-            log_dict[f"Eval/AttProbe/stepwise/{partition}/epoch_progress"] = epoch + 1
-            log_dict[f"Eval/AttProbe/stepwise/{partition}/n_samples_seen"] = n_samples_seen
-            log_dict[f"Eval/AttProbe/epochwise/{partition}/n_samples_seen"] = n_samples_seen
-            log_dict[f"Eval/AttProbe/epochwise/{partition}/duration/backward"] = time_backward_meter.sum / 1000
+            log_dict[f"{wandb_prefix}/stepwise/{partition}/epoch"] = epoch
+            log_dict[f"{wandb_prefix}/stepwise/{partition}/epoch_progress"] = epoch + 1
+            log_dict[f"{wandb_prefix}/stepwise/{partition}/n_samples_seen"] = n_samples_seen
+            log_dict[f"{wandb_prefix}/epochwise/{partition}/n_samples_seen"] = n_samples_seen
+            log_dict[f"{wandb_prefix}/epochwise/{partition}/duration/backward"] = time_backward_meter.sum / 1000
         # Send to wandb
         wandb.log(log_dict, step=total_batches)
 
