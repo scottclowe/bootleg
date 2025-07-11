@@ -40,6 +40,9 @@ parser.add_argument(
     help='yaml file containing config file names to launch',
     default='configs.yaml')
 parser.add_argument(
+    '--pretrained-checkpoint', type=str,
+    help='path to pretrained checkpoint')
+parser.add_argument(
     '--partition', type=str,
     help='cluster partition to submit jobs on')
 parser.add_argument(
@@ -71,12 +74,13 @@ parser.add_argument(
 
 class Trainer:
 
-    def __init__(self, args_eval=None, resume_preempt=None, cpus_per_task=8, timeout=None):
+    def __init__(self, args_eval=None, resume_preempt=None, cpus_per_task=8, timeout=None, pretrained_checkpoint=None):
         self.eval_name = args_eval['eval_name']
         self.args_eval = args_eval
         self.resume_preempt = resume_preempt
         self.cpus_per_task = cpus_per_task
         self.timeout = timeout
+        self.pretrained_checkpoint = pretrained_checkpoint
 
     def __call__(self):
         eval_name = self.eval_name
@@ -95,16 +99,18 @@ class Trainer:
             args_eval=args_eval,
             resume_preempt=resume_preempt,
             timeout=self.timeout,
+            pretrained_checkpoint=self.pretrained_checkpoint,
         )
 
     def checkpoint(self):
-        fb_trainer = Trainer(self.args_eval, True, timeout=self.timeout)
+        fb_trainer = Trainer(self.args_eval, True, timeout=self.timeout, pretrained_checkpoint=self.pretrained_checkpoint)
         return submitit.helpers.DelayedSubmission(fb_trainer,)
 
 
 def launch_evals_with_parsed_args(
     args_for_evals,
     submitit_folder,
+    pretrained_checkpoint=None,
     timeout=4300,
     delay_seconds=10,
     mem_per_node=None,
@@ -134,7 +140,12 @@ def launch_evals_with_parsed_args(
     jobs, trainers = [], []
     with executor.batch():
         for ae in args_for_evals:
-            fb_trainer = Trainer(ae, cpus_per_task=args.cpus_per_task, timeout=args.time)
+            fb_trainer = Trainer(
+                ae,
+                cpus_per_task=args.cpus_per_task,
+                timeout=args.time,
+                pretrained_checkpoint=pretrained_checkpoint,
+            )
             job = executor.submit(fb_trainer,)
             trainers.append(fb_trainer)
             jobs.append(job)
@@ -179,6 +190,7 @@ def launch_evals():
     launch_evals_with_parsed_args(
         args_for_evals=configs,
         submitit_folder=args.folder,
+        pretrained_checkpoint=args.pretrained_checkpoint,
         timeout=args.time,
         slurm_partition=args.partition,
         nodes=nodes,

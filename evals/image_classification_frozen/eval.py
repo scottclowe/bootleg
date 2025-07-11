@@ -61,7 +61,13 @@ torch.backends.cudnn.benchmark = True
 pp = pprint.PrettyPrinter(indent=4)
 
 
-def main(args_eval, resume_preempt=False, timeout=None):
+def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=None):
+
+    if pretrained_checkpoint is not None:
+        logger.info(f'Using pretrained checkpoint override: {pretrained_checkpoint}')
+        pretrain_folder, ckp_fname = os.path.split(pretrained_checkpoint)
+        args_eval['pretrain']['folder'] = pretrain_folder
+        args_eval['pretrain']['checkpoint'] = ckp_fname
 
     # ----------------------------------------------------------------------- #
     #  PASSED IN PARAMS FROM CONFIG FILE
