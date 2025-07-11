@@ -280,7 +280,10 @@ def main(args_eval, resume_preempt=False):
             scheduler=scheduler,
             wd_scheduler=wd_scheduler,
             data_loader=train_loader,
-            use_bfloat16=use_bfloat16)
+            use_bfloat16=use_bfloat16,
+            epoch=epoch,
+            num_epochs=num_epochs,
+        )
 
         val_acc = run_one_epoch(
             device=device,
@@ -292,7 +295,10 @@ def main(args_eval, resume_preempt=False):
             scheduler=scheduler,
             wd_scheduler=wd_scheduler,
             data_loader=val_loader,
-            use_bfloat16=use_bfloat16)
+            use_bfloat16=use_bfloat16,
+            epoch=epoch,
+            num_epochs=num_epochs,
+        )
 
         logger.info('[%5d] train: %.3f%% test: %.3f%%' % (epoch + 1, train_acc, val_acc))
         if rank == 0:
@@ -311,6 +317,8 @@ def run_one_epoch(
     wd_scheduler,
     data_loader,
     use_bfloat16,
+    epoch=None,
+    num_epochs=None,
 ):
 
     classifier.train(mode=training)
@@ -361,9 +369,14 @@ def run_one_epoch(
             optimizer.zero_grad()
 
         if itr % 20 == 0:
-            logger.info('[%5d] %.3f%% (loss: %.3f) [mem: %.2e]'
-                        % (itr, top1_meter.avg, loss,
-                           torch.cuda.max_memory_allocated() / 1024.**2))
+            logger.info(
+                "["
+                f"{epoch + 1}/{num_epochs}, " if epoch is not None else ""
+                f"{itr + 1:5d}/{len(data_loader):5d}]"
+                f" top1: {top1_meter.avg:7.3f}"
+                f" loss: {loss.item():.3f}"
+                f" [mem: {torch.cuda.max_memory_allocated() / 1024.**2:.2e} MB]"
+            )
 
     return top1_meter.avg
 
