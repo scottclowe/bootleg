@@ -322,7 +322,7 @@ def run_one_epoch(
             scheduler.step()
             wd_scheduler.step()
 
-        with torch.cuda.amp.autocast(dtype=torch.float16, enabled=use_bfloat16):
+        with torch.cuda.amp.autocast(dtype=torch.bfloat16, enabled=use_bfloat16):
 
             imgs, labels = data[0].to(device), data[1].to(device)
             with torch.no_grad():
