@@ -418,6 +418,12 @@ def run_one_epoch(
     classifier.train(mode=training)
     criterion = torch.nn.CrossEntropyLoss()
     top1_meter = AverageMeter()
+    loss_meter = AverageMeter()
+    time_meter = AverageMeter()
+    time_data = AverageMeter()
+    time_enc_meter = AverageMeter()
+    time_clf_meter = AverageMeter()
+    time_backward_meter = AverageMeter()
 
     # Initialize batch timer
     t_start_epoch = t_end_batch = time.time()
@@ -428,6 +434,10 @@ def run_one_epoch(
             logger.info(f"imgs input shape...........: {data[0].shape}")
             logger.info(f"targets shape..............: {data[1].shape}")
 
+        # Measure time taken to load the batch
+        etime_data = time.time() - t_end_batch
+        time_data.update(etime_data)
+
         if training:
             _new_lr = scheduler.step()
             _new_wd = wd_scheduler.step()
@@ -436,7 +446,13 @@ def run_one_epoch(
 
             imgs, labels = data[0].to(device), data[1].to(device)
             with torch.no_grad():
+                start = torch.cuda.Event(enable_timing=True)
+                encoder_end = torch.cuda.Event(enable_timing=True)
+                classifier_end = torch.cuda.Event(enable_timing=True)
+                start.record()
                 outputs = encoder(imgs)
+                encoder_end.record()
+                torch.cuda.synchronize()
                 if itr == 0:
                     logger.info(f"encoder output shape.......: {outputs.shape}")
                 if not training:
@@ -453,7 +469,13 @@ def run_one_epoch(
         top1_acc = float(AllReduce.apply(top1_acc))
         top1_meter.update(top1_acc)
 
+        classifier_end.record()
+        torch.cuda.synchronize()
+        etime_enc = start.elapsed_time(encoder_end)
+        etime_clf = encoder_end.elapsed_time(classifier_end)
+
         if training:
+            backward_end = torch.cuda.Event(enable_timing=True)
             if use_bfloat16:
                 scaler.scale(loss).backward()
                 scaler.unscale_(optimizer)
@@ -465,8 +487,18 @@ def run_one_epoch(
                 torch.nn.utils.clip_grad_norm_(classifier.parameters(), 1.0)
                 optimizer.step()
             optimizer.zero_grad()
+            backward_end.record()
+            torch.cuda.synchronize()
+            time_backward_meter.update(start.elapsed_time(backward_end))
+            etime = start.elapsed_time(backward_end)
+        else:
+            etime = start.elapsed_time(classifier_end)
 
         loss = float(loss)
+        loss_meter.update(loss)
+        time_meter.update(etime)
+        time_enc_meter.update(etime_enc)
+        time_clf_meter.update(etime_clf)
 
         # -- Logging
         if (itr % log_freq == 0) or np.isnan(loss) or np.isinf(loss) or itr == len(data_loader) - 1:
@@ -496,6 +528,11 @@ def run_one_epoch(
                     f"Eval/AttProbe/stepwise/{partition}/wd": _new_wd,
                     f"Eval/AttProbe/stepwise/{partition}/loss": loss,
                     f"Eval/AttProbe/stepwise/{partition}/top1": top1_acc,
+                    f"Eval/AttProbe/stepwise/{partition}/duration/dataloader": etime_data,
+                    f"Eval/AttProbe/stepwise/{partition}/duration/model": etime / 1000,
+                    f"Eval/AttProbe/stepwise/{partition}/duration/encoder": etime_enc / 1000,
+                    f"Eval/AttProbe/stepwise/{partition}/duration/classifier": etime_clf / 1000,
+                    f"Eval/AttProbe/stepwise/{partition}/duration/backward": time_backward_meter.val / 1000,
                     f"Eval/AttProbe/stepwise/{partition}/duration/overall": time.time() - t_end_batch,
                 }
                 # Send to wandb
@@ -520,9 +557,16 @@ def run_one_epoch(
             f"Eval/AttProbe/epochwise/{partition}/epoch": epoch,
             f"Eval/AttProbe/epochwise/{partition}/n_samples_seen": n_samples_seen,
             f"Eval/AttProbe/epochwise/{partition}/throughput": throughput,
+            f"Eval/AttProbe/epochwise/{partition}/loss": loss_meter.avg,
             f"Eval/AttProbe/epochwise/{partition}/top1": top1_meter.avg,
+            f"Eval/AttProbe/epochwise/{partition}/duration/dataloader": time_data.sum,
+            f"Eval/AttProbe/epochwise/{partition}/duration/model": time_meter.sum / 1000,
+            f"Eval/AttProbe/epochwise/{partition}/duration/encoder": time_enc_meter.sum / 1000,
+            f"Eval/AttProbe/epochwise/{partition}/duration/classifier": time_clf_meter.sum / 1000,
             f"Eval/AttProbe/epochwise/{partition}/duration/overall": time.time() - t_start_epoch,
         }
+        if training:
+            log_dict[f"Eval/AttProbe/epochwise/{partition}/duration/backward"] = time_backward_meter.sum / 1000
         # Send to wandb
         wandb.log(log_dict, step=total_batches)
 
