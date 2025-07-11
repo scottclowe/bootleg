@@ -113,7 +113,7 @@ def launch():
         nodes=args.nodes,
         tasks_per_node=args.tasks_per_node,
         cpus_per_task=args.cpus_per_task,
-        gpus_per_node=args.tasks_per_node,
+        gpus_per_node=args.tasks_per_node if args.gres is None else None,
         slurm_gres=args.gres,
         slurm_qos=args.qos,
         slurm_account=args.account,
