@@ -190,6 +190,11 @@ def main(args_eval, resume_preempt=False):
         num_classes=num_classes
     ).to(device)
 
+    # -- seed each GPU worker with a different seed, to remove correlated randomness
+    np.random.seed(_GLOBAL_SEED + rank)
+    torch.manual_seed(_GLOBAL_SEED + rank)
+
+    # -- init data-loaders/samplers
     train_loader = make_dataloader(
         dataset_name=dataset_name,
         root_path=root_path,
