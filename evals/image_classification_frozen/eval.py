@@ -107,6 +107,7 @@ def main(args_eval, resume_preempt=False):
 
     # -- EXPERIMENT-ID/TAG (optional)
     load_model = resume_checkpoint = args_eval.get('resume_checkpoint', False) or resume_preempt
+    r_file = args_eval.get('read_checkpoint', None)
 
     # -- LOGGING
     args_logging = args_eval.get('logging')
@@ -136,6 +137,21 @@ def main(args_eval, resume_preempt=False):
         os.makedirs(folder, exist_ok=True)
     log_file = os.path.join(folder, f'{tag}_r{rank}.csv')
     latest_path = os.path.join(folder, f'{tag}-latest.pth.tar')
+    load_path = None
+    if resume_checkpoint:
+        load_path = os.path.join(folder, r_file) if r_file is not None else latest_path
+        if os.path.exists(load_path):
+            if r_file is not None:
+                logger.info(f'Will load checkpoint from {load_path}')
+            else:
+                logger.info(f'Will load latest checkpoint from {load_path}')
+            pass
+        elif os.path.exists(resume_checkpoint) and str(resume_checkpoint) != "True":
+            load_path = resume_checkpoint
+            logger.info(f'Loading initial checkpoint from {load_path}')
+        else:
+            logger.info(f'Checkpoint not found at {load_path}')
+            resume_checkpoint = False
 
     # -- make csv_logger
     if rank == 0:
@@ -221,7 +237,7 @@ def main(args_eval, resume_preempt=False):
     if resume_checkpoint:
         classifier, optimizer, scaler, start_epoch = load_checkpoint(
             device=device,
-            r_path=latest_path,
+            r_path=load_path,
             classifier=classifier,
             opt=optimizer,
             scaler=scaler)
