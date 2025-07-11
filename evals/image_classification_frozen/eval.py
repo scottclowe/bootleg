@@ -381,7 +381,7 @@ def load_checkpoint(
 
         # -- loading encoder
         pretrained_dict = checkpoint['classifier']
-        msg = classifier.load_state_dict(pretrained_dict)
+        msg = classifier.load_state_dict(pretrained_dict, strict=True)
         logger.info(f'loaded pretrained classifier from epoch {epoch} with msg: {msg}')
 
         # -- loading optimizer
@@ -419,7 +419,7 @@ def load_pretrained(
         elif pretrained_dict[k].shape != v.shape:
             logger.info(f'key "{k}" is of different shape in model and loaded state dict')
             pretrained_dict[k] = v
-    msg = encoder.load_state_dict(pretrained_dict, strict=False)
+    msg = encoder.load_state_dict(pretrained_dict, strict=True)
     print(encoder)
     logger.info(f'loaded pretrained model with msg: {msg}')
     logger.info(f'loaded pretrained encoder from epoch: {checkpoint["epoch"]}\n path: {pretrained}')
