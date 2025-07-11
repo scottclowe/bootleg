@@ -318,6 +318,10 @@ def run_one_epoch(
     top1_meter = AverageMeter()
     for itr, data in enumerate(data_loader):
 
+        if itr == 0:
+            logger.info(f"imgs input shape...........: {data[0].shape}")
+            logger.info(f"targets shape..............: {data[1].shape}")
+
         if training:
             scheduler.step()
             wd_scheduler.step()
@@ -327,10 +331,16 @@ def run_one_epoch(
             imgs, labels = data[0].to(device), data[1].to(device)
             with torch.no_grad():
                 outputs = encoder(imgs)
+                if itr == 0:
+                    logger.info(f"encoder output shape.......: {outputs.shape}")
                 if not training:
                     outputs = classifier(outputs)
+                    if itr == 0:
+                        logger.info(f"classifier output shape....: {outputs.shape}")
             if training:
                 outputs = classifier(outputs)
+                if itr == 0:
+                    logger.info(f"classifier output shape....: {outputs.shape}")
 
         loss = criterion(outputs, labels)
         top1_acc = 100. * outputs.max(dim=1).indices.eq(labels).sum() / len(imgs)
