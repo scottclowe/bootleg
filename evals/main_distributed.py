@@ -71,10 +71,12 @@ parser.add_argument(
 
 class Trainer:
 
-    def __init__(self, args_eval=None, resume_preempt=None):
+    def __init__(self, args_eval=None, resume_preempt=None, cpus_per_task=8, timeout=None):
         self.eval_name = args_eval['eval_name']
         self.args_eval = args_eval
         self.resume_preempt = resume_preempt
+        self.cpus_per_task = cpus_per_task
+        self.timeout = timeout
 
     def __call__(self):
         eval_name = self.eval_name
@@ -85,13 +87,18 @@ class Trainer:
         pp = pprint.PrettyPrinter(indent=4)
         pp.pprint(args_eval)
 
+        # -- overwrite number of data workers
+        args_eval['data']['num_workers'] = min(args_eval['data']['num_workers'], self.cpus_per_task)
+
         eval_main(
             eval_name,
             args_eval=args_eval,
-            resume_preempt=resume_preempt)
+            resume_preempt=resume_preempt,
+            timeout=self.timeout,
+        )
 
     def checkpoint(self):
-        fb_trainer = Trainer(self.args_eval, True)
+        fb_trainer = Trainer(self.args_eval, True, timeout=self.timeout)
         return submitit.helpers.DelayedSubmission(fb_trainer,)
 
 
@@ -127,7 +134,7 @@ def launch_evals_with_parsed_args(
     jobs, trainers = [], []
     with executor.batch():
         for ae in args_for_evals:
-            fb_trainer = Trainer(ae)
+            fb_trainer = Trainer(ae, cpus_per_task=args.cpus_per_task, timeout=args.time)
             job = executor.submit(fb_trainer,)
             trainers.append(fb_trainer)
             jobs.append(job)

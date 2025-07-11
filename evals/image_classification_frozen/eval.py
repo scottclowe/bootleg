@@ -6,6 +6,9 @@
 #
 
 import os
+import time
+
+_GLOBAL_T0 = time.time()
 
 # -- FOR DISTRIBUTED TRAINING ENSURE ONLY 1 DEVICE VISIBLE PER PROCESS
 try:
@@ -58,7 +61,7 @@ torch.backends.cudnn.benchmark = True
 pp = pprint.PrettyPrinter(indent=4)
 
 
-def main(args_eval, resume_preempt=False):
+def main(args_eval, resume_preempt=False, timeout=None):
 
     # ----------------------------------------------------------------------- #
     #  PASSED IN PARAMS FROM CONFIG FILE
@@ -266,6 +269,9 @@ def main(args_eval, resume_preempt=False):
 
     # TRAIN LOOP
     for epoch in range(start_epoch, num_epochs):
+        # Initialize epoch timer
+        t_start_epoch = time.time()
+
         logger.info('Epoch %d' % (epoch + 1))
         # -- update distributed-data-loader epoch
         if hasattr(train_loader.sampler, "set_epoch"):
@@ -310,6 +316,31 @@ def main(args_eval, resume_preempt=False):
             csv_logger.log(epoch + 1, train_acc, val_acc)
         save_checkpoint(epoch + 1)
 
+        if epoch + 1 < num_epochs and timeout is not None:
+            logger.info("Checking whether there is enough time for another epoch...")
+            # If this isn't the last epoch, check to see if we have time to do another epoch
+            # Time elapsed since the start of the epoch
+            time_epoch = time.time() - t_start_epoch
+            # Time elapsed since the job was launched
+            time_elapsed = time.time() -_GLOBAL_T0 + 5
+            # timeout is in minutes, so we have to convert it to seconds
+            time_remaining = timeout * 60 - time_elapsed
+            if time_epoch * 1.02 > time_remaining:
+                logger.info(
+                    f"Only {time_remaining / 60:.1f} minutes remaining for the job,"
+                    f" but an epoch takes {time_epoch / 60:.1f} minutes."
+                )
+                if rank != 0:
+                    pass
+                elif "SLURM_JOB_ID" not in os.environ:
+                    logger.info("Not running on SLURM, so can not requeue.")
+                else:
+                    SLURM_JOB_ID = os.environ["SLURM_JOB_ID"]
+                    logger.info(f"Requeuing job {SLURM_JOB_ID}...")
+                    import subprocess
+                    subprocess.run(["scontrol", "requeue", SLURM_JOB_ID], check=True)
+                    logger.info(f"Waiting for job to be requeued.")
+                time.sleep(120)  # wait for the job to be requeued
 
 def run_one_epoch(
     device,

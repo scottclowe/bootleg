@@ -16,9 +16,12 @@ logger = logging.getLogger()
 def main(
     eval_name,
     args_eval,
-    resume_preempt=False
+    resume_preempt=False,
+    **kwargs,
 ):
     logger.info(f'Running evaluation: {eval_name}')
     return importlib.import_module(f'evals.{eval_name}.eval').main(
         args_eval=args_eval,
-        resume_preempt=resume_preempt)
+        resume_preempt=resume_preempt,
+        **kwargs,
+    )
