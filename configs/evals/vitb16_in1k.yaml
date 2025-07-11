@@ -9,6 +9,9 @@ data:
   resolution: 224
   dataset_name: ImageNet-1k
   num_workers: 8
+  auto_augment: original
+  interpolation: bicubic
+  re_prob: 0.25
 optimization:
   num_epochs: 20
   batch_size: 1024

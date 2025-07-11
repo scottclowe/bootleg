@@ -100,6 +100,9 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
     image_folder = args_data.get('image_folder', None)
     crop_size = resolution = args_data.get('resolution', args_data.get('crop_size', 224))
     crop_scale = args_data.get('crop_scale', (0.08, 1.0))
+    auto_augment = args_data.get('autoaugment', False)
+    interpolation = args_data.get('interpolation', 'bilinear')
+    re_prob = args_data.get('re_prob', 0.0)
 
     # -- OPTIMIZATION
     args_opt = args_eval.get('optimization')
@@ -213,6 +216,9 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
         root_path=root_path,
         resolution=resolution,
         crop_scale=crop_scale,
+        auto_augment=auto_augment,
+        interpolation=interpolation,
+        re_prob=re_prob,
         image_folder=image_folder,
         batch_size=batch_size,
         world_size=world_size,
@@ -653,8 +659,11 @@ def make_dataloader(
     num_workers=8,
     resolution=224,
     crop_scale=(0.08, 1.0),
+    auto_augment='original',
+    interpolation='bicubic',
+    re_prob=0.25,
     training=False,
-    subset_file=None
+    subset_file=None,
 ):
     normalization = ((0.485, 0.456, 0.406),
                      (0.229, 0.224, 0.225))
@@ -664,9 +673,9 @@ def make_dataloader(
             input_size=resolution,
             is_training=training,
             scale=crop_scale,
-            auto_augment='original',
-            interpolation='bicubic',
-            re_prob=0.25,
+            auto_augment=auto_augment,
+            interpolation=interpolation,
+            re_prob=re_prob,
             re_mode='pixel',
             re_count=1,
             mean=normalization[0],
