@@ -6,12 +6,16 @@
 #
 
 import argparse
-
 import multiprocessing as mp
+import os
+import sys
+from inspect import getsourcefile
 
 import pprint
 import yaml
 
+DIRNAME = os.path.dirname(os.path.dirname(os.path.abspath(getsourcefile(lambda: 0))))
+sys.path.insert(0, DIRNAME)
 from src.utils.distributed import init_distributed
 
 from evals.scaffold import main as eval_main

@@ -12,9 +12,12 @@ import pprint
 import sys
 import time
 import yaml
+from inspect import getsourcefile
 
 import submitit
 
+DIRNAME = os.path.dirname(os.path.dirname(os.path.abspath(getsourcefile(lambda: 0))))
+sys.path.insert(0, DIRNAME)
 from evals.scaffold import main as eval_main
 
 logging.basicConfig(stream=sys.stdout, level=logging.INFO)
