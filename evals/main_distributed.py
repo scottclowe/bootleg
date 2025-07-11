@@ -112,7 +112,7 @@ def launch_evals_with_parsed_args(
     submitit_folder,
     pretrained_checkpoint=None,
     timeout=4300,
-    delay_seconds=10,
+    delay_seconds=0,
     mem_per_node=None,
     mem_per_gpu=None,
     **kwargs,
