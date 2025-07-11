@@ -121,6 +121,7 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
     # -- LOGGING
     args_logging = args_eval.get('logging')
     eval_tag = args_logging.get('tag', args_eval.get('tag', None))
+    use_wandb = args_logging.get('use_wandb', False)
 
     # ----------------------------------------------------------------------- #
 
@@ -137,6 +138,9 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
 
     world_size, rank = init_distributed()
     logger.info(f'Initialized (rank/world-size) {rank}/{world_size}')
+    if rank > 0:
+        logger.setLevel(logging.ERROR)
+        use_wandb = False
 
     # -- log/checkpointing paths
     folder = os.path.join(pretrain_folder, 'image_classification_frozen/')
@@ -172,7 +176,7 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
     # Initialize model
 
     # -- pretrained encoder (frozen)
-    encoder = init_model(
+    encoder, pretraining_info = init_model(
         crop_size=resolution,
         device=device,
         pretrained=pretrained_path,
@@ -248,8 +252,9 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
 
     # -- load training checkpoint
     start_epoch = 0
+    wandb_run_id = None
     if resume_checkpoint:
-        classifier, optimizer, scaler, start_epoch = load_checkpoint(
+        classifier, optimizer, scaler, start_epoch, wandb_run_id = load_checkpoint(
             device=device,
             r_path=load_path,
             classifier=classifier,
@@ -258,6 +263,41 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
         for _ in range(start_epoch*ipe):
             scheduler.step()
             wd_scheduler.step()
+
+    # -- make wandb logger
+    if use_wandb:
+        import wandb
+
+        wandb_run_name = "attprobe__" + os.path.basename(pretrain_folder.strip("/"))
+        if wandb_run_id is None:
+            wandb_run_id = os.environ.get("SLURM_JOB_ID", None)
+            if wandb_run_id is not None and os.environ.get("SLURM_CLUSTER_NAME", "") != "":
+                wandb_run_id = os.environ["SLURM_CLUSTER_NAME"] + "." + wandb_run_id
+        wandb_args = {
+            "project": "xjepa",
+            "name": wandb_run_name,
+            "id": wandb_run_id,
+            "config": dict(args_eval, pretrain_id=pretraining_info["run_id"], pretrain_epoch=pretraining_info["epoch"]),
+            "dir": folder,
+            "job_type": "attentive_probe",
+            "tags": ["eval", "image_classification_frozen", "attentive_probe"],
+        }
+        if start_epoch == 0:
+            wandb_args["resume"] = "never"
+        else:
+            total_batches = start_epoch * ipe
+            # wandb_args["resume_from"] = f"{wandb_run_id}?_step={total_batches}"
+            wandb_args["resume"] = "must"
+        try:
+            wandb.init(**wandb_args)
+        except Exception as e:
+            logger.info(f"Failed to initialize wandb: {e}\nWhile using arguments: {wandb_args}")
+            if "resume_from" in wandb_args:
+                logger.info("Falling back to allow resuming from the latest run, instead of using resume_from.")
+                wandb_args.pop("resume_from")
+                wandb_args["resume"] = "allow"
+                logger.info(f"Reinitializing wandb using arguments: {wandb_args}")
+            wandb.init(**wandb_args)
 
     def save_checkpoint(epoch):
         save_dict = {
@@ -269,6 +309,7 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
             'world_size': world_size,
             'lr': lr,
             'config': args_eval,
+            'run_id': wandb_run_id,
         }
         if rank == 0:
             torch.save(save_dict, latest_path)
@@ -300,6 +341,7 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
             use_bfloat16=use_bfloat16,
             epoch=epoch,
             num_epochs=num_epochs,
+            use_wandb=use_wandb,
         )
 
         val_acc = run_one_epoch(
@@ -361,11 +403,25 @@ def run_one_epoch(
     use_bfloat16,
     epoch=None,
     num_epochs=None,
+    use_wandb=False,
 ):
+    if use_wandb:
+        if epoch is None:
+            raise ValueError("Epoch must be provided when logging with wandb.")
 
+        import wandb
+        world_size = torch.distributed.get_world_size() if torch.distributed.is_initialized() else 1
+        ipe = len(data_loader)
+
+    log_freq = 20
+    partition = "train" if training else "val"
     classifier.train(mode=training)
     criterion = torch.nn.CrossEntropyLoss()
     top1_meter = AverageMeter()
+
+    # Initialize batch timer
+    t_start_epoch = t_end_batch = time.time()
+
     for itr, data in enumerate(data_loader):
 
         if itr == 0:
@@ -373,8 +429,8 @@ def run_one_epoch(
             logger.info(f"targets shape..............: {data[1].shape}")
 
         if training:
-            scheduler.step()
-            wd_scheduler.step()
+            _new_lr = scheduler.step()
+            _new_wd = wd_scheduler.step()
 
         with torch.cuda.amp.autocast(dtype=torch.bfloat16, enabled=use_bfloat16):
 
@@ -410,15 +466,65 @@ def run_one_epoch(
                 optimizer.step()
             optimizer.zero_grad()
 
-        if itr % 20 == 0:
+        loss = float(loss)
+
+        # -- Logging
+        if (itr % log_freq == 0) or np.isnan(loss) or np.isinf(loss) or itr == len(data_loader) - 1:
             logger.info(
                 "["
-                f"{epoch + 1}/{num_epochs}, " if epoch is not None else ""
-                f"{itr + 1:5d}/{len(data_loader):5d}]"
-                f" top1: {top1_meter.avg:7.3f}"
-                f" loss: {loss.item():.3f}"
-                f" [mem: {torch.cuda.max_memory_allocated() / 1024.**2:.2e} MB]"
+                + (f"{epoch + 1}/{num_epochs}, " if epoch is not None else "")
+                + f"{itr + 1:5d}/{len(data_loader):5d}]"
+                + f" top1: {top1_meter.avg:7.3f}"
+                + f" loss: {loss:.3f}"
+                + f" [mem: {torch.cuda.max_memory_allocated() / 1024.**2:.2e} MB]"
             )
+            if use_wandb and training:
+                # Epoch progress interpolates smoothly between epochs
+                epoch_progress = epoch + (itr + 1) / ipe
+                # Throughput is the number of samples processed per second
+                batch_size_all = len(imgs) * world_size
+                throughput = batch_size_all / (time.time() - t_end_batch)
+                total_batches = epoch * ipe + itr + 1
+                n_samples_seen = total_batches * batch_size_all
+                # Record the stats
+                log_dict = {
+                    f"Eval/AttProbe/stepwise/{partition}/epoch": epoch,
+                    f"Eval/AttProbe/stepwise/{partition}/epoch_progress": epoch_progress,
+                    f"Eval/AttProbe/stepwise/{partition}/n_samples_seen": n_samples_seen,
+                    f"Eval/AttProbe/stepwise/{partition}/throughput": throughput,
+                    f"Eval/AttProbe/stepwise/{partition}/lr": _new_lr,
+                    f"Eval/AttProbe/stepwise/{partition}/wd": _new_wd,
+                    f"Eval/AttProbe/stepwise/{partition}/loss": loss,
+                    f"Eval/AttProbe/stepwise/{partition}/top1": top1_acc,
+                    f"Eval/AttProbe/stepwise/{partition}/duration/overall": time.time() - t_end_batch,
+                }
+                # Send to wandb
+                wandb.log(log_dict, step=total_batches)
+
+        assert not np.isnan(loss), 'loss is nan'
+
+        # Record the time when we finished this batch
+        t_end_batch = time.time()
+
+    if use_wandb:
+        # Throughput is the number of samples processed per second
+        batch_size_all = len(imgs) * world_size
+        throughput = batch_size_all * ipe / (time.time() - t_start_epoch)
+        total_batches = epoch * ipe + itr + 1
+        n_samples_seen = total_batches * batch_size_all
+        # Record the stats
+        log_dict = {
+            f"Eval/AttProbe/stepwise/{partition}/epoch": epoch,
+            f"Eval/AttProbe/stepwise/{partition}/epoch_progress": epoch + 1,
+            f"Eval/AttProbe/stepwise/{partition}/n_samples_seen": n_samples_seen,
+            f"Eval/AttProbe/epochwise/{partition}/epoch": epoch,
+            f"Eval/AttProbe/epochwise/{partition}/n_samples_seen": n_samples_seen,
+            f"Eval/AttProbe/epochwise/{partition}/throughput": throughput,
+            f"Eval/AttProbe/epochwise/{partition}/top1": top1_meter.avg,
+            f"Eval/AttProbe/epochwise/{partition}/duration/overall": time.time() - t_start_epoch,
+        }
+        # Send to wandb
+        wandb.log(log_dict, step=total_batches)
 
     return top1_meter.avg
 
@@ -433,6 +539,7 @@ def load_checkpoint(
     try:
         checkpoint = torch.load(r_path, map_location=torch.device('cpu'))
         epoch = checkpoint['epoch']
+        run_id = checkpoint.get('run_id', None)
 
         # -- loading encoder
         pretrained_dict = checkpoint['classifier']
@@ -451,7 +558,7 @@ def load_checkpoint(
         logger.info(f'Encountered exception when loading checkpoint {e}')
         epoch = 0
 
-    return classifier, opt, scaler, epoch
+    return classifier, opt, scaler, epoch, run_id
 
 
 def load_pretrained(
@@ -478,8 +585,13 @@ def load_pretrained(
     print(encoder)
     logger.info(f'loaded pretrained model with msg: {msg}')
     logger.info(f'loaded pretrained encoder from epoch: {checkpoint["epoch"]}\n path: {pretrained}')
+    pretraining_info = {
+        'epoch': checkpoint['epoch'],
+        'config': checkpoint.get('config', None),
+        'run_id': checkpoint.get('run_id', None),
+    }
     del checkpoint
-    return encoder
+    return encoder, pretraining_info
 
 
 def make_dataloader(
@@ -569,8 +681,8 @@ def init_model(
         encoder.register_forward_pre_hook(forward_prehook)
 
     encoder.to(device)
-    encoder = load_pretrained(encoder=encoder, pretrained=pretrained, checkpoint_key=checkpoint_key)
-    return encoder
+    encoder, pretraining_info = load_pretrained(encoder=encoder, pretrained=pretrained, checkpoint_key=checkpoint_key)
+    return encoder, pretraining_info
 
 
 def init_opt(
