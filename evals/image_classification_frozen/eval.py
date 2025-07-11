@@ -106,10 +106,10 @@ def main(args_eval, resume_preempt=False):
 
     # -- EXPERIMENT-ID/TAG (optional)
     load_model = resume_checkpoint = args_eval.get('resume_checkpoint', False) or resume_preempt
-    eval_tag = args_eval.get('tag', None)
 
     # -- LOGGING
     args_logging = args_eval.get('logging')
+    eval_tag = args_logging.get('tag', args_eval.get('tag', None))
 
     # ----------------------------------------------------------------------- #
 
