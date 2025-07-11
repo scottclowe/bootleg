@@ -2,6 +2,7 @@ eval_name: image_classification_frozen
 resume_checkpoint: true
 logging:
   tag: in1k-linear-probe
+  use_wandb: true
 data:
   root_path: /datasets/
   image_folder: imagenet/
