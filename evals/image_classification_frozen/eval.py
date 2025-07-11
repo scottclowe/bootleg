@@ -380,6 +380,7 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
             use_bfloat16=use_bfloat16,
             epoch=epoch,
             num_epochs=num_epochs,
+            use_wandb=use_wandb,
             total_batches=total_batches,
             wandb_prefix=f"{classifier_type.title()}Probe",
         )
