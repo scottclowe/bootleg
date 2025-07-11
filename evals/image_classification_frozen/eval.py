@@ -69,6 +69,7 @@ def main(args_eval, resume_preempt=False):
     checkpoint_key = args_pretrain.get('checkpoint_key', 'target_encoder')
     model_name = args_pretrain.get('model_name', None)
     patch_size = args_pretrain.get('patch_size', None)
+    num_register_tokens = args_pretrain.get('num_register_tokens', 0)
     pretrain_folder = args_pretrain.get('folder', None)
     ckp_fname = args_pretrain.get('checkpoint', None)
     tag = args_pretrain.get('write_tag', None)
@@ -152,6 +153,7 @@ def main(args_eval, resume_preempt=False):
         pretrained=pretrained_path,
         model_name=model_name,
         patch_size=patch_size,
+        num_register_tokens=num_register_tokens,
         # frames_per_clip=frames_per_clip,
         # tubelet_size=tubelet_size,
         # uniform_power=uniform_power,
@@ -456,6 +458,7 @@ def init_model(
     model_name,
     patch_size=16,
     crop_size=224,
+    num_register_tokens=0,
     # Video specific parameters
     frames_per_clip=1,
     tubelet_size=2,
@@ -468,6 +471,7 @@ def init_model(
     encoder = vit.__dict__[model_name](
         img_size=[crop_size],
         patch_size=patch_size,
+        num_register_tokens=num_register_tokens,
         # num_frames=frames_per_clip,
         # tubelet_size=tubelet_size,
         # uniform_power=uniform_power,
