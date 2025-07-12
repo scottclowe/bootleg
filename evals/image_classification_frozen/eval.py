@@ -99,7 +99,7 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
     image_folder = args_data.get('image_folder', None)
     crop_size = resolution = args_data.get('resolution', args_data.get('crop_size', 224))
     crop_scale = args_data.get('crop_scale', (0.08, 1.0))
-    auto_augment = args_data.get('autoaugment', False)
+    auto_augment = args_data.get('auto_augment', False)
     interpolation = args_data.get('interpolation', 'bilinear')
     re_prob = args_data.get('re_prob', 0.0)
     normalization = args_data.get("normalization", None)
