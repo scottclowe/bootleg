@@ -1,0 +1,68 @@
+eval_name: image_classification_frozen
+resume_checkpoint: true
+logging:
+  tag: linprobe-cmp-norms
+  use_wandb: true
+data:
+  root_path: /datasets/
+  image_folder: imagenet/
+  num_classes: 1000
+  resolution: 224
+  dataset_name: ImageNet-1k
+  num_workers: 8
+  auto_augment: false
+  interpolation: bilinear
+  re_prob: 0.0
+optimization:
+  num_epochs: 20
+  batch_size: 1024
+  use_bfloat16: true
+classifiers:
+  - classifier_type: linear
+    batchnorm_after_average: false
+    batchnorm_before_average: false
+    ipe_scale: 1.0
+    lr_final: 0.0
+    lr_ref: 0.001
+    lr_start: 0.001
+    warmup: 0.0
+    wd_final: 0.001
+    wd_ref: 0.001
+  - classifier_type: linear
+    batchnorm_after_average: true
+    batchnorm_before_average: false
+    ipe_scale: 1.0
+    lr_final: 0.0
+    lr_ref: 0.001
+    lr_start: 0.001
+    warmup: 0.0
+    wd_final: 0.001
+    wd_ref: 0.001
+  - classifier_type: linear
+    batchnorm_after_average: false
+    batchnorm_before_average: true
+    ipe_scale: 1.0
+    lr_final: 0.0
+    lr_ref: 0.001
+    lr_start: 0.001
+    warmup: 0.0
+    wd_final: 0.001
+    wd_ref: 0.001
+  - classifier_type: linear
+    batchnorm_after_average: true
+    batchnorm_before_average: true
+    ipe_scale: 1.0
+    lr_final: 0.0
+    lr_ref: 0.001
+    lr_start: 0.001
+    warmup: 0.0
+    wd_final: 0.001
+    wd_ref: 0.001
+pretrain:
+  model_name: vit_base
+  checkpoint_key: target_encoder
+  use_sdpa: true
+  patch_size: 16
+  folder: checkpoints/in1k_vitb16_ep300/
+  checkpoint: jepa-latest.pth.tar  # name of pretrained model file inside folder
+  write_tag: jepa
