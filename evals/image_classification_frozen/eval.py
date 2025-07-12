@@ -57,6 +57,8 @@ torch.backends.cudnn.benchmark = True
 
 pp = pprint.PrettyPrinter(indent=4)
 
+DEFAULT_NORMALIZATION = ((0.485, 0.456, 0.406), (0.229, 0.224, 0.225))
+
 
 def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=None):
 
@@ -100,6 +102,7 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
     auto_augment = args_data.get('autoaugment', False)
     interpolation = args_data.get('interpolation', 'bilinear')
     re_prob = args_data.get('re_prob', 0.0)
+    normalization = args_data.get("normalization", None)
 
     # -- OPTIMIZATION
     args_opt = args_eval.get('optimization')
@@ -283,6 +286,7 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
         rank=rank,
         num_workers=num_workers,
         training=True,
+        normalization=normalization,
     )
     val_loader = make_dataloader(
         dataset_name=dataset_name,
@@ -294,6 +298,7 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
         rank=rank,
         num_workers=num_workers,
         training=False,
+        normalization=normalization,
     )
     ipe = len(train_loader)
     logger.info(f'Dataloader created... iterations per epoch: {ipe}')
@@ -748,9 +753,11 @@ def make_dataloader(
     re_prob=0.25,
     training=False,
     subset_file=None,
+    normalization=None,
 ):
-    normalization = ((0.485, 0.456, 0.406),
-                     (0.229, 0.224, 0.225))
+    if normalization is None:
+        normalization = DEFAULT_NORMALIZATION
+
     if training:
         logger.info('implementing auto-augment strategy')
         transform = timm_make_transforms(
