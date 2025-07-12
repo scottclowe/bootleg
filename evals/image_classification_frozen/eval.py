@@ -334,12 +334,12 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
     if use_wandb:
         import wandb
 
-        wandb_run_name = f"{classifier_type_sh}__" + os.path.basename(pretrain_folder.strip("/"))
+        wandb_run_name = f"{eval_tag}__" + os.path.basename(pretrain_folder.strip("/"))
         if wandb_run_id is None:
             wandb_run_id = os.environ.get("SLURM_JOB_ID", None)
             if wandb_run_id is not None and os.environ.get("SLURM_CLUSTER_NAME", "") != "":
                 wandb_run_id = os.environ["SLURM_CLUSTER_NAME"] + "." + wandb_run_id
-        tags = ["eval", "image_classification_frozen", "probe", f"{len(classifiers)}probe"]
+        tags = ["eval", "image_classification_frozen", "probe", f"{len(classifiers)}probe", eval_tag]
         if classifier_type != "_inconsistent":
             tags.append(f"{classifier_type}_probe")
         if classifier_type_sh != "_inconsistent":
@@ -525,10 +525,6 @@ def run_one_epoch(
         etime_data = time.time() - t_end_batch
         time_data.update(etime_data)
 
-        if training:
-            _new_lr = scheduler.step()
-            _new_wd = wd_scheduler.step()
-
         with torch.cuda.amp.autocast(dtype=torch.float16, enabled=use_bfloat16):
             imgs, labels = data[0].to(device), data[1].to(device)
             with torch.no_grad():
@@ -621,8 +617,6 @@ def run_one_epoch(
                     f"{wandb_prefix}/stepwise/{partition}/epoch_progress": epoch_progress,
                     f"{wandb_prefix}/stepwise/{partition}/n_samples_seen": n_samples_seen,
                     f"{wandb_prefix}/stepwise/{partition}/throughput": throughput,
-                    f"{wandb_prefix}/stepwise/{partition}/lr": _new_lr,
-                    f"{wandb_prefix}/stepwise/{partition}/wd": _new_wd,
                     f"{wandb_prefix}/stepwise/{partition}/duration/dataloader": etime_data,
                     f"{wandb_prefix}/stepwise/{partition}/duration/model": etime / 1000,
                     f"{wandb_prefix}/stepwise/{partition}/duration/encoder": etime_enc / 1000,
