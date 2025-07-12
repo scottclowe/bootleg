@@ -1,7 +1,7 @@
 eval_name: image_classification_frozen
 resume_checkpoint: true
 logging:
-  tag: in1k-linear-probe
+  tag: linprobe
   use_wandb: true
 data:
   root_path: /datasets/
@@ -244,5 +244,5 @@ pretrain:
   use_sdpa: true
   patch_size: 16
   folder: checkpoints/in1k_vitb16_ep300/
-  checkpoint: linprobe-latest.pth.tar  # name of pretrained model file inside folder
-  write_tag: linprobe
+  checkpoint: jepa-latest.pth.tar  # name of pretrained model file inside folder
+  write_tag: jepa
