@@ -415,7 +415,6 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
             epoch=epoch,
             num_epochs=num_epochs,
             use_wandb=use_wandb,
-            wandb_prefix=f"{classifier_type.title()}Probe",
             classifiers_kwargs=classifiers_kwargs,
         )
 
@@ -434,7 +433,6 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
             num_epochs=num_epochs,
             use_wandb=use_wandb,
             total_batches=total_batches,
-            wandb_prefix=f"{classifier_type.title()}Probe",
             classifiers_kwargs=classifiers_kwargs,
         )
 
@@ -484,7 +482,7 @@ def run_one_epoch(
     num_epochs=None,
     use_wandb=False,
     total_batches=None,
-    wandb_prefix="Eval",
+    wandb_prefix="Eval/Probe",
     classifiers_kwargs=None,
 ):
     if use_wandb:
