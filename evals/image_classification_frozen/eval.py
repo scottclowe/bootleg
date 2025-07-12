@@ -106,7 +106,7 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
 
     # -- OPTIMIZATION
     args_opt = args_eval.get('optimization')
-    batch_size = args_opt.get('batch_size')
+    total_batch_size = args_opt.get('batch_size')
     num_epochs = args_opt.get('num_epochs')
     use_bfloat16 = args_opt.get('use_bfloat16')
     classifiers_kwargs = opt_kwargs = args_eval.get("classifiers", args_opt.get("multihead_kwargs"))
@@ -134,6 +134,9 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
         torch.cuda.set_device(device)
 
     world_size, rank = init_distributed()
+    if total_batch_size % world_size != 0:
+        raise ValueError(f'Total batch size {total_batch_size} must be divisible by world size {world_size}')
+    batch_size = total_batch_size // world_size
     logger.info(f'Initialized (rank/world-size) {rank}/{world_size}')
     if rank > 0:
         logger.setLevel(logging.ERROR)
