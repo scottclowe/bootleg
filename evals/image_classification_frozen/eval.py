@@ -579,7 +579,7 @@ def run_one_epoch(
             [o.zero_grad() for o in optimizer]
             backward_end.record()
             torch.cuda.synchronize()
-            time_backward_meter.update(start.elapsed_time(backward_end))
+            time_backward_meter.update(encoder_end.elapsed_time(backward_end))
             etime = start.elapsed_time(backward_end)
         else:
             etime = start.elapsed_time(classifier_end)
