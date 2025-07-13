@@ -201,14 +201,15 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
     classifier_type_sh = None
     for ckwargs in classifiers_kwargs:
         if ckwargs["classifier_type"] == "attentive":
+            num_heads = ckwargs["num_heads"] or encoder.num_heads
             classifier = AttentiveClassifier(
                 embed_dim=encoder.embed_dim,
-                num_heads=ckwargs["num_heads"] or encoder.num_heads,
+                num_heads=num_heads,
                 depth=ckwargs["num_probe_blocks"],
                 num_classes=num_classes
             )
             ckwargs["classifier_type_sh"] = "AttP"
-            classifier_code = f"{ckwargs['classifier_type_sh']}(h{ckwargs['num_heads']},b{ckwargs['num_probe_blocks']})"
+            classifier_code = f"{ckwargs['classifier_type_sh']}(h{num_heads},b{ckwargs['num_probe_blocks']})"
         elif ckwargs["classifier_type"] == "linear":
             class AvgPoolDim1(torch.nn.Module):
                 def forward(self, x):
