@@ -73,6 +73,10 @@ parser.add_argument(
 parser.add_argument(
     '--account', type=str,
     help='account to use for job')
+parser.add_argument(
+    "--dependency", type=str, default=None,
+    help="job id to depend on, e.g. 1234",
+)
 
 
 class Trainer:
@@ -206,6 +210,7 @@ def launch_evals():
         slurm_qos=args.qos,
         slurm_account=args.account,
         slurm_exclude=args.exclude,
+        slurm_dependency=args.dependency,
     )
     # ---------------------------------------------------------------------- #
 
