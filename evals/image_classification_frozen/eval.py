@@ -614,7 +614,11 @@ def run_one_epoch(
                     f"{wandb_prefix}/stepwise/{partition}/duration/backward": time_backward_meter.val / 1000,
                     f"{wandb_prefix}/stepwise/{partition}/duration/overall": time.time() - t_end_batch,
                 }
-                for ckwargs, t1m, lm in zip(classifiers_kwargs, top1_meters, loss_meters):
+                for ckwargs, t1m, lm, opt in zip(classifiers_kwargs, top1_meters, loss_meters, optimizer):
+                    lr = opt.param_groups[0]["lr"]
+                    wd = opt.param_groups[0]["weight_decay"]
+                    log_dict[f"{wandb_prefix}/stepwise/{partition}/{ckwargs['classifier_code']}/lr"] = lr
+                    log_dict[f"{wandb_prefix}/stepwise/{partition}/{ckwargs['classifier_code']}/wd"] = wd
                     log_dict[f"{wandb_prefix}/stepwise/{partition}/{ckwargs['classifier_code']}/loss"] = lm.val
                     log_dict[f"{wandb_prefix}/stepwise/{partition}/{ckwargs['classifier_code']}/top1"] = t1m.val
                 # Send to wandb
