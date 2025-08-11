@@ -174,6 +174,10 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
     if tag is None:
         tag = args_eval["pretrain"]["write_tag"] = pretraining_info["config"]["logging"]["write_tag"]
     args_eval["pretrain"]["epoch"] = pretraining_info["epoch"]
+    if "dataset_name" in pretraining_info["config"]["data"]:
+        args_eval["pretrain"]["dataset_name"] = pretraining_info["config"]["data"]["dataset_name"]
+    elif pretraining_info["config"]["data"]["image_folder"] == "imagenet/":
+        args_eval["pretrain"]["dataset_name"] = "ImageNet-1k"
 
     # -- init classifier
     classifiers = []
