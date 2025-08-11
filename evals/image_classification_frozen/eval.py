@@ -484,7 +484,7 @@ def run_one_epoch(
     num_epochs=None,
     use_wandb=False,
     total_batches=None,
-    wandb_prefix="Eval/Probe",
+    wandb_prefix="Probe",
     classifiers_kwargs=None,
 ):
     if use_wandb:
