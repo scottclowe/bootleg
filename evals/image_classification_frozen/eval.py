@@ -524,6 +524,10 @@ def run_one_epoch(
         etime_data = time.time() - t_end_batch
         time_data.update(etime_data)
 
+        if training:
+            [s.step() for s in scheduler]
+            [wds.step() for wds in wd_scheduler]
+
         with torch.cuda.amp.autocast(dtype=torch.float16, enabled=use_bfloat16):
             imgs, labels = data[0].to(device), data[1].to(device)
             with torch.no_grad():
