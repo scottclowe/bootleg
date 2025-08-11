@@ -715,10 +715,7 @@ def load_pretrained(
 ):
     logger.info(f'Loading pretrained model from {pretrained}')
     checkpoint = torch.load(pretrained, map_location='cpu')
-    try:
-        pretrained_dict = checkpoint[checkpoint_key]
-    except Exception:
-        pretrained_dict = checkpoint['encoder']
+    pretrained_dict = checkpoint[checkpoint_key]
 
     pretrained_dict = {k.replace('module.', ''): v for k, v in pretrained_dict.items()}
     pretrained_dict = {k.replace('backbone.', ''): v for k, v in pretrained_dict.items()}
