@@ -463,4 +463,3 @@ pretrain:
   use_sdpa: true
   folder: checkpoints/in1k_vits16_ep300/
   checkpoint: jepa-latest.pth.tar  # name of pretrained model file inside folder
-  write_tag: jepa

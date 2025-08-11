@@ -74,15 +74,15 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
     # ----------------------------------------------------------------------- #
 
     # -- PRETRAIN
-    args_pretrain = args_eval.get('pretrain')
-    checkpoint_key = args_pretrain.get('checkpoint_key', 'target_encoder')
+    args_pretrain = args_eval["pretrain"]
+    checkpoint_key = args_pretrain["checkpoint_key"] = args_pretrain.get("checkpoint_key", "target_encoder")
     model_name = args_pretrain.get('model_name', None)
     patch_size = args_pretrain.get('patch_size', None)
-    num_register_tokens = args_pretrain.get('num_register_tokens', 0)
-    pretrain_folder = args_pretrain.get('folder', None)
-    ckp_fname = args_pretrain.get('checkpoint', None)
-    tag = args_pretrain.get('write_tag', None)
-    use_sdpa = args_pretrain.get('use_sdpa', True)
+    num_register_tokens = args_pretrain.get("num_register_tokens", None)
+    pretrain_folder = args_pretrain["folder"]
+    ckp_fname = args_pretrain["checkpoint"]
+    tag = args_pretrain.get("write_tag", None)
+    use_sdpa = args_pretrain["use_sdpa"] = args_pretrain.get("use_sdpa", True)
     # use_SiLU = args_pretrain.get('use_silu', False)
     # tight_SiLU = args_pretrain.get('tight_silu', True)
     # uniform_power = args_pretrain.get('uniform_power', False)
@@ -92,34 +92,34 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
     # frames_per_clip = args_pretrain.get('frames_per_clip', 1)
 
     # -- DATA
-    args_data = args_eval.get('data')
-    num_workers = args_data.get('num_workers')
-    dataset_name = args_data.get('dataset_name')
-    num_classes = args_data.get('num_classes')
-    root_path = args_data.get('root_path', None)
+    args_data = args_eval["data"]
+    num_workers = args_data["num_workers"]
+    dataset_name = args_data["dataset_name"]
+    num_classes = args_data["num_classes"]
+    root_path = args_data["root_path"]
     image_folder = args_data.get('image_folder', None)
-    crop_size = resolution = args_data.get('resolution', args_data.get('crop_size', 224))
-    crop_scale = args_data.get('crop_scale', (0.08, 1.0))
-    auto_augment = args_data.get('auto_augment', False)
-    interpolation = args_data.get('interpolation', 'bilinear')
-    re_prob = args_data.get('re_prob', 0.0)
-    normalization = args_data.get("normalization", None)
+    crop_size = resolution = args_data["resolution"] = args_data.get("resolution", args_data.get("crop_size", 224))
+    crop_scale = args_data["crop_scale"] = args_data.get("crop_scale", (0.08, 1.0))
+    auto_augment = args_data["auto_augment"] = args_data.get("auto_augment", False)
+    interpolation = args_data["interpolation"] = args_data.get("interpolation", "bilinear")
+    re_prob = args_data["re_prob"] = args_data.get("re_prob", 0.0)
+    normalization = args_data["normalization"] = args_data.get("normalization", None)
 
     # -- OPTIMIZATION
-    args_opt = args_eval.get('optimization')
-    total_batch_size = args_opt.get('batch_size')
-    num_epochs = args_opt.get('num_epochs')
-    use_bfloat16 = args_opt.get('use_bfloat16')
-    classifiers_kwargs = opt_kwargs = args_eval.get("classifiers", args_opt.get("multihead_kwargs"))
+    args_opt = args_eval["optimization"]
+    total_batch_size = args_opt["batch_size"]
+    num_epochs = args_opt["num_epochs"]
+    use_bfloat16 = args_opt["use_bfloat16"]
+    classifiers_kwargs = args_eval["classifiers"] = args_eval.get("classifiers", args_opt.get("multihead_kwargs"))
 
     # -- EXPERIMENT-ID/TAG (optional)
     load_model = resume_checkpoint = args_eval.get('resume_checkpoint', False) or resume_preempt
     r_file = args_eval.get('read_checkpoint', None)
 
     # -- LOGGING
-    args_logging = args_eval.get('logging')
-    eval_tag = args_logging.get('tag', args_eval.get('tag', None))
-    use_wandb = args_logging.get('use_wandb', False)
+    args_logging = args_eval["logging"]
+    eval_tag = args_logging["tag"] = args_logging.get("tag", args_eval.get("tag", None))
+    use_wandb = args_logging["wandb"] = args_logging.get("use_wandb", False)
 
     # ----------------------------------------------------------------------- #
 
@@ -143,37 +143,6 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
         logger.setLevel(logging.ERROR)
         use_wandb = False
 
-    # -- log/checkpointing paths
-    folder = os.path.join(pretrain_folder, 'image_classification_frozen/')
-    if eval_tag is not None:
-        folder = os.path.join(folder, eval_tag)
-    if not os.path.exists(folder):
-        os.makedirs(folder, exist_ok=True)
-    log_file = os.path.join(folder, f'{tag}_r{rank}.csv')
-    latest_path = os.path.join(folder, f'{tag}-latest.pth.tar')
-    load_path = None
-    if resume_checkpoint:
-        load_path = os.path.join(folder, r_file) if r_file is not None else latest_path
-        if os.path.exists(load_path):
-            if r_file is not None:
-                logger.info(f'Will load checkpoint from {load_path}')
-            else:
-                logger.info(f'Will load latest checkpoint from {load_path}')
-            pass
-        elif os.path.exists(resume_checkpoint) and str(resume_checkpoint) != "True":
-            load_path = resume_checkpoint
-            logger.info(f'Loading initial checkpoint from {load_path}')
-        else:
-            logger.info(f'Checkpoint not found at {load_path}')
-            resume_checkpoint = False
-
-    # -- make csv_logger
-    if rank == 0:
-        csv_logger = CSVLogger(log_file,
-                               ('%d', 'epoch'),
-                               ('%.5f', 'loss'),
-                               ('%.5f', 'acc'))
-
     # Initialize model
 
     # -- pretrained encoder (frozen)
@@ -195,6 +164,16 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
     encoder.eval()
     for p in encoder.parameters():
         p.requires_grad = False
+
+    if model_name is None:
+        model_name = args_eval["pretrain"]["model_name"] = pretraining_info["config"]["meta"]["model_name"]
+    if patch_size is None:
+        patch_size = args_eval["pretrain"]["patch_size"] = pretraining_info["config"]["mask"]["patch_size"]
+    if num_register_tokens is None:
+        num_register_tokens = args_eval["pretrain"]["num_register_tokens"] = pretraining_info["config"]["meta"].get("num_register_tokens", 0)
+    if tag is None:
+        tag = args_eval["pretrain"]["write_tag"] = pretraining_info["config"]["logging"]["write_tag"]
+    args_eval["pretrain"]["epoch"] = pretraining_info["epoch"]
 
     # -- init classifier
     classifiers = []
@@ -316,6 +295,37 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
         num_epochs=num_epochs,
         use_bfloat16=use_bfloat16,
     )
+
+    # -- log/checkpointing paths
+    folder = os.path.join(pretrain_folder, 'image_classification_frozen/')
+    if eval_tag is not None:
+        folder = os.path.join(folder, eval_tag)
+    if not os.path.exists(folder):
+        os.makedirs(folder, exist_ok=True)
+    log_file = os.path.join(folder, f'{tag}_r{rank}.csv')
+    latest_path = os.path.join(folder, f'{tag}-latest.pth.tar')
+    load_path = None
+    if resume_checkpoint:
+        load_path = os.path.join(folder, r_file) if r_file is not None else latest_path
+        if os.path.exists(load_path):
+            if r_file is not None:
+                logger.info(f'Will load checkpoint from {load_path}')
+            else:
+                logger.info(f'Will load latest checkpoint from {load_path}')
+            pass
+        elif os.path.exists(resume_checkpoint) and str(resume_checkpoint) != "True":
+            load_path = resume_checkpoint
+            logger.info(f'Loading initial checkpoint from {load_path}')
+        else:
+            logger.info(f'Checkpoint not found at {load_path}')
+            resume_checkpoint = False
+
+    # -- make csv_logger
+    if rank == 0:
+        csv_logger = CSVLogger(log_file,
+                               ('%d', 'epoch'),
+                               ('%.5f', 'loss'),
+                               ('%.5f', 'acc'))
 
     # -- load training checkpoint
     start_epoch = 0
