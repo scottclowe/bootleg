@@ -240,7 +240,7 @@ classifiers:
     wd_ref: 0.0005
   - classifier_type: linear
     batchnorm_after_average: true
-    batchnorm_before_average: true
+    batchnorm_before_average: false
     ipe_scale: 1.0
     lr_final: 0.0
     lr_ref: 0.001
@@ -250,7 +250,7 @@ classifiers:
     wd_ref: 0.001
   - classifier_type: linear
     batchnorm_after_average: true
-    batchnorm_before_average: true
+    batchnorm_before_average: false
     ipe_scale: 1.0
     lr_final: 0.0
     lr_ref: 0.001
@@ -260,7 +260,7 @@ classifiers:
     wd_ref: 0.001
   - classifier_type: linear
     batchnorm_after_average: true
-    batchnorm_before_average: true
+    batchnorm_before_average: false
     ipe_scale: 1.0
     lr_final: 0.0
     lr_ref: 0.0005
@@ -270,7 +270,7 @@ classifiers:
     wd_ref: 0.008
   - classifier_type: linear
     batchnorm_after_average: true
-    batchnorm_before_average: true
+    batchnorm_before_average: false
     ipe_scale: 1.0
     lr_final: 0.0
     lr_ref: 0.0005
@@ -280,7 +280,7 @@ classifiers:
     wd_ref: 0.004
   - classifier_type: linear
     batchnorm_after_average: true
-    batchnorm_before_average: true
+    batchnorm_before_average: false
     ipe_scale: 1.0
     lr_final: 0.0
     lr_ref: 0.0005
@@ -290,7 +290,7 @@ classifiers:
     wd_ref: 0.002
   - classifier_type: linear
     batchnorm_after_average: true
-    batchnorm_before_average: true
+    batchnorm_before_average: false
     ipe_scale: 1.0
     lr_final: 0.0
     lr_ref: 0.0005
@@ -300,7 +300,7 @@ classifiers:
     wd_ref: 0.001
   - classifier_type: linear
     batchnorm_after_average: true
-    batchnorm_before_average: true
+    batchnorm_before_average: false
     ipe_scale: 1.0
     lr_final: 0.0
     lr_ref: 0.0005
@@ -310,7 +310,7 @@ classifiers:
     wd_ref: 0.0005
   - classifier_type: linear
     batchnorm_after_average: true
-    batchnorm_before_average: true
+    batchnorm_before_average: false
     ipe_scale: 1.0
     lr_final: 0.0
     lr_ref: 0.001
@@ -320,7 +320,7 @@ classifiers:
     wd_ref: 0.008
   - classifier_type: linear
     batchnorm_after_average: true
-    batchnorm_before_average: true
+    batchnorm_before_average: false
     ipe_scale: 1.0
     lr_final: 0.0
     lr_ref: 0.001
@@ -330,7 +330,7 @@ classifiers:
     wd_ref: 0.004
   - classifier_type: linear
     batchnorm_after_average: true
-    batchnorm_before_average: true
+    batchnorm_before_average: false
     ipe_scale: 1.0
     lr_final: 0.0
     lr_ref: 0.001
@@ -340,7 +340,7 @@ classifiers:
     wd_ref: 0.002
   - classifier_type: linear
     batchnorm_after_average: true
-    batchnorm_before_average: true
+    batchnorm_before_average: false
     ipe_scale: 1.0
     lr_final: 0.0
     lr_ref: 0.001
@@ -350,7 +350,7 @@ classifiers:
     wd_ref: 0.001
   - classifier_type: linear
     batchnorm_after_average: true
-    batchnorm_before_average: true
+    batchnorm_before_average: false
     ipe_scale: 1.0
     lr_final: 0.0
     lr_ref: 0.001
@@ -360,7 +360,7 @@ classifiers:
     wd_ref: 0.0005
   - classifier_type: linear
     batchnorm_after_average: true
-    batchnorm_before_average: true
+    batchnorm_before_average: false
     ipe_scale: 1.0
     lr_final: 0.0
     lr_ref: 0.0015
@@ -370,7 +370,7 @@ classifiers:
     wd_ref: 0.008
   - classifier_type: linear
     batchnorm_after_average: true
-    batchnorm_before_average: true
+    batchnorm_before_average: false
     ipe_scale: 1.0
     lr_final: 0.0
     lr_ref: 0.0015
@@ -380,7 +380,7 @@ classifiers:
     wd_ref: 0.004
   - classifier_type: linear
     batchnorm_after_average: true
-    batchnorm_before_average: true
+    batchnorm_before_average: false
     ipe_scale: 1.0
     lr_final: 0.0
     lr_ref: 0.0015
@@ -390,7 +390,7 @@ classifiers:
     wd_ref: 0.002
   - classifier_type: linear
     batchnorm_after_average: true
-    batchnorm_before_average: true
+    batchnorm_before_average: false
     ipe_scale: 1.0
     lr_final: 0.0
     lr_ref: 0.0015
@@ -400,7 +400,7 @@ classifiers:
     wd_ref: 0.001
   - classifier_type: linear
     batchnorm_after_average: true
-    batchnorm_before_average: true
+    batchnorm_before_average: false
     ipe_scale: 1.0
     lr_final: 0.0
     lr_ref: 0.0015
@@ -410,7 +410,7 @@ classifiers:
     wd_ref: 0.0005
   - classifier_type: linear
     batchnorm_after_average: true
-    batchnorm_before_average: true
+    batchnorm_before_average: false
     ipe_scale: 1.0
     lr_final: 0.0
     lr_ref: 0.002
@@ -420,7 +420,7 @@ classifiers:
     wd_ref: 0.008
   - classifier_type: linear
     batchnorm_after_average: true
-    batchnorm_before_average: true
+    batchnorm_before_average: false
     ipe_scale: 1.0
     lr_final: 0.0
     lr_ref: 0.002
@@ -430,7 +430,7 @@ classifiers:
     wd_ref: 0.004
   - classifier_type: linear
     batchnorm_after_average: true
-    batchnorm_before_average: true
+    batchnorm_before_average: false
     ipe_scale: 1.0
     lr_final: 0.0
     lr_ref: 0.002
@@ -440,7 +440,7 @@ classifiers:
     wd_ref: 0.002
   - classifier_type: linear
     batchnorm_after_average: true
-    batchnorm_before_average: true
+    batchnorm_before_average: false
     ipe_scale: 1.0
     lr_final: 0.0
     lr_ref: 0.002
@@ -450,7 +450,7 @@ classifiers:
     wd_ref: 0.001
   - classifier_type: linear
     batchnorm_after_average: true
-    batchnorm_before_average: true
+    batchnorm_before_average: false
     ipe_scale: 1.0
     lr_final: 0.0
     lr_ref: 0.002
