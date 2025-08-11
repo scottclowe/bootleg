@@ -231,10 +231,10 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
             layers = [AvgPoolDim1(), torch.nn.Linear(encoder.embed_dim, num_classes)]
             ckwargs["classifier_type_sh"] = "ALinP"
             if ckwargs["batchnorm_after_average"]:
-                layers.insert(1, torch.nn.BatchNorm1d(encoder.embed_dim))
+                layers.insert(1, torch.nn.BatchNorm1d(encoder.embed_dim, affine=False))
                 ckwargs["classifier_type_sh"] = "ABLinP"
             if ckwargs["batchnorm_before_average"]:
-                layers.insert(0, TransformerBatchNorm(encoder.embed_dim))
+                layers.insert(0, TransformerBatchNorm(encoder.embed_dim, affine=False))
                 ckwargs["classifier_type_sh"] = "B" + ckwargs["classifier_type_sh"]
             classifier = torch.nn.Sequential(*layers)
             classifier = torch.nn.SyncBatchNorm.convert_sync_batchnorm(classifier)
