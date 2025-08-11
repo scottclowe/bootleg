@@ -606,6 +606,8 @@ def run_one_epoch(
                 + f" top1: {_agg_top1.max():7.3f} [{_agg_top1.mean():7.3f}, {_agg_top1.min():7.3f}]"
                 + f" loss: {_agg_loss.min():.3f} [{_agg_loss.mean():.3f}, {_agg_loss.max():.3f}]"
                 + f" [mem: {torch.cuda.max_memory_allocated() / 1024.**2:.2e} MB]"
+                + f" [lr[0][0]: {optimizer[0].param_groups[0]['lr']:.2e}]"
+                + f" [wd[0][0]: {optimizer[0].param_groups[0]['weight_decay']:.2e}]"
             )
             if use_wandb and training:
                 # Epoch progress interpolates smoothly between epochs
