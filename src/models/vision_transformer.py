@@ -182,6 +182,8 @@ class VisionTransformer(nn.Module):
         self.num_features = self.embed_dim = embed_dim
         self.num_heads = num_heads
         # --
+        if isinstance(img_size, int):
+            img_size = [img_size]
         self.patch_embed = PatchEmbed(
             img_size=img_size[0],
             patch_size=patch_size,
