@@ -527,16 +527,6 @@ def run_one_epoch(
         with torch.cuda.amp.autocast(dtype=torch.float16, enabled=use_bfloat16):
             imgs, labels = data[0].to(device), data[1].to(device)
             with torch.no_grad():
-                outputs = encoder(imgs)
-                if not training:
-                    outputs = [c(outputs) for c in classifiers]
-            if training:
-                outputs = [c(outputs) for c in classifiers]
-
-        with torch.cuda.amp.autocast(dtype=torch.bfloat16, enabled=use_bfloat16):
-
-            imgs, labels = data[0].to(device), data[1].to(device)
-            with torch.no_grad():
                 start = torch.cuda.Event(enable_timing=True)
                 encoder_end = torch.cuda.Event(enable_timing=True)
                 classifier_end = torch.cuda.Event(enable_timing=True)
