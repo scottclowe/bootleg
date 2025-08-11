@@ -459,10 +459,8 @@ classifiers:
     wd_final: 0.0005
     wd_ref: 0.0005
 pretrain:
-  model_name: vit_small
   checkpoint_key: target_encoder
   use_sdpa: true
-  patch_size: 16
   folder: checkpoints/in1k_vits16_ep300/
   checkpoint: jepa-latest.pth.tar  # name of pretrained model file inside folder
   write_tag: jepa

@@ -709,13 +709,38 @@ def load_checkpoint(device, r_path, classifiers, opt, scaler, val_only=False):
 
 
 def load_pretrained(
-    encoder,
     pretrained,
+    encoder=None,
+    encoder_args=None,
     checkpoint_key='target_encoder'
 ):
     logger.info(f'Loading pretrained model from {pretrained}')
     checkpoint = torch.load(pretrained, map_location='cpu')
     pretrained_dict = checkpoint[checkpoint_key]
+
+    if encoder is None:
+        if encoder_args is None and "config" not in checkpoint:
+            raise ValueError("Encoder arguments must be provided if 'config' is not in the pretrained dictionary.")
+        if encoder_args is None:
+            encoder_args = {}
+        auto_encoder_args = {}
+        if "config" in checkpoint:
+            auto_encoder_args["model_name"] = checkpoint["config"]["meta"]["model_name"]
+            auto_encoder_args["img_size"] = checkpoint["config"]["data"]["crop_size"]
+            auto_encoder_args["patch_size"] = checkpoint["config"]["mask"]["patch_size"]
+            auto_encoder_args["num_register_tokens"] = checkpoint["config"]["meta"].get("num_register_tokens", 0)
+            auto_encoder_args["use_sdpa"] = checkpoint["config"]["meta"].get("use_sdpa", False)
+            for k in auto_encoder_args:
+                if k not in encoder_args or encoder_args[k] is None:
+                    encoder_args[k] = auto_encoder_args[k]
+                elif k in {"model_name", "patch_size", "num_register_tokens"}:
+                    if encoder_args[k] != auto_encoder_args[k]:
+                        raise ValueError(
+                            f"Conflicting encoder architecture key found: '{k}'"
+                            f" {encoder_args[k]} (ours) vs {auto_encoder_args[k]} (checkpoint)"
+                        )
+        model_name = encoder_args.pop("model_name")
+        encoder = vit.__dict__[model_name](**encoder_args)
 
     pretrained_dict = {k.replace('module.', ''): v for k, v in pretrained_dict.items()}
     pretrained_dict = {k.replace('backbone.', ''): v for k, v in pretrained_dict.items()}
@@ -810,17 +835,20 @@ def init_model(
     uniform_power=False,
     checkpoint_key='target_encoder'
 ):
-    encoder = vit.__dict__[model_name](
-        img_size=[crop_size],
-        patch_size=patch_size,
-        num_register_tokens=num_register_tokens,
-        # num_frames=frames_per_clip,
-        # tubelet_size=tubelet_size,
-        # uniform_power=uniform_power,
-        use_sdpa=use_sdpa,
-        # use_SiLU=use_SiLU,
-        # tight_SiLU=tight_SiLU,
-    )
+    encoder_args = {
+        "model_name": model_name,
+        "img_size": crop_size,
+        "patch_size": patch_size,
+        "num_register_tokens": num_register_tokens,
+        "use_sdpa": use_sdpa,
+        # "num_frames": frames_per_clip,
+        # "tubelet_size": tubelet_size,
+        # "uniform_power": uniform_power,
+        # "use_SiLU": use_SiLU,
+        # "tight_SiLU": tight_SiLU,
+    }
+    encoder, pretraining_info = load_pretrained(pretrained=pretrained, encoder_args=encoder_args, checkpoint_key=checkpoint_key)
+
     if frames_per_clip > 1:
         def forward_prehook(module, input):
             input = input[0]  # [B, C, H, W]
@@ -830,7 +858,6 @@ def init_model(
         encoder.register_forward_pre_hook(forward_prehook)
 
     encoder.to(device)
-    encoder, pretraining_info = load_pretrained(encoder=encoder, pretrained=pretrained, checkpoint_key=checkpoint_key)
     return encoder, pretraining_info
 
 
