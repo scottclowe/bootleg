@@ -101,7 +101,7 @@ def main(args, resume_preempt=False, timeout=None):
     use_color_distortion = args['data']['use_color_distortion']
     color_jitter = args['data']['color_jitter_strength']
     # --
-    batch_size = args['data']['batch_size']
+    total_batch_size = args['data']['batch_size']
     pin_mem = args['data']['pin_mem']
     num_workers = args['data']['num_workers']
     root_path = args['data']['root_path']
@@ -161,6 +161,10 @@ def main(args, resume_preempt=False, timeout=None):
 
     # -- init torch distributed backend
     world_size, rank = init_distributed()
+    if total_batch_size % world_size != 0:
+        raise ValueError(f'Total batch size {total_batch_size} must be divisible by world size {world_size}')
+    batch_size = total_batch_size // world_size
+    args['data']['world_size'] = world_size
     logger.info(f'Initialized (rank/world-size) {rank}/{world_size}')
     if rank > 0:
         logger.setLevel(logging.ERROR)

@@ -3,7 +3,7 @@
 # storage format, and update the paths in your config
 # to load from your IN22k dataset.
 data:
-  batch_size: 32
+  batch_size: 2048  # 32 x 64 GPUs
   color_jitter_strength: 0.0
   crop_scale:
   - 0.3
