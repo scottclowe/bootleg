@@ -81,7 +81,6 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
     num_register_tokens = args_pretrain.get("num_register_tokens", None)
     pretrain_folder = args_pretrain["folder"]
     ckp_fname = args_pretrain["checkpoint"]
-    tag = args_pretrain.get("write_tag", None)
     use_sdpa = args_pretrain["use_sdpa"] = args_pretrain.get("use_sdpa", True)
     # use_SiLU = args_pretrain.get('use_silu', False)
     # tight_SiLU = args_pretrain.get('tight_silu', True)
@@ -119,6 +118,7 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
     # -- LOGGING
     args_logging = args_eval["logging"]
     eval_tag = args_logging["tag"] = args_logging.get("tag", args_eval.get("tag", None))
+    write_tag = "probe"
     use_wandb = args_logging["wandb"] = args_logging.get("use_wandb", False)
 
     # ----------------------------------------------------------------------- #
@@ -171,8 +171,6 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
         patch_size = args_eval["pretrain"]["patch_size"] = pretraining_info["config"]["mask"]["patch_size"]
     if num_register_tokens is None:
         num_register_tokens = args_eval["pretrain"]["num_register_tokens"] = pretraining_info["config"]["meta"].get("num_register_tokens", 0)
-    if tag is None:
-        tag = args_eval["pretrain"]["write_tag"] = pretraining_info["config"]["logging"]["write_tag"]
     args_eval["pretrain"]["epoch"] = pretraining_info["epoch"]
     if "dataset_name" in pretraining_info["config"]["data"]:
         args_eval["pretrain"]["dataset_name"] = pretraining_info["config"]["data"]["dataset_name"]
@@ -306,8 +304,8 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
         folder = os.path.join(folder, eval_tag)
     if not os.path.exists(folder):
         os.makedirs(folder, exist_ok=True)
-    log_file = os.path.join(folder, f'{tag}_r{rank}.csv')
-    latest_path = os.path.join(folder, f'{tag}-latest.pth.tar')
+    log_file = os.path.join(folder, f'{write_tag}_r{rank}.csv')
+    latest_path = os.path.join(folder, f'{write_tag}-latest.pth.tar')
     load_path = None
     if resume_checkpoint:
         load_path = os.path.join(folder, r_file) if r_file is not None else latest_path
