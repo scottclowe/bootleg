@@ -645,21 +645,31 @@ def run_one_epoch(
             f"{wandb_prefix}/epochwise/{partition}/duration/overall": time.time() - t_start_epoch,
         }
         top1_by_type = {}
+        name_top1_by_type = {}
         loss_by_type = {}
+        name_loss_by_type = {}
         for ckwargs, t1m, lm in zip(classifiers_kwargs, top1_meters, loss_meters):
             log_dict[f"{wandb_prefix}/epochwise/{partition}/{ckwargs['classifier_code']}/top1"] = t1m.avg
             log_dict[f"{wandb_prefix}/epochwise/{partition}/{ckwargs['classifier_code']}/loss"] = lm.avg
             clf_type = ckwargs['classifier_type']
             if clf_type not in top1_by_type:
                 top1_by_type[clf_type] = t1m.avg
+                name_top1_by_type[clf_type] = ckwargs['classifier_code']
                 loss_by_type[clf_type] = lm.avg
+                name_loss_by_type[clf_type] = ckwargs['classifier_code']
             else:
-                top1_by_type[clf_type] = max(top1_by_type[clf_type], t1m.avg)
-                loss_by_type[clf_type] = min(loss_by_type[clf_type], lm.avg)
+                if t1m.avg > top1_by_type[clf_type]:
+                    top1_by_type[clf_type] = t1m.avg
+                    name_top1_by_type[clf_type] = ckwargs['classifier_code']
+                if lm.avg < loss_by_type[clf_type]:
+                    loss_by_type[clf_type] = lm.avg
+                    name_loss_by_type[clf_type] = ckwargs['classifier_code']
         for clf_type, top1 in top1_by_type.items():
             log_dict[f"{wandb_prefix}/epochwise/{partition}/best_{clf_type}/top1"] = top1
+            log_dict[f"{wandb_prefix}/epochwise/{partition}/best_{clf_type}/top1_name"] = name_top1_by_type[clf_type]
         for clf_type, loss in loss_by_type.items():
             log_dict[f"{wandb_prefix}/epochwise/{partition}/best_{clf_type}/loss"] = loss
+            log_dict[f"{wandb_prefix}/epochwise/{partition}/best_{clf_type}/loss_name"] = name_loss_by_type[clf_type]
         if training:
             log_dict[f"{wandb_prefix}/stepwise/{partition}/epoch"] = epoch
             log_dict[f"{wandb_prefix}/stepwise/{partition}/epoch_progress"] = epoch + 1
