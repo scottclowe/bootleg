@@ -138,6 +138,7 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
     if total_batch_size % world_size != 0:
         raise ValueError(f'Total batch size {total_batch_size} must be divisible by world size {world_size}')
     batch_size = total_batch_size // world_size
+    args_eval['data']['world_size'] = world_size
     logger.info(f'Initialized (rank/world-size) {rank}/{world_size}')
     if rank > 0:
         logger.setLevel(logging.ERROR)
