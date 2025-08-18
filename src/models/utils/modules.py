@@ -48,6 +48,7 @@ class Attention(nn.Module):
         attn_drop=0.,
         proj_drop=0.,
         use_sdpa=True,
+        is_causal=False,
     ):
         super().__init__()
         self.num_heads = num_heads
@@ -60,6 +61,7 @@ class Attention(nn.Module):
         self.proj_drop_prob = proj_drop
         self.proj_drop = nn.Dropout(proj_drop)
         self.use_sdpa = use_sdpa
+        self.is_causal = is_causal
 
     def forward(self, x, mask=None, attn_mask=None):
         if mask is not None:
@@ -69,12 +71,12 @@ class Attention(nn.Module):
         qkv = self.qkv(x).view(B, N, 3, self.num_heads, C // self.num_heads).permute(2, 0, 3, 1, 4).contiguous()
         q, k, v = qkv[0], qkv[1], qkv[2]  # [B, num_heads, N, D]
 
-        if self.use_sdpa or attn_mask is not None:
+        if self.use_sdpa or attn_mask is not None or self.is_causal:
             # Automatically select the most efficient PyTorch implementation of scaled dot-product attention,
             # including flash attention.
             with torch.backends.cuda.sdp_kernel():
                 x = F.scaled_dot_product_attention(
-                    q, k, v, attn_mask=attn_mask, dropout_p=self.proj_drop_prob, scale=self.scale
+                    q, k, v, attn_mask=attn_mask, dropout_p=self.proj_drop_prob, is_causal=self.is_causal, scale=self.scale
                 )
                 attn = None
         else:
