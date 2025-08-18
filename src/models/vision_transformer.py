@@ -24,7 +24,7 @@ from .utils.pos_embs import get_2d_sincos_pos_embed
 
 
 class VisionTransformerPredictor(nn.Module):
-    """ Vision Transformer """
+    """Vision Transformer predictor module for masked prediction"""
     def __init__(
         self,
         num_patches,
@@ -155,7 +155,7 @@ class VisionTransformerPredictor(nn.Module):
 
 
 class VisionTransformer(nn.Module):
-    """ Vision Transformer """
+    """Vision Transformer"""
     def __init__(
         self,
         img_size=[224],
