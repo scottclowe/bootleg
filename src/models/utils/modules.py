@@ -61,12 +61,15 @@ class Attention(nn.Module):
         self.proj_drop = nn.Dropout(proj_drop)
         self.use_sdpa = use_sdpa
 
-    def forward(self, x, mask=None):
+    def forward(self, x, mask=None, attn_mask=None):
+        if mask is not None:
+            raise NotImplementedError("Masking is not implemented for this attention module.")
+
         B, N, C = x.shape
         qkv = self.qkv(x).view(B, N, 3, self.num_heads, C // self.num_heads).permute(2, 0, 3, 1, 4).contiguous()
         q, k, v = qkv[0], qkv[1], qkv[2]  # [B, num_heads, N, D]
 
-        if self.use_sdpa:
+        if self.use_sdpa or attn_mask is not None:
             # Automatically select the most efficient PyTorch implementation of scaled dot-product attention,
             # including flash attention.
             with torch.backends.cuda.sdp_kernel():
