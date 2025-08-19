@@ -14,7 +14,6 @@ from logging import getLogger
 import torch
 import torch.distributed as dist
 
-_GLOBAL_SEED = 0
 logger = getLogger()
 
 
@@ -38,10 +37,12 @@ class MaskCollator(object):
         rank=None,  # Global ordinal of this GPU
         fix_size_bug=True,
         fix_place_bug=True,
+        seed=0,
     ):
         super(MaskCollator, self).__init__()
         if not isinstance(input_size, tuple):
             input_size = (input_size, ) * 2
+        self.global_seed = seed
         self.patch_size = patch_size
         self.height, self.width = input_size[0] // patch_size, input_size[1] // patch_size
         self.enc_mask_scale = enc_mask_scale
@@ -180,7 +181,7 @@ class MaskCollator(object):
 
         # We declare the seed_offset depending on the GPU and the worker id for this GPU.
         # Step is incremented by 1 each call for each worker on this GPU, and scaled by the total number of GPUs.
-        seed = _GLOBAL_SEED + self.rank + self.step() * self.world_size
+        seed = self.global_seed + self.rank + self.step() * self.world_size
         seed = seed % 0x1_0000_0000_0000_0000  # Don't exceed maximum value of 2**64-1
         g = torch.Generator()
         g.manual_seed(seed)

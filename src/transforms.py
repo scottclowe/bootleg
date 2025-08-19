@@ -13,7 +13,6 @@ import torch
 import torchvision.transforms as transforms
 from torchvision.transforms.functional import InterpolationMode
 
-_GLOBAL_SEED = 0
 logger = getLogger()
 
 _torch_interpolation_to_str = {

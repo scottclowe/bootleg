@@ -51,11 +51,6 @@ logging.basicConfig()
 logger = logging.getLogger()
 logger.setLevel(logging.INFO)
 
-_GLOBAL_SEED = 0
-np.random.seed(_GLOBAL_SEED)
-torch.manual_seed(_GLOBAL_SEED)
-torch.backends.cudnn.benchmark = True
-
 pp = pprint.PrettyPrinter(indent=4)
 
 DEFAULT_NORMALIZATION = ((0.485, 0.456, 0.406), (0.229, 0.224, 0.225))
@@ -111,6 +106,12 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
     num_epochs = args_opt["num_epochs"]
     use_bfloat16 = args_opt["use_bfloat16"]
     classifiers_kwargs = args_eval["classifiers"] = args_eval.get("classifiers", args_opt.get("multihead_kwargs"))
+    global_seed = args_eval.get("seed", 0)
+
+    # seed each GPU worker with the same seed, so we generate the same initial parameters (reseeded later)
+    np.random.seed(global_seed)
+    torch.manual_seed(global_seed)
+    torch.backends.cudnn.benchmark = True
 
     # -- EXPERIMENT-ID/TAG (optional)
     load_model = resume_checkpoint = args_eval.get('resume_checkpoint', False) or resume_preempt
@@ -259,8 +260,8 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
     print(classifiers)
 
     # -- seed each GPU worker with a different seed, to remove correlated randomness
-    np.random.seed(_GLOBAL_SEED + rank)
-    torch.manual_seed(_GLOBAL_SEED + rank)
+    np.random.seed(global_seed + rank)
+    torch.manual_seed(global_seed + rank)
 
     # -- init data-loaders/samplers
     train_loader = make_dataloader(
@@ -417,8 +418,8 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
             train_loader.sampler.set_epoch(epoch)
         # -- seed each GPU worker's RNG with a seed based on the epoch number
         #    to ensure stability in augmentations even in the event of preemption
-        np.random.seed(_GLOBAL_SEED + rank + epoch * world_size)
-        torch.manual_seed(_GLOBAL_SEED + rank + epoch * world_size)
+        np.random.seed(global_seed + rank + epoch * world_size)
+        torch.manual_seed(global_seed + rank + epoch * world_size)
 
         train_acc, total_batches = run_one_epoch(
             device=device,

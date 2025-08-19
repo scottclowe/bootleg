@@ -62,10 +62,6 @@ log_freq = 10
 checkpoint_freq = 50
 # --
 
-_GLOBAL_SEED = 0
-np.random.seed(_GLOBAL_SEED)
-torch.manual_seed(_GLOBAL_SEED)
-torch.backends.cudnn.benchmark = True
 
 logging.basicConfig(stream=sys.stdout, level=logging.INFO)
 logger = logging.getLogger()
@@ -97,6 +93,12 @@ def main(args, resume_preempt=False, timeout=None):
     else:
         device = torch.device('cuda:0')
         torch.cuda.set_device(device)
+    global_seed = args["meta"].get("seed", 0)
+
+    # seed each GPU worker with the same seed, so we generate the same initial parameters (reseeded later)
+    np.random.seed(global_seed)
+    torch.manual_seed(global_seed)
+    torch.backends.cudnn.benchmark = True
 
     # -- DATA
     use_gaussian_blur = args['data']['use_gaussian_blur']
@@ -225,8 +227,8 @@ def main(args, resume_preempt=False, timeout=None):
     target_encoder = copy.deepcopy(encoder)
 
     # -- seed each GPU worker with a different seed, to remove correlated randomness
-    np.random.seed(_GLOBAL_SEED + rank)
-    torch.manual_seed(_GLOBAL_SEED + rank)
+    np.random.seed(global_seed + rank)
+    torch.manual_seed(global_seed + rank)
 
     # -- make data transforms
     if mask_strategy == "multiblock":
@@ -247,6 +249,7 @@ def main(args, resume_preempt=False, timeout=None):
             debias_truncation_pred=debias_truncation_pred,
             world_size=world_size,
             rank=rank,
+            seed=global_seed,
         )
     elif mask_strategy == "random":
         mask_collator = RandomMaskCollator(
@@ -255,6 +258,7 @@ def main(args, resume_preempt=False, timeout=None):
             ratio=mask_ratio,
             world_size=world_size,
             rank=rank,
+            seed=global_seed,
         )
     else:
         raise ValueError(f"Unknown mask strategy: {mask_strategy}")
@@ -394,8 +398,8 @@ def main(args, resume_preempt=False, timeout=None):
         unsupervised_sampler.set_epoch(epoch)
         # -- seed each GPU worker's RNG with a seed based on the epoch number
         #    to ensure stability in augmentations even in the event of preemption
-        np.random.seed(_GLOBAL_SEED + rank + epoch * world_size)
-        torch.manual_seed(_GLOBAL_SEED + rank + epoch * world_size)
+        np.random.seed(global_seed + rank + epoch * world_size)
+        torch.manual_seed(global_seed + rank + epoch * world_size)
 
         loss_meter = AverageMeter()
         maskA_meter = AverageMeter()

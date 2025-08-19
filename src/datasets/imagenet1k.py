@@ -16,7 +16,6 @@ from logging import getLogger
 import torch
 import torchvision
 
-_GLOBAL_SEED = 0
 logger = getLogger()
 
 
