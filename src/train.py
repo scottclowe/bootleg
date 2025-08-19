@@ -138,7 +138,7 @@ def main(args, resume_preempt=False, timeout=None):
     # --
 
     # -- OPTIMIZATION
-    loss_name = args["optimization"].get("loss", "smooth_l1_loss")  # loss function name in torch.nn.functional
+    loss_name = args['optimization'].get('loss', 'smooth_l1_loss')  # loss function name in torch.nn.functional
     ema = args['optimization']['ema']
     debias_ema = args['optimization'].get('debias_ema', False)  # whether to debias the EMA for target_encoder
     ipe_scale = args['optimization']['ipe_scale']  # scheduler scale factor (def: 1.0)
@@ -392,6 +392,8 @@ def main(args, resume_preempt=False, timeout=None):
     def generalized_loss_fn(z, h, loss_name):
         if hasattr(F, loss_name):
             loss = getattr(F, loss_name)(z, h)
+        elif loss_name == "l1+l2":
+            loss = 0.5 * (F.l1_loss(z, h) + F.mse_loss(z, h))
         else:
             raise ValueError(f"Unknown loss function: {loss_name}")
         loss = AllReduce.apply(loss)
