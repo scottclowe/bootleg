@@ -45,8 +45,8 @@ meta:
   read_checkpoint: null
   use_bfloat16: true
   use_sdpa: true
-  num_register_tokens: 0
-  pred_register_tokens: 0
+  reg_tokens: 0
+  pred_reg_tokens: 0
   targets: ['block0.res2', 'block1.res2', 'block2.res2', 'block3.res2', 'block4.res2', 'block5.res2', 'block6.res2', 'block7.res2', 'block8.res2', 'block9.res2', 'block10.res2', 'block11.res2']
   target_standardization: layer_norm
 optimization:

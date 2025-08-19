@@ -85,8 +85,8 @@ def main(args, resume_preempt=False, timeout=None):
     copy_data = args['meta']['copy_data']
     pred_depth = args['meta']['pred_depth']
     pred_emb_dim = args['meta']['pred_emb_dim']
-    num_register_tokens = args['meta'].get('num_register_tokens', 0)
-    pred_register_tokens = args['meta'].get('pred_register_tokens', num_register_tokens)
+    reg_tokens = args['meta'].get('reg_tokens', 0)
+    pred_reg_tokens = args['meta'].get('pred_reg_tokens', reg_tokens)
     target_names = args['meta'].get('targets', ['final'])
     target_standardization = args['meta'].get('target_standardization', 'layer_norm')
     if not torch.cuda.is_available():
@@ -207,8 +207,8 @@ def main(args, resume_preempt=False, timeout=None):
         pred_depth=pred_depth,
         pred_emb_dim=pred_emb_dim,
         model_name=model_name,
-        num_register_tokens=num_register_tokens,
-        pred_register_tokens=pred_register_tokens,
+        reg_tokens=reg_tokens,
+        pred_reg_tokens=pred_reg_tokens,
         target_names=target_names,
         use_sdpa=use_sdpa,
     )

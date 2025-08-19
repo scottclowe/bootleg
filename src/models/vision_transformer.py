@@ -40,7 +40,7 @@ class VisionTransformerPredictor(nn.Module):
         drop_path_rate=0.0,
         norm_layer=nn.LayerNorm,
         init_std=0.02,
-        num_register_tokens=0,
+        reg_tokens=0,
         target_dim=None,
         use_sdpa=False,
         **kwargs
@@ -73,13 +73,13 @@ class VisionTransformerPredictor(nn.Module):
         self.fix_init_weight()
         # --
         # See "Vision Transformers Need Registers" (2023). https://arxiv.org/abs/2309.16588
-        assert num_register_tokens >= 0
-        self.num_register_tokens = num_register_tokens
-        if num_register_tokens:
-            self.register_tokens = nn.Parameter(torch.zeros(1, num_register_tokens, predictor_embed_dim))
-            nn.init.normal_(self.register_tokens, std=1e-6)
+        assert reg_tokens >= 0
+        self.num_reg_tokens = reg_tokens
+        if reg_tokens:
+            self.reg_tokens = nn.Parameter(torch.zeros(1, reg_tokens, predictor_embed_dim))
+            nn.init.normal_(self.reg_tokens, std=1e-6)
         else:
-            self.register_tokens = None
+            self.reg_tokens = None
 
     def fix_init_weight(self):
         def rescale(param, layer_id):
@@ -135,8 +135,8 @@ class VisionTransformerPredictor(nn.Module):
         x = torch.cat([x, pred_tokens], dim=1)
 
         # -- add register tokens
-        if self.register_tokens is not None:
-            x = torch.cat((x, self.register_tokens.expand(x.shape[0], -1, -1)), dim=1)
+        if self.reg_tokens is not None:
+            x = torch.cat((x, self.reg_tokens.expand(x.shape[0], -1, -1)), dim=1)
 
         # -- fwd prop
         for blk in self.predictor_blocks:
@@ -144,8 +144,8 @@ class VisionTransformerPredictor(nn.Module):
         x = self.predictor_norm(x)
 
         # -- remove register tokens
-        if self.register_tokens is not None:
-            x = x[:, :-self.register_tokens.shape[1]]
+        if self.reg_tokens is not None:
+            x = x[:, :-self.reg_tokens.shape[1]]
 
         # -- return preds for mask tokens
         x = x[:, N_ctxt:]
@@ -172,7 +172,7 @@ class VisionTransformer(nn.Module):
         drop_path_rate=0.0,
         norm_layer=nn.LayerNorm,
         init_std=0.02,
-        num_register_tokens=0,
+        reg_tokens=0,
         use_sdpa=False,
         **kwargs
     ):
@@ -209,13 +209,13 @@ class VisionTransformer(nn.Module):
         self.fix_init_weight()
         # --
         # See "Vision Transformers Need Registers" (2023). https://arxiv.org/abs/2309.16588
-        assert num_register_tokens >= 0
-        self.num_register_tokens = num_register_tokens
-        if num_register_tokens:
-            self.register_tokens = nn.Parameter(torch.zeros(1, num_register_tokens, embed_dim))
-            nn.init.normal_(self.register_tokens, std=1e-6)
+        assert reg_tokens >= 0
+        self.num_reg_tokens = reg_tokens
+        if reg_tokens:
+            self.reg_tokens = nn.Parameter(torch.zeros(1, reg_tokens, embed_dim))
+            nn.init.normal_(self.reg_tokens, std=1e-6)
         else:
-            self.register_tokens = None
+            self.reg_tokens = None
 
     def fix_init_weight(self):
         def rescale(param, layer_id):
@@ -288,8 +288,8 @@ class VisionTransformer(nn.Module):
             x = apply_masks(x, masks)
 
         # -- add register tokens
-        if self.register_tokens is not None:
-            x = torch.cat((x, self.register_tokens.expand(x.shape[0], -1, -1)), dim=1)
+        if self.reg_tokens is not None:
+            x = torch.cat((x, self.reg_tokens.expand(x.shape[0], -1, -1)), dim=1)
 
         reps["tokenize.out"] = x
 
@@ -308,21 +308,21 @@ class VisionTransformer(nn.Module):
         reps["final"] = x
         return reps
 
-    def forward(self, x, masks=None, target_names=None, remove_register_tokens=True):
+    def forward(self, x, masks=None, target_names=None, remove_reg_tokens=True):
         if target_names is not None:
             return self.forward_targets(
-                x, masks=masks, target_names=target_names, remove_register_tokens=remove_register_tokens
+                x, masks=masks, target_names=target_names, remove_reg_tokens=remove_reg_tokens
             )
 
         x = self.forward_layers(x, masks=masks)["final"]
 
         # -- remove register tokens
-        if remove_register_tokens and self.register_tokens is not None:
-            x = x[:, :-self.register_tokens.shape[1]]
+        if remove_reg_tokens and self.reg_tokens is not None:
+            x = x[:, :-self.reg_tokens.shape[1]]
 
         return x
 
-    def forward_targets(self, imgs, masks=None, target_names=None, remove_register_tokens=True):
+    def forward_targets(self, imgs, masks=None, target_names=None, remove_reg_tokens=True):
         if masks is not None and not isinstance(masks, list):
             masks = [masks]
 
@@ -356,9 +356,9 @@ class VisionTransformer(nn.Module):
         for k, v in reps.items():
             if k not in target_names:
                 continue
-            if remove_register_tokens and self.register_tokens is not None:
+            if remove_reg_tokens and self.reg_tokens is not None:
                 # -- remove register tokens from hidden layers
-                v = v[:, :-self.register_tokens.shape[1]]
+                v = v[:, :-self.reg_tokens.shape[1]]
             targets[k] = v
 
         return targets
