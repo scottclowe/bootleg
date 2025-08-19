@@ -85,6 +85,7 @@ def main(args, resume_preempt=False, timeout=None):
     copy_data = args['meta']['copy_data']
     pred_depth = args['meta']['pred_depth']
     pred_emb_dim = args['meta']['pred_emb_dim']
+    pred_attn_heads = args['meta'].get('pred_attn_heads', None)
     reg_tokens = args['meta'].get('reg_tokens', 0)
     pred_reg_tokens = args['meta'].get('pred_reg_tokens', reg_tokens)
     target_names = args['meta'].get('targets', ['final'])
@@ -206,6 +207,7 @@ def main(args, resume_preempt=False, timeout=None):
         crop_size=crop_size,
         pred_depth=pred_depth,
         pred_emb_dim=pred_emb_dim,
+        pred_attn_heads=pred_attn_heads,
         model_name=model_name,
         reg_tokens=reg_tokens,
         pred_reg_tokens=pred_reg_tokens,
