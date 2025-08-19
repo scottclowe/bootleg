@@ -7,6 +7,7 @@
 
 import os
 import time
+from functools import partial
 
 _GLOBAL_T0 = time.time()
 
@@ -137,6 +138,7 @@ def main(args, resume_preempt=False, timeout=None):
     # --
 
     # -- OPTIMIZATION
+    loss_name = args["optimization"].get("loss", "smooth_l1_loss")  # loss function name in torch.nn.functional
     ema = args['optimization']['ema']
     debias_ema = args['optimization'].get('debias_ema', False)  # whether to debias the EMA for target_encoder
     ipe_scale = args['optimization']['ipe_scale']  # scheduler scale factor (def: 1.0)
@@ -387,6 +389,16 @@ def main(args, resume_preempt=False, timeout=None):
             if (epoch + 1) % checkpoint_freq == 0:
                 torch.save(save_dict, save_path.format(epoch=f'{epoch + 1}'))
 
+    def generalized_loss_fn(z, h, loss_name):
+        if hasattr(F, loss_name):
+            loss = getattr(F, loss_name)(z, h)
+        else:
+            raise ValueError(f"Unknown loss function: {loss_name}")
+        loss = AllReduce.apply(loss)
+        return loss
+
+    loss_fn = partial(generalized_loss_fn, loss_name=loss_name)
+
     # -- TRAINING LOOP
     for epoch in range(start_epoch, num_epochs):
         # Initialize epoch timer
@@ -492,11 +504,6 @@ def main(args, resume_preempt=False, timeout=None):
                         torch.cuda.synchronize()
                         etime_pred = mid.elapsed_time(end)
                     return z, etime_enc, etime_pred
-
-                def loss_fn(z, h):
-                    loss = F.smooth_l1_loss(z, h)
-                    loss = AllReduce.apply(loss)
-                    return loss
 
                 # Step 1. Forward
                 with torch.cuda.amp.autocast(dtype=torch.bfloat16, enabled=use_bfloat16):
