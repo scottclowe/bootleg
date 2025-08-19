@@ -141,6 +141,8 @@ def init_opt(
     ref_lr,
     warmup,
     num_epochs,
+    opt_name="AdamW",
+    opt_betas=(0.9, 0.999),
     wd=1e-6,
     final_wd=1e-6,
     final_lr=0.0,
@@ -167,8 +169,10 @@ def init_opt(
         }
     ]
 
+    if opt_name != "AdamW":
+        raise ValueError(f"Unsupported optimizer: {opt_name}")
     logger.info('Using AdamW')
-    optimizer = torch.optim.AdamW(param_groups)
+    optimizer = torch.optim.AdamW(param_groups, betas=opt_betas)
     scheduler = WarmupCosineSchedule(
         optimizer,
         warmup_steps=int(warmup*iterations_per_epoch),

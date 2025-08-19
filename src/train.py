@@ -141,6 +141,8 @@ def main(args, resume_preempt=False, timeout=None):
     loss_name = args['optimization'].get('loss', 'smooth_l1_loss')  # loss function name in torch.nn.functional
     ema = args['optimization']['ema']
     debias_ema = args['optimization'].get('debias_ema', False)  # whether to debias the EMA for target_encoder
+    opt_name = args['optimization'].get('optimizer', 'AdamW')
+    opt_betas = args['optimization'].get('optimizer_betas', (0.9, 0.999))
     ipe_scale = args['optimization']['ipe_scale']  # scheduler scale factor (def: 1.0)
     wd = float(args['optimization']['weight_decay'])
     final_wd = float(args['optimization']['final_weight_decay'])
@@ -295,6 +297,8 @@ def main(args, resume_preempt=False, timeout=None):
     optimizer, scaler, scheduler, wd_scheduler = init_opt(
         encoder=encoder,
         predictor=predictor,
+        opt_name=opt_name,
+        opt_betas=opt_betas,
         wd=wd,
         final_wd=final_wd,
         start_lr=start_lr,
