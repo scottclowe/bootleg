@@ -74,6 +74,7 @@ def init_model(
     pred_depth=6,
     pred_emb_dim=384,
     pred_attn_heads=None,
+    cls_tokens=0,
     reg_tokens=0,
     pred_reg_tokens=None,
     target_names=None,
@@ -83,6 +84,7 @@ def init_model(
     encoder = vit.__dict__[model_name](
         img_size=[crop_size],
         patch_size=patch_size,
+        cls_tokens=cls_tokens,
         reg_tokens=reg_tokens,
         use_sdpa=use_sdpa,
     )
@@ -104,6 +106,7 @@ def init_model(
         predictor_embed_dim=pred_emb_dim,
         depth=pred_depth,
         num_heads=pred_attn_heads or encoder.num_heads,
+        prefix_tokens=cls_tokens,
         reg_tokens=pred_reg_tokens,
         target_dim=target_dim,
         use_sdpa=use_sdpa,

@@ -78,6 +78,7 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
     checkpoint_key = args_pretrain["checkpoint_key"] = args_pretrain.get("checkpoint_key", "target_encoder")
     model_name = args_pretrain.get('model_name', None)
     patch_size = args_pretrain.get('patch_size', None)
+    cls_tokens = args_pretrain.get('cls_tokens', None)
     reg_tokens = args_pretrain.get("reg_tokens", None)
     pretrain_folder = args_pretrain["folder"]
     ckp_fname = args_pretrain["checkpoint"]
@@ -153,6 +154,7 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
         pretrained=pretrained_path,
         model_name=model_name,
         patch_size=patch_size,
+        cls_tokens=cls_tokens,
         reg_tokens=reg_tokens,
         # frames_per_clip=frames_per_clip,
         # tubelet_size=tubelet_size,
@@ -170,6 +172,8 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
         model_name = args_eval["pretrain"]["model_name"] = pretraining_info["config"]["meta"]["model_name"]
     if patch_size is None:
         patch_size = args_eval["pretrain"]["patch_size"] = pretraining_info["config"]["mask"]["patch_size"]
+    if cls_tokens is None:
+        cls_tokens = args_eval["pretrain"]["cls_tokens"] = pretraining_info["config"]["meta"].get("cls_tokens", 0)
     if reg_tokens is None:
         reg_tokens = args_eval["pretrain"]["reg_tokens"] = pretraining_info["config"]["meta"].get("reg_tokens", 0)
     args_eval["pretrain"]["epoch"] = pretraining_info["epoch"]
@@ -743,12 +747,13 @@ def load_pretrained(
             auto_encoder_args["model_name"] = checkpoint["config"]["meta"]["model_name"]
             auto_encoder_args["img_size"] = checkpoint["config"]["data"]["crop_size"]
             auto_encoder_args["patch_size"] = checkpoint["config"]["mask"]["patch_size"]
+            auto_encoder_args["cls_tokens"] = checkpoint["config"]["meta"].get("cls_tokens", 0)
             auto_encoder_args["reg_tokens"] = checkpoint["config"]["meta"].get("reg_tokens", 0)
             auto_encoder_args["use_sdpa"] = checkpoint["config"]["meta"].get("use_sdpa", False)
             for k in auto_encoder_args:
                 if k not in encoder_args or encoder_args[k] is None:
                     encoder_args[k] = auto_encoder_args[k]
-                elif k in {"model_name", "patch_size", "reg_tokens"}:
+                elif k in {"model_name", "patch_size", "cls_tokens", "reg_tokens"}:
                     if encoder_args[k] != auto_encoder_args[k]:
                         raise ValueError(
                             f"Conflicting encoder architecture key found: '{k}'"
@@ -840,6 +845,7 @@ def init_model(
     model_name,
     patch_size=16,
     crop_size=224,
+    cls_tokens=0,
     reg_tokens=0,
     # Video specific parameters
     frames_per_clip=1,
@@ -854,6 +860,7 @@ def init_model(
         "model_name": model_name,
         "img_size": crop_size,
         "patch_size": patch_size,
+        "cls_tokens": cls_tokens,
         "reg_tokens": reg_tokens,
         "use_sdpa": use_sdpa,
         # "num_frames": frames_per_clip,
