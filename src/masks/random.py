@@ -31,6 +31,8 @@ class MaskCollator(object):
             input_size = (input_size, ) * 2
         self.patch_size = patch_size
         self.height, self.width = input_size[0] // patch_size, input_size[1] // patch_size
+        if ratio is None:
+            raise ValueError("Mask-out ratio must be specified when using random masking.")
         self.ratio = ratio
         if world_size is None:
             if not dist.is_available():

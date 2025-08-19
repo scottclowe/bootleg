@@ -36,6 +36,7 @@ import torch.nn.functional as F
 from torch.nn.parallel import DistributedDataParallel
 
 from src.masks.multiblock import MaskCollator as MBMaskCollator
+from src.masks.random import MaskCollator as RandomMaskCollator
 from src.masks.utils import apply_masks
 from src.utils.distributed import (
     init_distributed,
@@ -114,19 +115,23 @@ def main(args, resume_preempt=False, timeout=None):
     # --
 
     # -- MASK
-    allow_overlap = args['mask']['allow_overlap']  # whether to allow overlap b/w context and target blocks
+    mask_strategy= args['mask'].get('strategy', 'multiblock')  # masking strategy, e.g. "multiblock", "random"
     patch_size = args['mask']['patch_size']  # patch-size for model training
-    num_enc_masks = args['mask']['num_enc_masks']  # number of context blocks
-    min_keep = args['mask']['min_keep']  # min number of patches in context block
-    enc_mask_scale = args['mask']['enc_mask_scale']  # scale of context blocks
-    num_pred_masks = args['mask']['num_pred_masks']  # number of target blocks
-    pred_mask_scale = args['mask']['pred_mask_scale']  # scale of target blocks
-    aspect_ratio = args['mask']['aspect_ratio']  # aspect ratio of target blocks
-    fix_size_bug = args['mask'].get('fix_size_bug', True)  # correct bug where encoder masks can't be the full image
-    fix_place_bug = args['mask'].get('fix_place_bug', True)  # correct bug where masks can't be placed on bottom row or right column
-    alternating_orientation = args['mask'].get('alternating_orientation', False)  # whether to alternate orientation of target blocks
-    debias_truncation_enc = args['mask'].get('debias_truncation_enc', 0)  # shuffle encoder masks before truncating
-    debias_truncation_pred = args['mask'].get('debias_truncation_pred', 0)  # shuffle predictor masks before truncating
+    if mask_strategy == "multiblock":
+        allow_overlap = args['mask']['allow_overlap']  # whether to allow overlap b/w context and target blocks
+        num_enc_masks = args['mask']['num_enc_masks']  # number of context blocks
+        min_keep = args['mask']['min_keep']  # min number of patches in context block
+        enc_mask_scale = args['mask']['enc_mask_scale']  # scale of context blocks
+        num_pred_masks = args['mask']['num_pred_masks']  # number of target blocks
+        pred_mask_scale = args['mask']['pred_mask_scale']  # scale of target blocks
+        aspect_ratio = args['mask']['aspect_ratio']  # aspect ratio of target blocks
+        fix_size_bug = args['mask'].get('fix_size_bug', True)  # correct bug where encoder masks can't be the full image
+        fix_place_bug = args['mask'].get('fix_place_bug', True)  # correct bug where masks can't be placed on bottom row or right column
+        alternating_orientation = args['mask'].get('alternating_orientation', False)  # whether to alternate orientation of target blocks
+        debias_truncation_enc = args['mask'].get('debias_truncation_enc', 0)  # shuffle encoder masks before truncating
+        debias_truncation_pred = args['mask'].get('debias_truncation_pred', 0)  # shuffle predictor masks before truncating
+    else:
+        mask_ratio = args['mask']['mask_out_ratio']  # ratio of patches to mask out in random masking
     # --
 
     # -- OPTIMIZATION
@@ -224,24 +229,35 @@ def main(args, resume_preempt=False, timeout=None):
     torch.manual_seed(_GLOBAL_SEED + rank)
 
     # -- make data transforms
-    mask_collator = MBMaskCollator(
-        input_size=crop_size,
-        patch_size=patch_size,
-        pred_mask_scale=pred_mask_scale,
-        enc_mask_scale=enc_mask_scale,
-        aspect_ratio=aspect_ratio,
-        nenc=num_enc_masks,
-        npred=num_pred_masks,
-        min_keep=min_keep,
-        allow_overlap=allow_overlap,
-        fix_size_bug=fix_size_bug,
-        fix_place_bug=fix_place_bug,
-        alternating_orientation=alternating_orientation,
-        debias_truncation_enc=debias_truncation_enc,
-        debias_truncation_pred=debias_truncation_pred,
-        world_size=world_size,
-        rank=rank,
-    )
+    if mask_strategy == "multiblock":
+        mask_collator = MBMaskCollator(
+            input_size=crop_size,
+            patch_size=patch_size,
+            pred_mask_scale=pred_mask_scale,
+            enc_mask_scale=enc_mask_scale,
+            aspect_ratio=aspect_ratio,
+            nenc=num_enc_masks,
+            npred=num_pred_masks,
+            min_keep=min_keep,
+            allow_overlap=allow_overlap,
+            fix_size_bug=fix_size_bug,
+            fix_place_bug=fix_place_bug,
+            alternating_orientation=alternating_orientation,
+            debias_truncation_enc=debias_truncation_enc,
+            debias_truncation_pred=debias_truncation_pred,
+            world_size=world_size,
+            rank=rank,
+        )
+    elif mask_strategy == "random":
+        mask_collator = RandomMaskCollator(
+            input_size=crop_size,
+            patch_size=patch_size,
+            ratio=mask_ratio,
+            world_size=world_size,
+            rank=rank,
+        )
+    else:
+        raise ValueError(f"Unknown mask strategy: {mask_strategy}")
 
     transform = make_transforms(
         crop_size=crop_size,
