@@ -7,7 +7,7 @@ data:
   interpolation: bicubic
   crop_size: 224
   image_folder: imagenet/
-  num_workers: 1
+  num_workers: 16
   pin_mem: true
   root_path: /datasets/
   use_color_distortion: false
