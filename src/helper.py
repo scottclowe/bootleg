@@ -147,7 +147,8 @@ def init_opt(
     final_wd=1e-6,
     final_lr=0.0,
     use_bfloat16=False,
-    ipe_scale=1.25
+    ipe_scale=1.25,
+    total_batch_size=2048,
 ):
     param_groups = [
         {
@@ -176,9 +177,9 @@ def init_opt(
     scheduler = WarmupCosineSchedule(
         optimizer,
         warmup_steps=int(warmup*iterations_per_epoch),
-        start_lr=start_lr,
-        ref_lr=ref_lr,
-        final_lr=final_lr,
+        start_lr=start_lr * total_batch_size / 2048,
+        ref_lr=ref_lr * total_batch_size / 2048,
+        final_lr=final_lr * total_batch_size / 2048,
         T_max=int(ipe_scale*num_epochs*iterations_per_epoch))
     wd_scheduler = CosineWDSchedule(
         optimizer,
