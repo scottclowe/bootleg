@@ -66,20 +66,20 @@ class VisionTransformerPredictor(nn.Module):
             for i in range(depth)])
         self.predictor_norm = norm_layer(predictor_embed_dim)
         self.predictor_proj = nn.Linear(predictor_embed_dim, target_dim, bias=True)
-        # ------
-        self.init_std = init_std
-        trunc_normal_(self.mask_token, std=self.init_std)
-        self.apply(self._init_weights)
-        self.fix_init_weight()
         # --
+        # Add register tokens
         # See "Vision Transformers Need Registers" (2023). https://arxiv.org/abs/2309.16588
         assert reg_tokens >= 0
         self.num_reg_tokens = reg_tokens
         if reg_tokens:
             self.reg_tokens = nn.Parameter(torch.zeros(1, reg_tokens, predictor_embed_dim))
-            nn.init.normal_(self.reg_tokens, std=1e-6)
         else:
             self.reg_tokens = None
+        # ------
+        self.init_std = init_std
+        trunc_normal_(self.mask_token, std=self.init_std)
+        self.apply(self._init_weights)
+        self.fix_init_weight()
 
     def fix_init_weight(self):
         def rescale(param, layer_id):
@@ -101,6 +101,8 @@ class VisionTransformerPredictor(nn.Module):
             trunc_normal_(m.weight, std=self.init_std)
             if m.bias is not None:
                 nn.init.constant_(m.bias, 0)
+        if self.reg_tokens is not None:
+            nn.init.normal_(self.reg_tokens, std=1e-6)
 
     def forward(self, x, masks_x, masks):
         assert (masks is not None) and (masks_x is not None), 'Cannot run predictor without mask indices'
@@ -203,19 +205,19 @@ class VisionTransformer(nn.Module):
             )
             for i in range(depth)])
         self.norm = norm_layer(embed_dim)
-        # ------
-        self.init_std = init_std
-        self.apply(self._init_weights)
-        self.fix_init_weight()
         # --
+        # Add register tokens
         # See "Vision Transformers Need Registers" (2023). https://arxiv.org/abs/2309.16588
         assert reg_tokens >= 0
         self.num_reg_tokens = reg_tokens
         if reg_tokens:
             self.reg_tokens = nn.Parameter(torch.zeros(1, reg_tokens, embed_dim))
-            nn.init.normal_(self.reg_tokens, std=1e-6)
         else:
             self.reg_tokens = None
+        # ------
+        self.init_std = init_std
+        self.apply(self._init_weights)
+        self.fix_init_weight()
 
     def fix_init_weight(self):
         def rescale(param, layer_id):
@@ -237,6 +239,8 @@ class VisionTransformer(nn.Module):
             trunc_normal_(m.weight, std=self.init_std)
             if m.bias is not None:
                 nn.init.constant_(m.bias, 0)
+        if self.reg_tokens is not None:
+            nn.init.normal_(self.reg_tokens, std=1e-6)
 
     def patchify(self, imgs):
         """
