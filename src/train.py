@@ -102,6 +102,7 @@ def main(args, resume_preempt=False, timeout=None):
     use_horizontal_flip = args['data']['use_horizontal_flip']
     use_color_distortion = args['data']['use_color_distortion']
     color_jitter = args['data']['color_jitter_strength']
+    interpolation = args['data'].get('interpolation', 'bilinear')
     # --
     total_batch_size = args['data']['batch_size']
     pin_mem = args['data']['pin_mem']
@@ -248,7 +249,9 @@ def main(args, resume_preempt=False, timeout=None):
         gaussian_blur=use_gaussian_blur,
         horizontal_flip=use_horizontal_flip,
         color_distortion=use_color_distortion,
-        color_jitter=color_jitter)
+        color_jitter=color_jitter,
+        interpolation=interpolation,
+    )
 
     # -- init data-loaders/samplers
     _, unsupervised_loader, unsupervised_sampler = make_imagenet1k(

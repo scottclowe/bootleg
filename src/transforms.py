@@ -11,9 +11,20 @@ from PIL import ImageFilter
 
 import torch
 import torchvision.transforms as transforms
+from torchvision.transforms.functional import InterpolationMode
 
 _GLOBAL_SEED = 0
 logger = getLogger()
+
+_torch_interpolation_to_str = {
+    InterpolationMode.NEAREST: "nearest",
+    InterpolationMode.BILINEAR: "bilinear",
+    InterpolationMode.BICUBIC: "bicubic",
+    InterpolationMode.BOX: "box",
+    InterpolationMode.HAMMING: "hamming",
+    InterpolationMode.LANCZOS: "lanczos",
+}
+_str_to_torch_interpolation = {b: a for a, b in _torch_interpolation_to_str.items()}
 
 
 def make_transforms(
@@ -24,7 +35,8 @@ def make_transforms(
     color_distortion=False,
     gaussian_blur=False,
     normalization=((0.485, 0.456, 0.406),
-                   (0.229, 0.224, 0.225))
+                   (0.229, 0.224, 0.225)),
+    interpolation="bilinear",
 ):
     logger.info('making imagenet data transforms')
 
@@ -39,7 +51,8 @@ def make_transforms(
         return color_distort
 
     transform_list = []
-    transform_list += [transforms.RandomResizedCrop(crop_size, scale=crop_scale)]
+    torch_interpolation = _str_to_torch_interpolation[interpolation]
+    transform_list += [transforms.RandomResizedCrop(crop_size, scale=crop_scale, interpolation=torch_interpolation)]
     if horizontal_flip:
         transform_list += [transforms.RandomHorizontalFlip()]
     if color_distortion:
