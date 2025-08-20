@@ -750,7 +750,7 @@ def load_pretrained(
             auto_encoder_args["patch_size"] = checkpoint["config"]["mask"]["patch_size"]
             auto_encoder_args["cls_tokens"] = checkpoint["config"]["meta"].get("cls_tokens", 0)
             auto_encoder_args["reg_tokens"] = checkpoint["config"]["meta"].get("reg_tokens", 0)
-            auto_encoder_args["use_sdpa"] = checkpoint["config"]["meta"].get("use_sdpa", False)
+            auto_encoder_args["use_sdpa"] = checkpoint["config"]["meta"].get("use_sdpa", True)
             for k in auto_encoder_args:
                 if k not in encoder_args or encoder_args[k] is None:
                     encoder_args[k] = auto_encoder_args[k]
@@ -851,7 +851,7 @@ def init_model(
     # Video specific parameters
     frames_per_clip=1,
     tubelet_size=2,
-    use_sdpa=False,
+    use_sdpa=True,
     use_SiLU=False,
     tight_SiLU=True,
     uniform_power=False,
