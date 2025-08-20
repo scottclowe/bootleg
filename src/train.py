@@ -84,11 +84,11 @@ def main(args, resume_preempt=False, timeout=None):
     pred_depth = args['meta']['pred_depth']
     pred_emb_dim = args['meta']['pred_emb_dim']
     pred_attn_heads = args['meta'].get('pred_attn_heads', None)
-    cls_tokens = args['meta'].get('cls_tokens', 0)
-    reg_tokens = args['meta'].get('reg_tokens', 0)
-    pred_reg_tokens = args['meta'].get('pred_reg_tokens', reg_tokens)
-    target_names = args['meta'].get('targets', ['final'])
-    target_standardization = args['meta'].get('target_standardization', 'layer_norm')
+    cls_tokens = args['meta']['cls_tokens'] = args['meta'].get('cls_tokens', 0)
+    reg_tokens = args['meta']['reg_tokens'] = args['meta'].get('reg_tokens', 0)
+    pred_reg_tokens = args['meta']['pred_reg_tokens'] = args['meta'].get('pred_reg_tokens', reg_tokens)
+    target_names = args['meta']['targets'] = args['meta'].get('targets', ['final'])
+    target_standardization = args['meta']['target_standardization'] = args['meta'].get('target_standardization', 'layer_norm')
     if not torch.cuda.is_available():
         device = torch.device('cpu')
     else:
@@ -106,7 +106,7 @@ def main(args, resume_preempt=False, timeout=None):
     use_horizontal_flip = args['data']['use_horizontal_flip']
     use_color_distortion = args['data']['use_color_distortion']
     color_jitter = args['data']['color_jitter_strength']
-    interpolation = args['data'].get('interpolation', 'bilinear')
+    interpolation = args['data']['interpolation'] = args['data'].get('interpolation', 'bilinear')
     # --
     total_batch_size = args['data']['batch_size']
     pin_mem = args['data']['pin_mem']
@@ -118,7 +118,7 @@ def main(args, resume_preempt=False, timeout=None):
     # --
 
     # -- MASK
-    mask_strategy= args['mask'].get('strategy', 'multiblock')  # masking strategy, e.g. "multiblock", "random"
+    mask_strategy = args['mask']['strategy'] = args['mask'].get('strategy', 'multiblock')  # masking strategy, e.g. "multiblock", "random"
     patch_size = args['mask']['patch_size']  # patch-size for model training
     if mask_strategy == "multiblock":
         allow_overlap = args['mask']['allow_overlap']  # whether to allow overlap b/w context and target blocks
@@ -128,11 +128,11 @@ def main(args, resume_preempt=False, timeout=None):
         num_pred_masks = args['mask']['num_pred_masks']  # number of target blocks
         pred_mask_scale = args['mask']['pred_mask_scale']  # scale of target blocks
         aspect_ratio = args['mask']['aspect_ratio']  # aspect ratio of target blocks
-        fix_size_bug = args['mask'].get('fix_size_bug', True)  # correct bug where encoder masks can't be the full image
-        fix_place_bug = args['mask'].get('fix_place_bug', True)  # correct bug where masks can't be placed on bottom row or right column
-        alternating_orientation = args['mask'].get('alternating_orientation', False)  # whether to alternate orientation of target blocks
-        debias_truncation_enc = args['mask'].get('debias_truncation_enc', 0)  # shuffle encoder masks before truncating
-        debias_truncation_pred = args['mask'].get('debias_truncation_pred', 0)  # shuffle predictor masks before truncating
+        fix_size_bug = args['mask']['fix_size_bug'] = args['mask'].get('fix_size_bug', True)  # correct bug where encoder masks can't be the full image
+        fix_place_bug = args['mask']['fix_place_bug'] = args['mask'].get('fix_place_bug', True)  # correct bug where masks can't be placed on bottom row or right column
+        alternating_orientation = args['mask']['alternating_orientation'] = args['mask'].get('alternating_orientation', False)  # whether to alternate orientation of target blocks
+        debias_truncation_enc = args['mask']['debias_truncation_enc'] = args['mask'].get('debias_truncation_enc', 0)  # shuffle encoder masks before truncating
+        debias_truncation_pred = args['mask']['debias_truncation_pred'] = args['mask'].get('debias_truncation_pred', 0)  # shuffle predictor masks before truncating
     else:
         mask_ratio = args['mask']['mask_out_ratio']  # ratio of patches to mask out in random masking
     # --
@@ -140,9 +140,9 @@ def main(args, resume_preempt=False, timeout=None):
     # -- OPTIMIZATION
     loss_name = args['optimization'].get('loss', 'smooth_l1_loss')  # loss function name in torch.nn.functional
     ema = args['optimization']['ema']
-    debias_ema = args['optimization'].get('debias_ema', False)  # whether to debias the EMA for target_encoder
-    opt_name = args['optimization'].get('optimizer', 'AdamW')
-    opt_betas = args['optimization'].get('optimizer_betas', (0.9, 0.999))
+    debias_ema = args['optimization']['debias_ema'] = args['optimization'].get('debias_ema', False)  # whether to debias the EMA for target_encoder
+    opt_name = args['optimization']['optimizer'] = args['optimization'].get('optimizer', 'AdamW')
+    opt_betas = args['optimization']['optimizer_betas'] = args['optimization'].get('optimizer_betas', (0.9, 0.999))
     ipe_scale = args['optimization']['ipe_scale']  # scheduler scale factor (def: 1.0)
     wd = float(args['optimization']['weight_decay'])
     final_wd = float(args['optimization']['final_weight_decay'])
@@ -155,7 +155,7 @@ def main(args, resume_preempt=False, timeout=None):
     # -- LOGGING
     folder = args['logging']['folder']
     tag = args['logging']['write_tag']
-    use_wandb = args['logging'].get('use_wandb', False)
+    use_wandb = args['logging']['use_wandb'] = args['logging'].get('use_wandb', False)
 
     # -- if folder has no subdir, use the config file name to add one
     if folder and (os.path.sep not in folder.strip(os.path.sep)) and args.get('config_file', False):
