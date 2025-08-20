@@ -1,0 +1,55 @@
+data:
+  batch_size: 4096
+  color_jitter_strength: 0.0
+  crop_scale:
+  - 0.2
+  - 1.0
+  interpolation: bicubic
+  crop_size: 224
+  image_folder: imagenet/
+  num_workers: 16
+  pin_mem: true
+  root_path: /datasets/
+  use_color_distortion: false
+  use_gaussian_blur: false
+  use_horizontal_flip: true
+logging:
+  folder: checkpoints_vitb-mae/
+  write_tag: mae
+  use_wandb: true
+mask:
+  patch_size: 16
+  strategy: random
+  mask_out_ratio: [0.75, 0.75]
+meta:
+  seed: 10000
+  copy_data: false
+  load_checkpoint: false
+  model_name: vit_base
+  pred_depth: 8
+  pred_emb_dim: 512
+  pred_attn_heads: 16
+  read_checkpoint: null
+  use_bfloat16: true
+  use_sdpa: true
+  cls_tokens: 1
+  reg_tokens: 0
+  pred_reg_tokens: 0
+  targets: ['block5.out']
+  target_standardization: layer_norm
+optimization:
+  loss: mse_loss
+  optimizer: AdamW
+  optimizer_betas: [0.9, 0.95]
+  ema:
+  - 0.996
+  - 1.0
+  debias_ema: false
+  epochs: 300
+  final_lr: 0.0
+  final_weight_decay: 0.05
+  ipe_scale: 1.0
+  lr: 0.0012
+  start_lr: 0.0
+  warmup: 40
+  weight_decay: 0.05
