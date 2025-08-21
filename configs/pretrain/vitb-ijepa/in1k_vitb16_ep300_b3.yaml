@@ -37,6 +37,7 @@ mask:
   debias_truncation_enc: 0
   debias_truncation_pred: 0
 meta:
+  seed: 20000
   copy_data: false
   load_checkpoint: false
   model_name: vit_base
