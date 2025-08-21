@@ -178,7 +178,9 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
     if reg_tokens is None:
         reg_tokens = args_eval["pretrain"]["reg_tokens"] = pretraining_info["config"]["meta"].get("reg_tokens", 0)
     args_eval["pretrain"]["epoch"] = pretraining_info["epoch"]
-    if "dataset_name" in pretraining_info["config"]["data"]:
+    if pretraining_info["config"] is None:
+        pass
+    elif "dataset_name" in pretraining_info["config"]["data"]:
         args_eval["pretrain"]["dataset_name"] = pretraining_info["config"]["data"]["dataset_name"]
     elif pretraining_info["config"]["data"]["image_folder"] == "imagenet/":
         args_eval["pretrain"]["dataset_name"] = "ImageNet-1k"
