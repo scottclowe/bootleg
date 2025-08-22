@@ -189,6 +189,7 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
     classifiers = []
     classifier_type = None
     classifier_type_sh = None
+    classifiers_kwargs_use = []
     for ckwargs in classifiers_kwargs:
         if ckwargs["classifier_type"] == "attentive":
             num_heads = ckwargs["num_heads"] or encoder.num_heads
@@ -202,7 +203,12 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
             classifier_code = f"{ckwargs['classifier_type_sh']}(h{num_heads},b{ckwargs['num_probe_blocks']})"
         elif ckwargs["classifier_type"] == "linear":
             class AvgPoolDim1(torch.nn.Module):
+                def __init__(self, prefix_tokens=0):
+                    super().__init__()
+                    self.prefix_tokens = prefix_tokens
+
                 def forward(self, x):
+                    x = x[:, self.prefix_tokens:]  # Skip CLS token(s), if any
                     return x.mean(dim=1)
 
             class TransformerBatchNorm(torch.nn.Module):
@@ -217,7 +223,7 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
                     x = x.transpose(1, 2)  # -> (batch, seq_len, emb)
                     return x
 
-            layers = [AvgPoolDim1(), torch.nn.Linear(encoder.embed_dim, num_classes)]
+            layers = [AvgPoolDim1(cls_tokens), torch.nn.Linear(encoder.embed_dim, num_classes)]
             ckwargs["classifier_type_sh"] = "ALinP"
             if ckwargs["batchnorm_after_average"]:
                 layers.insert(1, torch.nn.BatchNorm1d(encoder.embed_dim, affine=False))
@@ -228,6 +234,24 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
             classifier = torch.nn.Sequential(*layers)
             classifier = torch.nn.SyncBatchNorm.convert_sync_batchnorm(classifier)
             classifier_code = ckwargs["classifier_type_sh"]
+        elif ckwargs["classifier_type"] == "cls":
+            if cls_tokens is None or cls_tokens < 1:
+                logging.warning(f"Invalid cls_tokens: {cls_tokens}. Skipping CLS classifier.")
+                continue
+
+            class CLSClassifier(torch.nn.Module):
+                def __init__(self, embed_dim, num_classes, cls_tokens=1):
+                    super().__init__()
+                    self.cls_tokens = cls_tokens
+                    self.fc = torch.nn.Linear(embed_dim * cls_tokens, num_classes)
+
+                def forward(self, x):
+                    x = x[:, :self.cls_tokens]
+                    x = x.flatten(1)
+                    return self.fc(x)
+
+            classifier = CLSClassifier(encoder.embed_dim, num_classes, cls_tokens=cls_tokens)
+            classifier_code = ckwargs["classifier_type_sh"] = "CLS"
         else:
             raise ValueError(f'Unknown classifier type: {ckwargs['classifier_type']}')
         classifier = classifier.to(device)
@@ -257,6 +281,10 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
             classifier_type_sh = ckwargs["classifier_type_sh"]
         elif classifier_type_sh != ckwargs["classifier_type_sh"]:
             classifier_type_sh = "_inconsistent"
+
+        classifiers_kwargs_use.append(ckwargs)
+
+    classifiers_kwargs = classifiers_kwargs_use
 
     print(f'Using {len(classifiers)} classifiers with the following types:')
     print(classifiers)
