@@ -1,7 +1,7 @@
 eval_name: image_classification_frozen
 resume_checkpoint: true
 logging:
-  tag: probe-lrs_base-aug
+  tag: probe-lrs_base-aug-bl
   use_wandb: true
 data:
   root_path: /datasets/
