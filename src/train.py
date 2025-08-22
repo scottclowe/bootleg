@@ -138,7 +138,7 @@ def main(args, resume_preempt=False, timeout=None):
     # --
 
     # -- OPTIMIZATION
-    loss_name = args['optimization'].get('loss', 'smooth_l1_loss')  # loss function name in torch.nn.functional
+    loss_name = args['optimization']['loss'] = args['optimization'].get('loss', 'smooth_l1_loss')  # loss function name in torch.nn.functional
     ema = args['optimization']['ema']
     debias_ema = args['optimization']['debias_ema'] = args['optimization'].get('debias_ema', False)  # whether to debias the EMA for target_encoder
     opt_name = args['optimization']['optimizer'] = args['optimization'].get('optimizer', 'AdamW')
