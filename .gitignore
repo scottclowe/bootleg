@@ -1,3 +1,6 @@
+slogs*
+checkpoints*
+
 *.swp
 *.swo
 __pycache__
