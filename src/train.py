@@ -392,8 +392,8 @@ def main(args, resume_preempt=False, timeout=None):
         }
         if rank == 0:
             torch.save(save_dict, latest_path)
-            if (epoch + 1) % checkpoint_freq == 0:
-                torch.save(save_dict, save_path.format(epoch=f'{epoch + 1}'))
+            if epoch % checkpoint_freq == 0:
+                torch.save(save_dict, save_path.format(epoch=f'{epoch}'))
 
     def generalized_loss_fn(z, h, loss_name):
         if hasattr(F, loss_name):
