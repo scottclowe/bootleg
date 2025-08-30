@@ -94,7 +94,8 @@ def main(args, resume_preempt=False, timeout=None):
     else:
         device = torch.device('cuda:0')
         torch.cuda.set_device(device)
-    global_seed = args["meta"].get("seed", 0)
+    global_seed = args["meta"]["seed"] = args["meta"].get("seed", 0)
+    decorrelated_seeding = args["meta"]["seeding_decorrelated"] = args["meta"].get("seeding_decorrelated", True)
 
     # seed each GPU worker with the same seed, so we generate the same initial parameters (reseeded later)
     np.random.seed(global_seed)
@@ -231,8 +232,9 @@ def main(args, resume_preempt=False, timeout=None):
     target_encoder = copy.deepcopy(encoder)
 
     # -- seed each GPU worker with a different seed, to remove correlated randomness
-    np.random.seed(global_seed + rank)
-    torch.manual_seed(global_seed + rank)
+    seed_offset = rank if decorrelated_seeding else 0
+    np.random.seed(global_seed + seed_offset)
+    torch.manual_seed(global_seed + seed_offset)
 
     # -- make data transforms
     if mask_strategy == "multiblock":
@@ -252,7 +254,7 @@ def main(args, resume_preempt=False, timeout=None):
             debias_truncation_enc=debias_truncation_enc,
             debias_truncation_pred=debias_truncation_pred,
             world_size=world_size,
-            rank=rank,
+            rank=seed_offset,
             seed=global_seed,
         )
     elif mask_strategy == "random":
@@ -261,7 +263,7 @@ def main(args, resume_preempt=False, timeout=None):
             patch_size=patch_size,
             ratio=mask_ratio,
             world_size=world_size,
-            rank=rank,
+            rank=seed_offset,
             seed=global_seed,
         )
     else:
@@ -418,8 +420,8 @@ def main(args, resume_preempt=False, timeout=None):
         unsupervised_sampler.set_epoch(epoch)
         # -- seed each GPU worker's RNG with a seed based on the epoch number
         #    to ensure stability in augmentations even in the event of preemption
-        np.random.seed(global_seed + rank + epoch * world_size)
-        torch.manual_seed(global_seed + rank + epoch * world_size)
+        np.random.seed(global_seed + seed_offset + epoch * world_size)
+        torch.manual_seed(global_seed + seed_offset + epoch * world_size)
 
         loss_meter = AverageMeter()
         maskA_meter = AverageMeter()
