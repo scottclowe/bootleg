@@ -177,6 +177,7 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
         cls_tokens = args_eval["pretrain"]["cls_tokens"] = pretraining_info["config"]["meta"].get("cls_tokens", 0)
     if reg_tokens is None:
         reg_tokens = args_eval["pretrain"]["reg_tokens"] = pretraining_info["config"]["meta"].get("reg_tokens", 0)
+    args_eval["pretrain"]["use_rope"] = pretraining_info["config"]["meta"].get("use_rope", False)
     args_eval["pretrain"]["epoch"] = pretraining_info["epoch"]
     if pretraining_info["config"] is None:
         pass
@@ -780,11 +781,12 @@ def load_pretrained(
             auto_encoder_args["patch_size"] = checkpoint["config"]["mask"]["patch_size"]
             auto_encoder_args["cls_tokens"] = checkpoint["config"]["meta"].get("cls_tokens", 0)
             auto_encoder_args["reg_tokens"] = checkpoint["config"]["meta"].get("reg_tokens", 0)
+            auto_encoder_args["use_rope"] = checkpoint["config"]["meta"].get("use_rope", False)
             auto_encoder_args["use_sdpa"] = checkpoint["config"]["meta"].get("use_sdpa", True)
             for k in auto_encoder_args:
                 if k not in encoder_args or encoder_args[k] is None:
                     encoder_args[k] = auto_encoder_args[k]
-                elif k in {"model_name", "patch_size", "cls_tokens", "reg_tokens"}:
+                elif k in {"model_name", "patch_size", "cls_tokens", "reg_tokens", "use_rope"}:
                     if encoder_args[k] != auto_encoder_args[k]:
                         raise ValueError(
                             f"Conflicting encoder architecture key found: '{k}'"

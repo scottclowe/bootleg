@@ -79,14 +79,16 @@ def init_model(
     pred_reg_tokens=None,
     target_names=None,
     use_sdpa=False,
+    use_rope=False,
 ):
     pred_reg_tokens = pred_reg_tokens or reg_tokens
     encoder = vit.__dict__[model_name](
-        img_size=[crop_size],
+        img_size=(crop_size, crop_size),
         patch_size=patch_size,
         cls_tokens=cls_tokens,
         reg_tokens=reg_tokens,
         use_sdpa=use_sdpa,
+        use_rope=use_rope,
     )
 
     if target_names is None:
@@ -110,6 +112,7 @@ def init_model(
         reg_tokens=pred_reg_tokens,
         target_dim=target_dim,
         use_sdpa=use_sdpa,
+        use_rope=use_rope,
     )
 
     def init_weights(m):

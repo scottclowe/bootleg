@@ -84,6 +84,7 @@ def main(args, resume_preempt=False, timeout=None):
     pred_depth = args['meta']['pred_depth']
     pred_emb_dim = args['meta']['pred_emb_dim']
     pred_attn_heads = args['meta'].get('pred_attn_heads', None)
+    use_rope = args['meta']['use_rope'] = args['meta'].get('use_rope', False)
     cls_tokens = args['meta']['cls_tokens'] = args['meta'].get('cls_tokens', 0)
     reg_tokens = args['meta']['reg_tokens'] = args['meta'].get('reg_tokens', 0)
     pred_reg_tokens = args['meta']['pred_reg_tokens'] = args['meta'].get('pred_reg_tokens', reg_tokens)
@@ -228,6 +229,7 @@ def main(args, resume_preempt=False, timeout=None):
         pred_reg_tokens=pred_reg_tokens,
         target_names=target_names,
         use_sdpa=use_sdpa,
+        use_rope=use_rope,
     )
     target_encoder = copy.deepcopy(encoder)
 
