@@ -184,12 +184,19 @@ class RoPEAttention(nn.Module):
         width_ids = (ids - tokens_per_frame * frame_ids) - tokens_per_row * height_ids
         return frame_ids, height_ids, width_ids
 
-    def forward(self, x, mask=None, attn_mask=None, T=None, H_patches=None, W_patches=None):
+    def forward(self, x, mask=None, attn_mask=None, T=None, H_patches=None, W_patches=None, num_prefix_tokens=0):
         B, N, C = x.size()
         grid_depth = int(N // (self.grid_size * self.grid_size))
 
         qkv = self.qkv(x).unflatten(-1, (3, self.num_heads, -1)).permute(2, 0, 3, 1, 4)
         q, k, v = qkv[0], qkv[1], qkv[2]  # [B, num_heads, N, D]
+
+        # Split off global/prefix tokens - these do not have positions
+        if num_prefix_tokens > 0:
+            q_prefix = q[:, :, :num_prefix_tokens, :]
+            k_prefix = k[:, :, :num_prefix_tokens, :]
+            q = q[:, :, num_prefix_tokens:, :]
+            k = k[:, :, num_prefix_tokens:, :]
 
         if mask is not None:
             mask = mask.unsqueeze(1).repeat(1, self.num_heads, 1)
@@ -224,6 +231,11 @@ class RoPEAttention(nn.Module):
         else:
             q = torch.cat([qd, qh, qw], dim=-1)
             k = torch.cat([kd, kh, kw], dim=-1)
+
+        # Combine global/prefix tokens
+        if num_prefix_tokens > 0:
+            q = torch.cat([q_prefix, q], dim=2)
+            k = torch.cat([k_prefix, k], dim=2)
 
         if attn_mask is not None or self.use_sdpa:
             with torch.backends.cuda.sdp_kernel():
@@ -325,10 +337,19 @@ class Block(nn.Module):
         T=None,
         H_patches=None,
         W_patches=None,
+        num_prefix_tokens=0,
     ):
         xn1 = self.norm1(x)
         if isinstance(self.attn, RoPEAttention):
-            r1, attn = self.attn(xn1, mask=mask, attn_mask=attn_mask, T=T, H_patches=H_patches, W_patches=W_patches)
+            r1, attn = self.attn(
+                xn1,
+                mask=mask,
+                attn_mask=attn_mask,
+                T=T,
+                H_patches=H_patches,
+                W_patches=W_patches,
+                num_prefix_tokens=num_prefix_tokens,
+            )
         else:
             r1, attn = self.attn(xn1, mask=mask, attn_mask=attn_mask)
         if return_attention and not return_intermediaries:

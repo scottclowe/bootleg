@@ -124,9 +124,6 @@ class VisionTransformerPredictor(nn.Module):
         if num_prefix_tokens is None:
             num_prefix_tokens = self.num_prefix_tokens
 
-        if self.use_rope and (num_prefix_tokens or self.reg_tokens is not None):
-            raise NotImplementedError("RoPE implementation does not support global tokens (class and registers)")
-
         if not isinstance(masks_x, list):
             masks_x = [masks_x]
 
@@ -140,7 +137,7 @@ class VisionTransformerPredictor(nn.Module):
         x = self.predictor_embed(x)
 
         # -- split off prefix tokens while we handle positioning
-        if num_prefix_tokens:
+        if num_prefix_tokens > 0:
             x_prefix = x[:, :num_prefix_tokens, :]
             x = x[:, num_prefix_tokens:, :]
 
@@ -178,25 +175,23 @@ class VisionTransformerPredictor(nn.Module):
             x = torch.stack([x[i, row, :] for i, row in enumerate(argsort)], dim=0)
 
         # -- prepend prefix tokens back again
-        if num_prefix_tokens:
+        if num_prefix_tokens > 0:
             x = torch.cat([x_prefix.repeat(len(masks_y), 1, 1), x], dim=1)
 
-        # -- append register tokens
+        # -- prepend register tokens
         if self.reg_tokens is not None:
-            x = torch.cat((x, self.reg_tokens.expand(x.shape[0], -1, -1)), dim=1)
+            x = torch.cat((self.reg_tokens.expand(x.shape[0], -1, -1), x), dim=1)
+
+        tot_prefix_tokens = num_prefix_tokens + self.num_reg_tokens
 
         # -- fwd prop
         for blk in self.predictor_blocks:
-            x = blk(x, mask=masks, attn_mask=None)
+            x = blk(x, mask=masks, attn_mask=None, num_prefix_tokens=tot_prefix_tokens)
         x = self.predictor_norm(x)
 
-        # -- remove register tokens
-        if self.reg_tokens is not None:
-            x = x[:, :-self.reg_tokens.shape[1]]
-
-        # -- remove prefix tokens
-        if num_prefix_tokens:
-            x = x[:, num_prefix_tokens:, :]
+        # -- remove all prefix tokens
+        if tot_prefix_tokens > 0:
+            x = x[:, tot_prefix_tokens:, :]
 
         # -- re-order tokens to context then target predictions
         if self.use_rope:
