@@ -84,6 +84,7 @@ def main(args, resume_preempt=False, timeout=None):
     pred_depth = args['meta']['pred_depth']
     pred_emb_dim = args['meta']['pred_emb_dim']
     pred_attn_heads = args['meta'].get('pred_attn_heads', None)
+    zero_init_mask_tokens = args['meta']['zero_init_mask_tokens'] = args['meta'].get('zero_init_mask_tokens', False)
     use_rope = args['meta']['use_rope'] = args['meta'].get('use_rope', False)
     cls_tokens = args['meta']['cls_tokens'] = args['meta'].get('cls_tokens', 0)
     reg_tokens = args['meta']['reg_tokens'] = args['meta'].get('reg_tokens', 0)
@@ -228,6 +229,7 @@ def main(args, resume_preempt=False, timeout=None):
         reg_tokens=reg_tokens,
         pred_reg_tokens=pred_reg_tokens,
         target_names=target_names,
+        zero_init_mask_tokens=zero_init_mask_tokens,
         use_sdpa=use_sdpa,
         use_rope=use_rope,
     )

@@ -40,6 +40,7 @@ class VisionTransformerPredictor(nn.Module):
         drop_path_rate=0.0,
         norm_layer=nn.LayerNorm,
         init_std=0.02,
+        zero_init_mask_tokens=False,
         prefix_tokens=0,
         reg_tokens=0,
         target_dim=None,
@@ -86,7 +87,8 @@ class VisionTransformerPredictor(nn.Module):
         if self.predictor_pos_embed is not None:
             self._init_pos_embed(self.predictor_pos_embed.data)  # sincos pos-embed
         self.init_std = init_std
-        trunc_normal_(self.mask_token, std=self.init_std)
+        if not zero_init_mask_tokens:
+            trunc_normal_(self.mask_token, std=self.init_std)
         self.apply(self._init_weights)
         self.fix_init_weight()
 

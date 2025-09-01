@@ -78,6 +78,7 @@ def init_model(
     reg_tokens=0,
     pred_reg_tokens=None,
     target_names=None,
+    zero_init_mask_tokens=False,
     use_sdpa=False,
     use_rope=False,
 ):
@@ -108,6 +109,7 @@ def init_model(
         predictor_embed_dim=pred_emb_dim,
         depth=pred_depth,
         num_heads=pred_attn_heads or encoder.num_heads,
+        zero_init_mask_tokens=zero_init_mask_tokens,
         prefix_tokens=cls_tokens,
         reg_tokens=pred_reg_tokens,
         target_dim=target_dim,
