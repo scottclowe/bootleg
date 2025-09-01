@@ -340,18 +340,17 @@ class Block(nn.Module):
         num_prefix_tokens=0,
     ):
         xn1 = self.norm1(x)
+        attn_kwargs = {}
         if isinstance(self.attn, RoPEAttention):
-            r1, attn = self.attn(
-                xn1,
-                mask=mask,
-                attn_mask=attn_mask,
-                T=T,
-                H_patches=H_patches,
-                W_patches=W_patches,
-                num_prefix_tokens=num_prefix_tokens,
+            attn_kwargs.update(
+                {
+                    "T": T,
+                    "H_patches": H_patches,
+                    "W_patches": W_patches,
+                    "num_prefix_tokens": num_prefix_tokens,
+                }
             )
-        else:
-            r1, attn = self.attn(xn1, mask=mask, attn_mask=attn_mask)
+        r1, attn = self.attn(xn1, mask=mask, attn_mask=attn_mask, **attn_kwargs)
         if return_attention and not return_intermediaries:
             return attn
         x = x + self.drop_path(r1)
