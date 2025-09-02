@@ -201,7 +201,7 @@ class RoPEAttention(nn.Module):
             k = k[:, :, num_prefix_tokens:, :]
 
         if mask is not None:
-            mask = mask.unsqueeze(1).repeat(1, self.num_heads, 1)
+            mask = mask.unsqueeze(1).expand(-1, self.num_heads, -1)
             d_mask, h_mask, w_mask = self.separate_positions(mask, H_patches, W_patches)
         else:
             if T is None or H_patches is None or W_patches is None:
