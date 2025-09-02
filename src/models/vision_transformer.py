@@ -176,11 +176,6 @@ class VisionTransformerPredictor(nn.Module):
             masks = torch.cat([_mx, _my], dim=1)
             assert masks.shape == x.shape[:2]
 
-            # Put tokens in sorted order
-            argsort = torch.argsort(masks, dim=1)  # [B, N]
-            masks = torch.stack([masks[i, row] for i, row in enumerate(argsort)], dim=0)
-            x = torch.stack([x[i, row, :] for i, row in enumerate(argsort)], dim=0)
-
         # -- prepend prefix tokens back again
         if num_prefix_tokens > 0:
             x = torch.cat([x_prefix.repeat(num_pred_masks, 1, 1), x], dim=1)
@@ -199,11 +194,6 @@ class VisionTransformerPredictor(nn.Module):
         # -- remove all prefix tokens
         if tot_prefix_tokens > 0:
             x = x[:, tot_prefix_tokens:, :]
-
-        # -- re-order tokens to context then target predictions
-        if self.use_rope:
-            reverse_argsort = torch.argsort(argsort, dim=1)  # [B, N]
-            x = torch.stack([x[i, row, :] for i, row in enumerate(reverse_argsort)], dim=0)
 
         # -- return preds for mask tokens
         x = x[:, N_ctxt:]
