@@ -131,6 +131,7 @@ class RoPEAttention(nn.Module):
         use_sdpa=True,
         grid_size=14,
         is_causal=False,
+        skip_depth_for_images=True,
     ):
         super().__init__()
         self.num_heads = num_heads
@@ -148,6 +149,7 @@ class RoPEAttention(nn.Module):
         self.w_dim = int(2 * ((head_dim // 3) // 2))
         self.grid_size = grid_size
         self.is_causal = is_causal
+        self.skip_depth_for_images = skip_depth_for_images
 
     def _get_frame_pos(self, ids, H_patches=None, W_patches=None):
         if H_patches is None or W_patches is None:
@@ -210,8 +212,12 @@ class RoPEAttention(nn.Module):
 
         s = 0
         # Rotate depth
-        qd = rotate_queries_or_keys(q[..., s : s + self.d_dim], pos=d_mask)
-        kd = rotate_queries_or_keys(k[..., s : s + self.d_dim], pos=d_mask)
+        qd = q[..., s : s + self.d_dim]
+        kd = k[..., s : s + self.d_dim]
+        # -- maybe skip rotating depth if the mask is an image (single frame with d=0)
+        if (not self.skip_depth_for_images) or (d_mask.max().item() >= 1):
+            qd = rotate_queries_or_keys(qd, pos=d_mask)
+            kd = rotate_queries_or_keys(kd, pos=d_mask)
         s += self.d_dim
         # Rotate height dim
         qh = rotate_queries_or_keys(q[..., s : s + self.h_dim], pos=h_mask)
