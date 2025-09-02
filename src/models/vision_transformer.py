@@ -133,6 +133,8 @@ class VisionTransformerPredictor(nn.Module):
             masks_y = [masks_y]
 
         # -- Batch Size
+        num_enc_masks = len(masks_x)
+        num_pred_masks = len(masks_y)
         B = len(x) // len(masks_x)
 
         # -- map from encoder-dim to pedictor-dim
@@ -151,25 +153,28 @@ class VisionTransformerPredictor(nn.Module):
         _, N_ctxt, D = x.shape
 
         # Make target tokens
-        pred_tokens = self.mask_token.repeat(B * len(masks_x) * len(masks_y), len(masks_y[0][0]), 1)
+        pred_tokens = self.mask_token.repeat(B * num_enc_masks * num_pred_masks, len(masks_y[0][0]), 1)
         # -- add pos embed
         if not self.use_rope:
             pos_embs = self.predictor_pos_embed.expand(B, -1, -1)
             pos_embs = apply_masks(pos_embs, masks_y)
-            pos_embs = repeat_interleave_batch(pos_embs, B, repeat=len(masks_x))
+            pos_embs = repeat_interleave_batch(pos_embs, B, repeat=num_enc_masks)
             pred_tokens += pos_embs
 
         # Concatenate context & target tokens
-        x = x.repeat(len(masks_y), 1, 1)
+        x = x.repeat(num_pred_masks, 1, 1)
         x = torch.cat([x, pred_tokens], dim=1)
 
         # -- re-order tokens back into their HW positions within the image
         masks = None
         if self.use_rope:
             # Positions of context & target tokens
-            masks_x = torch.cat(masks_x, dim=0)
-            masks_y = torch.cat(masks_y, dim=0)
-            masks = torch.cat([masks_x, masks_y], dim=1)
+            _mx = torch.cat(masks_x, dim=0)
+            _my = torch.cat(masks_y, dim=0)
+            _mx = _mx.repeat(num_pred_masks, 1)
+            _my = repeat_interleave_batch(_my, B, repeat=num_enc_masks)
+            masks = torch.cat([_mx, _my], dim=1)
+            assert masks.shape == x.shape[:2]
 
             # Put tokens in sorted order
             argsort = torch.argsort(masks, dim=1)  # [B, N]
@@ -178,7 +183,7 @@ class VisionTransformerPredictor(nn.Module):
 
         # -- prepend prefix tokens back again
         if num_prefix_tokens > 0:
-            x = torch.cat([x_prefix.repeat(len(masks_y), 1, 1), x], dim=1)
+            x = torch.cat([x_prefix.repeat(num_pred_masks, 1, 1), x], dim=1)
 
         # -- prepend register tokens
         if self.reg_tokens is not None:
