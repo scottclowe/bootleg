@@ -111,9 +111,7 @@ def rotate_queries_or_keys(x, pos):
 
     # --
     y = x.unflatten(-1, (-1, 2))
-    y1, y2 = y.unbind(
-        dim=-1,
-    )
+    y1, y2 = y.unbind(dim=-1)
     y = torch.stack((-y2, y1), dim=-1)
     y = y.flatten(-2)
     return (x * emb_cos) + (y * emb_sin)
