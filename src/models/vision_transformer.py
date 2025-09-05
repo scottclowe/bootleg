@@ -46,6 +46,7 @@ class VisionTransformerPredictor(nn.Module):
         target_dim=None,
         use_sdpa=False,
         use_rope=False,
+        use_layer_scale=False,
         **kwargs
     ):
         super().__init__()
@@ -62,12 +63,13 @@ class VisionTransformerPredictor(nn.Module):
         else:
             self.predictor_pos_embed = nn.Parameter(torch.zeros(1, num_patches, predictor_embed_dim), requires_grad=False)
         # --
+        self.use_layer_scale = use_layer_scale
         self.predictor_blocks = nn.ModuleList([
             Block(
                 dim=predictor_embed_dim, num_heads=num_heads, mlp_ratio=mlp_ratio, qkv_bias=qkv_bias, qk_scale=qk_scale,
                 drop=drop_rate, attn_drop=attn_drop_rate, drop_path=dpr[i], norm_layer=norm_layer, use_sdpa=use_sdpa,
                 grid_size=int(num_patches**.5),
-                use_rope=use_rope,
+                use_rope=use_rope, use_layer_scale=use_layer_scale,
             )
             for i in range(depth)])
         self.predictor_norm = norm_layer(predictor_embed_dim)
@@ -225,6 +227,7 @@ class VisionTransformer(nn.Module):
         use_sdpa=False,
         use_rope=False,
         handle_nonsquare_inputs=True,
+        use_layer_scale=False,
         **kwargs
     ):
         super().__init__()
@@ -252,12 +255,13 @@ class VisionTransformer(nn.Module):
             self.pos_embed = nn.Parameter(torch.zeros(1, num_patches, embed_dim), requires_grad=False)
         # --
         dpr = [x.item() for x in torch.linspace(0, drop_path_rate, depth)]  # stochastic depth decay rule
+        self.use_layer_scale = use_layer_scale
         self.blocks = nn.ModuleList([
             Block(
                 dim=embed_dim, num_heads=num_heads, mlp_ratio=mlp_ratio, qkv_bias=qkv_bias, qk_scale=qk_scale,
                 drop=drop_rate, attn_drop=attn_drop_rate, drop_path=dpr[i], norm_layer=norm_layer, use_sdpa=use_sdpa,
                 grid_size=img_size[0] // patch_size,
-                use_rope=use_rope,
+                use_rope=use_rope, use_layer_scale=use_layer_scale,
             )
             for i in range(depth)])
         self.norm = norm_layer(embed_dim)

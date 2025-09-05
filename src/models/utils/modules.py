@@ -281,6 +281,34 @@ class DropPath(nn.Module):
         return drop_path(x, self.drop_prob, self.training)
 
 
+class LayerScale(nn.Module):
+    """
+    Layer scale module.
+
+    References:
+      - https://arxiv.org/abs/2103.17239
+
+    Args:
+        dim: Dimension.
+        init_values: Initial value for scaling.
+        inplace: If True, perform inplace operations.
+    """
+
+    def __init__(
+        self,
+        dim: int,
+        init_values: float = 1e-5,
+        inplace: bool = False,
+    ) -> None:
+        super().__init__()
+        self.inplace = inplace
+        self.gamma = nn.Parameter(init_values * torch.ones(dim))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Apply layer scaling."""
+        return x.mul_(self.gamma) if self.inplace else x * self.gamma
+
+
 class Block(nn.Module):
     def __init__(
         self,
@@ -297,6 +325,7 @@ class Block(nn.Module):
         use_sdpa=False,
         grid_size=16,
         use_rope=False,
+        use_layer_scale=False,
     ):
         super().__init__()
         self.norm1 = norm_layer(dim)
@@ -321,6 +350,7 @@ class Block(nn.Module):
                 proj_drop=drop,
                 use_sdpa=use_sdpa,
             )
+        self.ls1 = LayerScale(dim) if use_layer_scale else nn.Identity()
         self.drop_path = DropPath(drop_path) if drop_path > 0. else nn.Identity()
         self.norm2 = norm_layer(dim)
         mlp_hidden_dim = int(dim * mlp_ratio)
@@ -330,6 +360,7 @@ class Block(nn.Module):
             act_layer=act_layer,
             drop=drop,
         )
+        self.ls2 = LayerScale(dim) if use_layer_scale else nn.Identity()
 
     def forward(
         self,
@@ -357,10 +388,10 @@ class Block(nn.Module):
         r1, attn = self.attn(xn1, mask=mask, attn_mask=attn_mask, **attn_kwargs)
         if return_attention and not return_intermediaries:
             return attn
-        x = x + self.drop_path(r1)
+        x = x + self.drop_path(self.ls1(r1))
         xn2 = self.norm2(x)
         r2 = self.mlp(xn2)
-        x = x + self.drop_path(r2)
+        x = x + self.drop_path(self.ls2(r2))
         if not return_intermediaries:
             return x
         return x, OrderedDict([("norm1", xn1), ("attn", attn), ("res1", r1), ("norm2", xn2), ("res2", r2), ("out", x)])
