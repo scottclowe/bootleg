@@ -282,7 +282,7 @@ class DropPath(nn.Module):
 
 
 class LayerScale(nn.Module):
-    """
+    r"""
     Layer scale module.
 
     References:
@@ -302,11 +302,14 @@ class LayerScale(nn.Module):
     ) -> None:
         super().__init__()
         self.inplace = inplace
-        self.gamma = nn.Parameter(init_values * torch.ones(dim))
+        self.gamma = nn.Parameter(torch.full((dim,), init_values))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """Apply layer scaling."""
         return x.mul_(self.gamma) if self.inplace else x * self.gamma
+
+    def extra_repr(self):
+        return f"dim={len(self.gamma)}"
 
 
 class Block(nn.Module):
