@@ -531,13 +531,16 @@ class Block(nn.Module):
         r1, attn = self.attn(xn1, mask=mask, attn_mask=attn_mask, **attn_kwargs)
         if return_attention and not return_intermediaries:
             return attn
-        x = x + self.drop_path(self.ls1(r1))
+        xmid = x = x + self.drop_path(self.ls1(r1))
         xn2 = self.norm2(x)
         r2 = self.mlp(xn2)
         x = x + self.drop_path(self.ls2(r2))
         if not return_intermediaries:
             return x
-        return x, OrderedDict([("norm1", xn1), ("attn", attn), ("res1", r1), ("norm2", xn2), ("res2", r2), ("out", x)])
+        intermediaries = OrderedDict(
+            [("norm1", xn1), ("attn", attn), ("res1", r1), ("mid", xmid), ("norm2", xn2), ("res2", r2), ("out", x)]
+        )
+        return x, intermediaries
 
 
 class CrossAttention(nn.Module):
