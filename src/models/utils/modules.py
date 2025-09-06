@@ -6,6 +6,7 @@
 #
 
 from collections import OrderedDict
+from functools import partial
 
 import torch
 import torch.nn as nn
@@ -312,6 +313,117 @@ class LayerScale(nn.Module):
         return f"dim={len(self.gamma)}"
 
 
+class ScaleWithFullGrad(torch.autograd.Function):
+
+    @staticmethod
+    def forward(ctx, input, scale):
+        if scale.requires_grad:
+            ctx.save_for_backward(input)
+        return input * scale
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        if ctx.saved_tensors:
+            input, = ctx.saved_tensors
+            return grad_output, grad_output * input
+        else:
+            return grad_output, None
+
+
+class LayerScaleFullGrad(nn.Module):
+    r"""
+    Layer scale module, but with full gradients sent back to input.
+
+    Args:
+        dim: Dimension.
+        init_values: Initial value for scaling.
+    """
+
+    def __init__(
+        self,
+        dim: int,
+        init_values: float = 1e-5,
+    ) -> None:
+        super().__init__()
+        self.gamma = nn.Parameter(torch.full((dim,), init_values))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Apply layer scaling."""
+        return ScaleWithFullGrad.apply(x, self.gamma)
+
+    def extra_repr(self):
+        return f"dim={len(self.gamma)}"
+
+
+class LayerScaleNorm(nn.Module):
+    r"""
+    Layer scale module, with normalization of the input, and per-channel scaling.
+
+    Args:
+        dim: Dimension.
+        p: Norm degree (1 or 2).
+        init_values: Initial value for scaling.
+        inplace: If True, perform inplace operations.
+    """
+
+    def __init__(
+        self,
+        dim: int,
+        p: int = 2,
+        init_values: float = 1e-5,
+        eps: float = 1e-3,
+        inplace: bool = False,
+    ) -> None:
+        super().__init__()
+        self.p = p
+        self.eps = eps
+        self.inplace = inplace
+        self.gamma = nn.Parameter(torch.full((dim,), init_values))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Apply layer scaling."""
+        # Take norm across sequence (assuming x is [batch, seq, dim])
+        x_scale = torch.linalg.vector_norm(x, ord=self.p, dim=1, keepdim=True).clamp(min=self.eps)
+        return x.mul_(self.gamma / x_scale) if self.inplace else x * (self.gamma / x_scale)
+
+    def extra_repr(self):
+        return f"dim={len(self.gamma)}"
+
+
+class LayerScaleNormFlat(nn.Module):
+    r"""
+    Layer scale module, with per-sample normalization of the input and global scaling.
+
+    Args:
+        dim: Dimension.
+        p: Norm degree (1 or 2).
+        init_values: Initial value for scaling.
+        inplace: If True, perform inplace operations.
+    """
+
+    def __init__(
+        self,
+        dim: int,
+        p: int = 2,
+        init_values: float = 1e-5,
+        eps: float = 1e-3,
+        inplace: bool = False,
+    ) -> None:
+        super().__init__()
+        self.p = p
+        self.inplace = inplace
+        self.gamma = nn.Parameter(torch.tensor(init_values))
+        self.eps = eps
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Apply layer scaling."""
+        # Take norm per sample
+        x_flat = x.view(x.shape[0], -1)
+        x_scale = torch.linalg.vector_norm(x_flat, ord=self.p, dim=1, keepdim=True).clamp(min=self.eps)
+        x_scale = x_scale.view(-1, *([1] * (x.ndim - 1)))
+        return x.mul_(self.gamma / x_scale) if self.inplace else x * (self.gamma / x_scale)
+
+
 class Block(nn.Module):
     def __init__(
         self,
@@ -353,7 +465,21 @@ class Block(nn.Module):
                 proj_drop=drop,
                 use_sdpa=use_sdpa,
             )
-        self.ls1 = LayerScale(dim) if use_layer_scale else nn.Identity()
+        if not use_layer_scale:
+            ls = nn.Identity()
+        elif use_layer_scale == "fullgrad":
+            ls = LayerScaleFullGrad(dim)
+        elif use_layer_scale == "l1":
+            ls = LayerScaleNorm(dim, p=1)
+        elif use_layer_scale == "l2":
+            ls = LayerScaleNorm(dim, p=2)
+        elif use_layer_scale == "l1flat":
+            ls = LayerScaleNormFlat(p=1)
+        elif use_layer_scale == "l2flat":
+            ls = LayerScaleNormFlat(p=2)
+        else:
+            ls = LayerScale(dim)
+        self.ls1 = ls
         self.drop_path = DropPath(drop_path) if drop_path > 0. else nn.Identity()
         self.norm2 = norm_layer(dim)
         mlp_hidden_dim = int(dim * mlp_ratio)
@@ -363,7 +489,21 @@ class Block(nn.Module):
             act_layer=act_layer,
             drop=drop,
         )
-        self.ls2 = LayerScale(dim) if use_layer_scale else nn.Identity()
+        if not use_layer_scale:
+            ls = nn.Identity()
+        elif use_layer_scale == "fullgrad":
+            ls = LayerScaleFullGrad(dim)
+        elif use_layer_scale == "l1":
+            ls = LayerScaleNorm(dim, p=1)
+        elif use_layer_scale == "l2":
+            ls = LayerScaleNorm(dim, p=2)
+        elif use_layer_scale == "l1flat":
+            ls = LayerScaleNormFlat(p=1)
+        elif use_layer_scale == "l2flat":
+            ls = LayerScaleNormFlat(p=2)
+        else:
+            ls = LayerScale(dim)
+        self.ls2 = ls
 
     def forward(
         self,
