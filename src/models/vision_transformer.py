@@ -158,10 +158,11 @@ class VisionTransformerPredictor(nn.Module):
         pred_tokens = self.mask_token.repeat(B * num_enc_masks * num_pred_masks, len(masks_y[0][0]), 1)
         # -- add pos embed
         if not self.use_rope:
-            pos_embs = self.predictor_pos_embed.expand(B, -1, -1)
-            pos_embs = apply_masks(pos_embs, masks_y)
-            pos_embs = repeat_interleave_batch(pos_embs, B, repeat=num_enc_masks)
-            pred_tokens += pos_embs
+            with torch.no_grad():
+                pos_embs = self.predictor_pos_embed.expand(B, -1, -1)
+                pos_embs = apply_masks(pos_embs, masks_y)
+                pos_embs = repeat_interleave_batch(pos_embs, B, repeat=num_enc_masks)
+                pred_tokens += pos_embs
 
         # Concatenate context & target tokens
         x = x.repeat(num_pred_masks, 1, 1)
@@ -369,9 +370,10 @@ class VisionTransformer(nn.Module):
         B, N, D = x.shape
 
         if not self.use_rope:
-            # -- add positional embedding to x
-            pos_embed = self.interpolate_pos_encoding(x, self.pos_embed)
-            x += pos_embed
+            with torch.no_grad():
+                # -- add positional embedding to x
+                pos_embed = self.interpolate_pos_encoding(x, self.pos_embed)
+                x += pos_embed
 
         # -- mask x
         if masks is not None:
