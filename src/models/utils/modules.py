@@ -395,7 +395,6 @@ class LayerScaleNormFlat(nn.Module):
     Layer scale module, with per-sample normalization of the input and global scaling.
 
     Args:
-        dim: Dimension.
         p: Norm degree (1 or 2).
         init_values: Initial value for scaling.
         inplace: If True, perform inplace operations.
@@ -403,7 +402,6 @@ class LayerScaleNormFlat(nn.Module):
 
     def __init__(
         self,
-        dim: int,
         p: int = 2,
         init_values: float = 1e-5,
         eps: float = 1e-3,
