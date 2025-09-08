@@ -522,7 +522,7 @@ def main(args, resume_preempt=False, timeout=None):
                     return z, etime_enc, etime_pred
 
                 # Step 1. Forward
-                with torch.cuda.amp.autocast(dtype=torch.bfloat16, enabled=use_bfloat16):
+                with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bfloat16):
                     (h, etime_target_fwd), etime_target = gpu_timer(forward_target, log_timings=log_timings)
                     (z, etime_enc, etime_pred), etime_context = gpu_timer(forward_context, log_timings=log_timings)
                     loss = loss_fn(z, h)

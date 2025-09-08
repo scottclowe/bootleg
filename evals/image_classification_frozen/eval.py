@@ -579,7 +579,7 @@ def run_one_epoch(
             [s.step() for s in scheduler]
             [wds.step() for wds in wd_scheduler]
 
-        with torch.cuda.amp.autocast(dtype=torch.float16, enabled=use_bfloat16):
+        with torch.amp.autocast("cuda", dtype=torch.float16, enabled=use_bfloat16):
             imgs, labels = data[0].to(device), data[1].to(device)
             with torch.no_grad():
                 start = torch.cuda.Event(enable_timing=True)
@@ -937,7 +937,7 @@ def init_opt(classifiers, iterations_per_epoch, opt_kwargs, num_epochs, use_bflo
         optimizers.append(torch.optim.AdamW(param_groups))
         schedulers.append(WarmupCosineLRSchedule(optimizers[-1], T_max=int(ipe_scale * num_epochs * iterations_per_epoch)))
         wd_schedulers.append(CosineWDSchedule(optimizers[-1], T_max=int(ipe_scale * num_epochs * iterations_per_epoch)))
-        scalers.append(torch.cuda.amp.GradScaler() if use_bfloat16 else None)
+        scalers.append(torch.amp.GradScaler("cuda") if use_bfloat16 else None)
     return optimizers, scalers, schedulers, wd_schedulers
 
 
