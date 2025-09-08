@@ -316,12 +316,14 @@ class LayerScale(nn.Module):
 class ScaleWithFullGrad(torch.autograd.Function):
 
     @staticmethod
+    @torch.amp.custom_fwd(device_type="cuda")
     def forward(ctx, input, scale):
         if scale.requires_grad:
             ctx.save_for_backward(input)
         return input * scale
 
     @staticmethod
+    @torch.amp.custom_bwd(device_type="cuda")
     def backward(ctx, grad_output):
         if ctx.saved_tensors:
             input, = ctx.saved_tensors
