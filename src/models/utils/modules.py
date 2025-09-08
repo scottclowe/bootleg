@@ -124,15 +124,18 @@ class AxialRoPE3d(nn.Module):
         dim,
         num_heads=8,
         grid_size=14,
+        use_depth_axis=True,
         skip_depth_for_images=True,
     ):
         super().__init__()
         self.num_heads = num_heads
         self.head_dim = head_dim = dim // num_heads
         # --
-        self.d_dim = int(2 * ((head_dim // 3) // 2))
-        self.h_dim = int(2 * ((head_dim // 3) // 2))
-        self.w_dim = int(2 * ((head_dim // 3) // 2))
+        self.use_depth_axis = use_depth_axis
+        ndim = 3 if use_depth_axis else 2
+        self.d_dim = 0 if not use_depth_axis else int(2 * ((head_dim // ndim) // 2))
+        self.h_dim = int(2 * ((head_dim // ndim) // 2))
+        self.w_dim = int(2 * ((head_dim // ndim) // 2))
         self.grid_size = grid_size
         self.skip_depth_for_images = skip_depth_for_images
 
@@ -190,7 +193,7 @@ class AxialRoPE3d(nn.Module):
         qd = q[..., s : s + self.d_dim]
         kd = k[..., s : s + self.d_dim]
         # -- maybe skip rotating depth if the mask is an image (single frame with d=0)
-        if (not self.skip_depth_for_images) or (d_mask.max().item() >= 1):
+        if (self.d_dim > 0) and ((not self.skip_depth_for_images) or (d_mask.max().item() >= 1)):
             qd = rotate_queries_or_keys(qd, pos=d_mask)
             kd = rotate_queries_or_keys(kd, pos=d_mask)
         s += self.d_dim
@@ -225,10 +228,11 @@ class RoPEAttention(nn.Module):
         qk_scale=None,
         attn_drop=0.0,
         proj_drop=0.0,
-        use_sdpa=True,
         grid_size=14,
-        is_causal=False,
+        method="axial",
         skip_depth_for_images=True,
+        use_sdpa=True,
+        is_causal=False,
     ):
         super().__init__()
         self.num_heads = num_heads
@@ -244,12 +248,25 @@ class RoPEAttention(nn.Module):
         self.grid_size = grid_size
         self.is_causal = is_causal
         self.skip_depth_for_images = skip_depth_for_images
-        self.rope = AxialRoPE3d(
-            dim,
-            num_heads=num_heads,
-            grid_size=grid_size,
-            skip_depth_for_images=skip_depth_for_images,
-        )
+        self.method = method
+        if method == "axial2d":
+            self.rope = AxialRoPE3d(
+                dim,
+                num_heads=num_heads,
+                grid_size=grid_size,
+                use_depth_axis=False,
+                skip_depth_for_images=skip_depth_for_images,
+            )
+        elif method in {"axial", "axial3d"}:
+            self.rope = AxialRoPE3d(
+                dim,
+                num_heads=num_heads,
+                grid_size=grid_size,
+                use_depth_axis=True,
+                skip_depth_for_images=skip_depth_for_images,
+            )
+        else:
+            raise NotImplementedError(f"Unknown RoPE method: {repr(method)}")
 
     def forward(self, x, mask=None, attn_mask=None, T=None, H_patches=None, W_patches=None, num_prefix_tokens=0):
         B, N, C = x.size()
