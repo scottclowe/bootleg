@@ -118,36 +118,22 @@ def rotate_queries_or_keys(x, pos):
     return (x * emb_cos) + (y * emb_sin)
 
 
-class RoPEAttention(nn.Module):
+class AxialRoPE3d(nn.Module):
     def __init__(
         self,
         dim,
         num_heads=8,
-        qkv_bias=False,
-        qk_scale=None,
-        attn_drop=0.0,
-        proj_drop=0.0,
-        use_sdpa=True,
         grid_size=14,
-        is_causal=False,
         skip_depth_for_images=True,
     ):
         super().__init__()
         self.num_heads = num_heads
         self.head_dim = head_dim = dim // num_heads
-        self.scale = qk_scale or head_dim**-0.5
-        self.qkv = nn.Linear(dim, dim * 3, bias=qkv_bias)
-        self.attn_drop = nn.Dropout(attn_drop)
-        self.proj = nn.Linear(dim, dim)
-        self.proj_drop_prob = proj_drop
-        self.proj_drop = nn.Dropout(proj_drop)
-        self.use_sdpa = use_sdpa
         # --
         self.d_dim = int(2 * ((head_dim // 3) // 2))
         self.h_dim = int(2 * ((head_dim // 3) // 2))
         self.w_dim = int(2 * ((head_dim // 3) // 2))
         self.grid_size = grid_size
-        self.is_causal = is_causal
         self.skip_depth_for_images = skip_depth_for_images
 
     def _get_frame_pos(self, ids, H_patches=None, W_patches=None):
@@ -185,28 +171,18 @@ class RoPEAttention(nn.Module):
         width_ids = (ids - tokens_per_frame * frame_ids) - tokens_per_row * height_ids
         return frame_ids, height_ids, width_ids
 
-    def forward(self, x, mask=None, attn_mask=None, T=None, H_patches=None, W_patches=None, num_prefix_tokens=0):
-        B, N, C = x.size()
+    def forward(self, q, k, mask=None, T=None, H_patches=None, W_patches=None):
+        B, num_heads, N, D = q.size()
         grid_depth = int(N // (self.grid_size * self.grid_size))
-
-        qkv = self.qkv(x).unflatten(-1, (3, self.num_heads, -1)).permute(2, 0, 3, 1, 4)
-        q, k, v = qkv[0], qkv[1], qkv[2]  # [B, num_heads, N, D]
-
-        # Split off global/prefix tokens - these do not have positions
-        if num_prefix_tokens > 0:
-            q_prefix = q[:, :, :num_prefix_tokens, :]
-            k_prefix = k[:, :, :num_prefix_tokens, :]
-            q = q[:, :, num_prefix_tokens:, :]
-            k = k[:, :, num_prefix_tokens:, :]
 
         if mask is not None:
             mask = mask.unsqueeze(1).expand(-1, self.num_heads, -1)
             d_mask, h_mask, w_mask = self.separate_positions(mask, H_patches, W_patches)
         else:
             if T is None or H_patches is None or W_patches is None:
-                mask = torch.arange(int(grid_depth * self.grid_size * self.grid_size), device=x.device)
+                mask = torch.arange(int(grid_depth * self.grid_size * self.grid_size), device=q.device)
             else:
-                mask = torch.arange(int(T * H_patches * W_patches), device=x.device)
+                mask = torch.arange(int(T * H_patches * W_patches), device=q.device)
             d_mask, h_mask, w_mask = self.separate_positions(mask, H_patches, W_patches)
 
         s = 0
@@ -236,6 +212,60 @@ class RoPEAttention(nn.Module):
         else:
             q = torch.cat([qd, qh, qw], dim=-1)
             k = torch.cat([kd, kh, kw], dim=-1)
+
+        return q, k
+
+
+class RoPEAttention(nn.Module):
+    def __init__(
+        self,
+        dim,
+        num_heads=8,
+        qkv_bias=False,
+        qk_scale=None,
+        attn_drop=0.0,
+        proj_drop=0.0,
+        use_sdpa=True,
+        grid_size=14,
+        is_causal=False,
+        skip_depth_for_images=True,
+    ):
+        super().__init__()
+        self.num_heads = num_heads
+        self.head_dim = head_dim = dim // num_heads
+        self.scale = qk_scale or head_dim**-0.5
+        self.qkv = nn.Linear(dim, dim * 3, bias=qkv_bias)
+        self.attn_drop = nn.Dropout(attn_drop)
+        self.proj = nn.Linear(dim, dim)
+        self.proj_drop_prob = proj_drop
+        self.proj_drop = nn.Dropout(proj_drop)
+        self.use_sdpa = use_sdpa
+        # --
+        self.grid_size = grid_size
+        self.is_causal = is_causal
+        self.skip_depth_for_images = skip_depth_for_images
+        self.rope = AxialRoPE3d(
+            dim,
+            num_heads=num_heads,
+            grid_size=grid_size,
+            skip_depth_for_images=skip_depth_for_images,
+        )
+
+    def forward(self, x, mask=None, attn_mask=None, T=None, H_patches=None, W_patches=None, num_prefix_tokens=0):
+        B, N, C = x.size()
+
+        qkv = self.qkv(x).unflatten(-1, (3, self.num_heads, -1)).permute(2, 0, 3, 1, 4)
+        q, k, v = qkv[0], qkv[1], qkv[2]  # [B, num_heads, N, D]
+
+        # Split off global/prefix tokens - these do not have positions
+        if num_prefix_tokens > 0:
+            q_prefix = q[:, :, :num_prefix_tokens, :]
+            k_prefix = k[:, :, :num_prefix_tokens, :]
+            q = q[:, :, num_prefix_tokens:, :]
+            k = k[:, :, num_prefix_tokens:, :]
+
+        # Apply RoPE to the non-prefix tokens
+        q, k = self.rope(q, k, mask=mask, T=T, H_patches=H_patches, W_patches=W_patches)
 
         # Combine global/prefix tokens
         if num_prefix_tokens > 0:
