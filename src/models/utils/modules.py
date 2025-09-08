@@ -7,6 +7,7 @@
 
 from collections import OrderedDict
 from functools import partial
+import math
 
 import torch
 import torch.nn as nn
@@ -217,6 +218,76 @@ class AxialRoPE3d(nn.Module):
             k = torch.cat([kd, kh, kw], dim=-1)
 
         return q, k
+
+
+class GoldenGateRoPE2d(nn.Module):
+    def __init__(
+        self,
+        image_size: tuple[int, int],
+        n_heads: int,
+        head_dim: int,
+        min_freq: float,
+        max_freq: float,
+        p_zero_freqs: float = 0.0,
+        direction_spacing: float = math.pi * (math.sqrt(5) - 1) / 2,
+    ):
+        """
+        Args:
+            image_size: expected height and width of (patchified) input
+            n_heads: number of attention heads
+            head_dim: attention head dimensionality
+            min_freq, max_freq: lowest and highest nonzero frequency magnitudes
+            p_zero_freqs: proportion of frequencies set to 0
+            direction_spacing: difference in radians between adjacent directions along
+                which position is measured
+
+        Dimension key:
+            N: batch size
+            H: image_size[0]
+            W: image_size[1]
+            h: n_heads
+            d: head_dim
+            F: num_freqs == d // 2
+
+        References:
+            - RoPE: https://arxiv.org/abs/2104.09864
+            - Golden Gate RoPE: https://jerryxio.ng/posts/nd-rope/
+        """
+        super().__init__()
+        assert head_dim % 2 == 0
+        assert 0 <= p_zero_freqs <= 1
+        n_freqs = head_dim // 2
+        n_zero_freqs = round(p_zero_freqs * n_freqs)
+        omega_F = torch.cat(
+            (
+                torch.zeros(n_zero_freqs),
+                min_freq
+                * (max_freq / min_freq) ** torch.linspace(0, 1, n_freqs - n_zero_freqs),
+            )
+        )
+        phi_hF = (
+            torch.arange(n_heads * n_freqs).reshape(n_heads, n_freqs)
+            * direction_spacing
+        )
+        directions_hF2 = torch.stack((torch.cos(phi_hF), torch.sin(phi_hF)), dim=-1)
+        freqs_hF2 = omega_F.unsqueeze(-1) * directions_hF2
+
+        H, W = image_size
+        xlim, ylim = math.sqrt(W / H), math.sqrt(H / W)
+        x_HW = torch.linspace(-xlim, xlim, W).reshape(1, W).expand(H, W)
+        y_HW = torch.linspace(-ylim, ylim, H).reshape(H, 1).expand(H, W)
+        positions_HW112 = torch.stack((x_HW, y_HW), dim=-1).reshape(H, W, 1, 1, 2)
+
+        theta_HWhF = (freqs_hF2 * positions_HW112).sum(dim=-1)
+        self.register_buffer("cos_HWhF", torch.cos(theta_HWhF))
+        self.register_buffer("sin_HWhF", torch.sin(theta_HWhF))
+
+    def forward(self, input_NHWhd: torch.Tensor) -> torch.Tensor:
+        x_NHWhF, y_NHWhF = input_NHWhd.float().chunk(2, dim=-1)
+        x_out_NHWhF = x_NHWhF * self.cos_HWhF - y_NHWhF * self.sin_HWhF
+        y_out_NHWhF = x_NHWhF * self.sin_HWhF + y_NHWhF * self.cos_HWhF
+        output_NHWhd = torch.cat((x_out_NHWhF, y_out_NHWhF), dim=-1)
+        return output_NHWhd.type_as(input_NHWhd)
 
 
 class RoPEAttention(nn.Module):
