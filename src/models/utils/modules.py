@@ -477,6 +477,9 @@ class Block(nn.Module):
             ls = LayerScaleNormFlat(p=1)
         elif use_layer_scale == "l2flat":
             ls = LayerScaleNormFlat(p=2)
+        elif use_layer_scale in {"bn", "batchnorm"}:
+            ls = nn.BatchNorm1d(dim, affine=True)
+            ls.weight.data.fill_(1e-5)
         else:
             ls = LayerScale(dim)
         self.ls1 = ls
@@ -501,6 +504,9 @@ class Block(nn.Module):
             ls = LayerScaleNormFlat(p=1)
         elif use_layer_scale == "l2flat":
             ls = LayerScaleNormFlat(p=2)
+        elif use_layer_scale in {"bn", "batchnorm"}:
+            ls = nn.BatchNorm1d(dim, affine=True)
+            ls.weight.data.fill_(1e-5)
         else:
             ls = LayerScale(dim)
         self.ls2 = ls
