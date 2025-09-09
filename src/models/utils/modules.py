@@ -175,8 +175,8 @@ class AxialRoPE3d(nn.Module):
         width_ids = (ids - tokens_per_frame * frame_ids) - tokens_per_row * height_ids
         return frame_ids, height_ids, width_ids
 
-    def forward(self, q, k, mask=None, T=None, H_patches=None, W_patches=None):
-        B, num_heads, N, D = q.size()
+    def forward(self, qk, mask=None, T=None, H_patches=None, W_patches=None):
+        N = qk.size(-2)
         grid_depth = int(N // (self.grid_size * self.grid_size))
 
         if mask is not None:
@@ -184,40 +184,33 @@ class AxialRoPE3d(nn.Module):
             d_mask, h_mask, w_mask = self.separate_positions(mask, H_patches, W_patches)
         else:
             if T is None or H_patches is None or W_patches is None:
-                mask = torch.arange(int(grid_depth * self.grid_size * self.grid_size), device=q.device)
+                mask = torch.arange(int(grid_depth * self.grid_size * self.grid_size), device=qk.device)
             else:
                 mask = torch.arange(int(T * H_patches * W_patches), device=q.device)
             d_mask, h_mask, w_mask = self.separate_positions(mask, H_patches, W_patches)
 
         s = 0
         # Rotate depth
-        qd = q[..., s : s + self.d_dim]
-        kd = k[..., s : s + self.d_dim]
+        qkd = qk[..., s : s + self.d_dim]
         # -- maybe skip rotating depth if the mask is an image (single frame with d=0)
         if (self.d_dim > 0) and ((not self.skip_depth_for_images) or (d_mask.max().item() >= 1)):
-            qd = rotate_queries_or_keys(qd, pos=d_mask)
-            kd = rotate_queries_or_keys(kd, pos=d_mask)
+            qkd = rotate_queries_or_keys(qkd, pos=d_mask)
         s += self.d_dim
         # Rotate height dim
-        qh = rotate_queries_or_keys(q[..., s : s + self.h_dim], pos=h_mask)
-        kh = rotate_queries_or_keys(k[..., s : s + self.h_dim], pos=h_mask)
+        qkh = rotate_queries_or_keys(qk[..., s : s + self.h_dim], pos=h_mask)
         s += self.h_dim
         # Rotate width dim
-        qw = rotate_queries_or_keys(q[..., s : s + self.w_dim], pos=w_mask)
-        kw = rotate_queries_or_keys(k[..., s : s + self.w_dim], pos=w_mask)
+        qkw = rotate_queries_or_keys(qk[..., s : s + self.w_dim], pos=w_mask)
         s += self.w_dim
 
         # Combine rotated dimension
         if s < self.head_dim:
-            qr = q[..., s:]
-            kr = k[..., s:]
-            q = torch.cat([qd, qh, qw, qr], dim=-1)
-            k = torch.cat([kd, kh, kw, kr], dim=-1)
+            qkr = qk[..., s:]
+            qk = torch.cat([qkd, qkh, qkw, qkr], dim=-1)
         else:
-            q = torch.cat([qd, qh, qw], dim=-1)
-            k = torch.cat([kd, kh, kw], dim=-1)
+            qk = torch.cat([qkd, qkh, qkw], dim=-1)
 
-        return q, k
+        return qk
 
 
 class GoldenGateRoPE2d(nn.Module):
@@ -343,31 +336,28 @@ class RoPEAttention(nn.Module):
         B, N, C = x.size()
 
         qkv = self.qkv(x).unflatten(-1, (3, self.num_heads, -1)).permute(2, 0, 3, 1, 4)
-        q, k, v = qkv[0], qkv[1], qkv[2]  # [B, num_heads, N, D]
+        qk, v = qkv[:2], qkv[2]  # [2, B, num_heads, N, D] and [B, num_heads, N, D]
 
         # Split off global/prefix tokens - these do not have positions
         if num_prefix_tokens > 0:
-            q_prefix = q[:, :, :num_prefix_tokens, :]
-            k_prefix = k[:, :, :num_prefix_tokens, :]
-            q = q[:, :, num_prefix_tokens:, :]
-            k = k[:, :, num_prefix_tokens:, :]
+            qk_prefix = qk[..., :num_prefix_tokens, :]
+            qk = qk[..., num_prefix_tokens:, :]
 
         # Apply RoPE to the non-prefix tokens
-        q, k = self.rope(q, k, mask=mask, T=T, H_patches=H_patches, W_patches=W_patches)
+        qk = self.rope(qk, mask=mask, T=T, H_patches=H_patches, W_patches=W_patches)
 
         # Combine global/prefix tokens
         if num_prefix_tokens > 0:
-            q = torch.cat([q_prefix, q], dim=2)
-            k = torch.cat([k_prefix, k], dim=2)
+            qk = torch.cat([qk_prefix, qk], dim=-2)
 
         if attn_mask is not None or self.use_sdpa:
             with torch.backends.cuda.sdp_kernel():
                 x = F.scaled_dot_product_attention(
-                    q, k, v, dropout_p=self.proj_drop_prob, is_causal=self.is_causal, attn_mask=attn_mask
+                    qk[0], qk[1], v, dropout_p=self.proj_drop_prob, is_causal=self.is_causal, attn_mask=attn_mask
                 )
                 attn = None
         else:
-            attn = (q @ k.transpose(-2, -1)) * self.scale  # [B, num_heads, D, D]
+            attn = (qk[0] @ qk[1].transpose(-2, -1)) * self.scale  # [B, num_heads, D, D]
             attn = attn.softmax(dim=-1)
             attn = self.attn_drop(attn)
             x = attn @ v
