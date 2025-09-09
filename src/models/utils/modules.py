@@ -226,9 +226,9 @@ class GoldenGateRoPE2d(nn.Module):
         image_size: tuple[int, int],
         n_heads: int,
         head_dim: int,
-        min_freq: float,
-        max_freq: float,
-        p_zero_freqs: float = 0.0,
+        min_freq: float = 0.2,
+        max_freq: float = 20.0,
+        p_zero_freqs: float = 0.25,
         direction_spacing: float = math.pi * (math.sqrt(5) - 1) / 2,
     ):
         """
