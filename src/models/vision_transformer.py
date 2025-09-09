@@ -187,32 +187,34 @@ class VisionTransformerPredictor(nn.Module):
             masks = torch.cat([_mx, _my], dim=1)
             assert masks.shape == x.shape[:2]
 
-        # -- prepend global mask tokens
-        if self.num_global_targets > 0:
-            x = torch.cat((self.mask_tokens_global.expand(x.shape[0], -1, -1), x), dim=1)
-
-        # -- prepend prefix tokens back again
-        if num_prefix_tokens > 0:
-            x = torch.cat([x_prefix.repeat(num_pred_masks, 1, 1), x], dim=1)
-
-        # -- prepend register tokens
+        # Prepend any special, global tokens
+        to_cat = []
+        # -- register tokens
         if self.reg_tokens is not None:
-            x = torch.cat((self.reg_tokens.expand(x.shape[0], -1, -1), x), dim=1)
-
-        tot_prefix_tokens = self.num_global_targets + num_prefix_tokens + self.num_reg_tokens
+            to_cat.append(self.reg_tokens.expand(x.shape[0], -1, -1))
+        # -- prefix tokens
+        if num_prefix_tokens > 0:
+            to_cat.append(x_prefix.repeat(num_pred_masks, 1, 1))
+        # -- global mask tokens
+        if self.num_global_targets > 0:
+            to_cat.append(self.mask_tokens_global.expand(x.shape[0], -1, -1))
+        if len(to_cat) > 0:
+            to_cat.append(x)
+            x = torch.cat(to_cat, dim=1)  # (B, pred_reg + enc_prefix + global_tgt + N_ctxt + N_tgt, D)
+        tot_prefix_tokens = self.num_reg_tokens + num_prefix_tokens + self.num_global_targets
 
         # -- fwd prop
         for blk in self.predictor_blocks:
             x = blk(x, mask=masks, attn_mask=None, num_prefix_tokens=tot_prefix_tokens)
-        x = self.predictor_norm(x)
 
         # -- remove prefix tokens
-        if num_prefix_tokens + self.num_reg_tokens > 0:
-            x = x[:, num_prefix_tokens + self.num_reg_tokens:, :]
+        if self.num_reg_tokens + num_prefix_tokens > 0:
+            x = x[:, self.num_reg_tokens + num_prefix_tokens:, :]
 
         # -- remove context tokens
         x = x[:, [*range(self.num_global_targets), *range(self.num_global_targets + N_ctxt, x.shape[1])]]
 
+        x = self.predictor_norm(x)
         x = self.predictor_proj(x)
 
         return x
