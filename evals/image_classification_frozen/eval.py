@@ -210,7 +210,7 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
                     self.prefix_tokens = prefix_tokens
 
                 def forward(self, x):
-                    x = x[:, self.prefix_tokens:]  # Skip CLS token(s), if any
+                    x = x[:, self.prefix_tokens:]  # Skip CLS and reg tokens, if any
                     return x.mean(dim=1)
 
             class TransformerBatchNorm(torch.nn.Module):
@@ -225,7 +225,7 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
                     x = x.transpose(1, 2)  # -> (batch, seq_len, emb)
                     return x
 
-            layers = [AvgPoolDim1(cls_tokens), torch.nn.Linear(encoder.embed_dim, num_classes)]
+            layers = [AvgPoolDim1(cls_tokens + reg_tokens), torch.nn.Linear(encoder.embed_dim, num_classes)]
             ckwargs["classifier_type_sh"] = "ALinP"
             if ckwargs["batchnorm_after_average"]:
                 layers.insert(1, torch.nn.BatchNorm1d(encoder.embed_dim, affine=False))
@@ -236,9 +236,20 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
             classifier = torch.nn.Sequential(*layers)
             classifier = torch.nn.SyncBatchNorm.convert_sync_batchnorm(classifier)
             classifier_code = ckwargs["classifier_type_sh"]
-        elif ckwargs["classifier_type"] == "cls":
-            if cls_tokens is None or cls_tokens < 1:
-                logging.warning(f"Invalid cls_tokens: {cls_tokens}. Skipping CLS classifier.")
+        elif ckwargs["classifier_type"] in {"cls", "cls+reg"}:
+            if (ckwargs["classifier_type"] == "cls+reg") or ckwargs.get("include_reg_tokens", False):
+                if (ckwargs["classifier_type"] == "cls+reg") and (reg_tokens < 1):
+                    logging.warning(f"Invalid number of reg tokens: {reg_tokens}. Skipping CLS+Reg classifier.")
+                    continue
+                prefix_tokens_use = cls_tokens + reg_tokens
+                classifier_code = ckwargs["classifier_type_sh"] = "CLS+Reg"
+                ckwargs["classifier_type"] = "cls+reg"
+            else:
+                prefix_tokens_use = cls_tokens
+                classifier_code = ckwargs["classifier_type_sh"] = "CLS"
+
+            if prefix_tokens_use < 1:
+                logging.warning(f"Invalid number of CLS tokens: {prefix_tokens_use}. Skipping CLS classifier.")
                 continue
 
             class CLSClassifier(torch.nn.Module):
@@ -252,8 +263,7 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
                     x = x.flatten(1)
                     return self.fc(x)
 
-            classifier = CLSClassifier(encoder.embed_dim, num_classes, cls_tokens=cls_tokens)
-            classifier_code = ckwargs["classifier_type_sh"] = "CLS"
+            classifier = CLSClassifier(encoder.embed_dim, num_classes, cls_tokens=prefix_tokens_use)
         else:
             raise ValueError(f'Unknown classifier type: {ckwargs['classifier_type']}')
         classifier = classifier.to(device)
@@ -586,7 +596,7 @@ def run_one_epoch(
                 encoder_end = torch.cuda.Event(enable_timing=True)
                 classifier_end = torch.cuda.Event(enable_timing=True)
                 start.record()
-                outputs = encoder(imgs)
+                outputs = encoder(imgs, remove_reg_tokens=False)
                 encoder_end.record()
                 torch.cuda.synchronize()
                 if itr == 0:
