@@ -87,6 +87,7 @@ def main(args, resume_preempt=False, timeout=None):
     zero_init_mask_tokens = args['meta']['zero_init_mask_tokens'] = args['meta'].get('zero_init_mask_tokens', False)
     use_rope = args['meta']['use_rope'] = args['meta'].get('use_rope', False)
     use_layer_scale = args['meta']['use_layer_scale'] = args['meta'].get('use_layer_scale', False)
+    layer_scale_init_values = args['meta']['layer_scale_init_values'] = args['meta'].get('layer_scale_init_values', 1e-5)
     cls_tokens = args['meta']['cls_tokens'] = args['meta'].get('cls_tokens', 0)
     reg_tokens = args['meta']['reg_tokens'] = args['meta'].get('reg_tokens', 0)
     pred_reg_tokens = args['meta']['pred_reg_tokens'] = args['meta'].get('pred_reg_tokens', reg_tokens)
@@ -234,6 +235,7 @@ def main(args, resume_preempt=False, timeout=None):
         use_sdpa=use_sdpa,
         use_rope=use_rope,
         use_layer_scale=use_layer_scale,
+        layer_scale_init_values=layer_scale_init_values,
     )
     target_encoder = copy.deepcopy(encoder)
 

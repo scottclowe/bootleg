@@ -82,6 +82,7 @@ def init_model(
     use_sdpa=False,
     use_rope=False,
     use_layer_scale=False,
+    layer_scale_init_values=1e-5,
 ):
     pred_reg_tokens = pred_reg_tokens or reg_tokens
     encoder = vit.__dict__[model_name](
@@ -92,6 +93,7 @@ def init_model(
         use_sdpa=use_sdpa,
         use_rope=use_rope,
         use_layer_scale=use_layer_scale,
+        layer_scale_init_values=layer_scale_init_values,
     )
 
     if target_names is None:
@@ -118,6 +120,7 @@ def init_model(
         use_sdpa=use_sdpa,
         use_rope=use_rope,
         use_layer_scale=use_layer_scale,
+        layer_scale_init_values=layer_scale_init_values,
     )
 
     def init_weights(m):

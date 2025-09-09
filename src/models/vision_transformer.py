@@ -47,6 +47,7 @@ class VisionTransformerPredictor(nn.Module):
         use_sdpa=False,
         use_rope=False,
         use_layer_scale=False,
+        layer_scale_init_values=1e-5,
         **kwargs
     ):
         super().__init__()
@@ -69,7 +70,7 @@ class VisionTransformerPredictor(nn.Module):
                 dim=predictor_embed_dim, num_heads=num_heads, mlp_ratio=mlp_ratio, qkv_bias=qkv_bias, qk_scale=qk_scale,
                 drop=drop_rate, attn_drop=attn_drop_rate, drop_path=dpr[i], norm_layer=norm_layer, use_sdpa=use_sdpa,
                 grid_size=int(num_patches**.5),
-                use_rope=use_rope, use_layer_scale=use_layer_scale,
+                use_rope=use_rope, use_layer_scale=use_layer_scale, layer_scale_init_values=layer_scale_init_values,
             )
             for i in range(depth)])
         self.predictor_norm = norm_layer(predictor_embed_dim)
@@ -228,6 +229,7 @@ class VisionTransformer(nn.Module):
         use_rope=False,
         handle_nonsquare_inputs=True,
         use_layer_scale=False,
+        layer_scale_init_values=1e-5,
         **kwargs
     ):
         super().__init__()
@@ -261,7 +263,7 @@ class VisionTransformer(nn.Module):
                 dim=embed_dim, num_heads=num_heads, mlp_ratio=mlp_ratio, qkv_bias=qkv_bias, qk_scale=qk_scale,
                 drop=drop_rate, attn_drop=attn_drop_rate, drop_path=dpr[i], norm_layer=norm_layer, use_sdpa=use_sdpa,
                 grid_size=img_size[0] // patch_size,
-                use_rope=use_rope, use_layer_scale=use_layer_scale,
+                use_rope=use_rope, use_layer_scale=use_layer_scale, layer_scale_init_values=layer_scale_init_values,
             )
             for i in range(depth)])
         self.norm = norm_layer(embed_dim)
