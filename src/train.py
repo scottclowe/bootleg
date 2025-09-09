@@ -486,12 +486,6 @@ def main(args, resume_preempt=False, timeout=None):
                             torch.cuda.synchronize()
                             etime_target_fwd = start.elapsed_time(end)
                         h = torch.cat([hs[k] for k in target_names], dim=-1)  # concat targets
-                        if target_standardization == 'layer_norm':
-                            h = F.layer_norm(h, (h.size(-1),))  # normalize over feature-dim
-                        elif target_standardization == 'noop':
-                            pass
-                        else:
-                            raise ValueError(f"Unknown target standardization: {target_standardization}")
                         B = len(h)
                         if itr == 0:
                             logger.info(f"target encoder output shape: {h.shape}")
@@ -501,6 +495,13 @@ def main(args, resume_preempt=False, timeout=None):
                         h = apply_masks(h, masks_pred)
                         if num_global_targets > 0:
                             h = torch.cat([h_global, h], dim=1)
+                        # -- standardize targets
+                        if target_standardization == 'layer_norm':
+                            h = F.layer_norm(h, (h.size(-1),))  # normalize over feature-dim
+                        elif target_standardization == 'noop':
+                            pass
+                        else:
+                            raise ValueError(f"Unknown target standardization: {target_standardization}")
                         h = repeat_interleave_batch(h, B, repeat=len(masks_enc))
                         if itr == 0:
                             logger.info(f"target encoder reshaped....: {h.shape}")
