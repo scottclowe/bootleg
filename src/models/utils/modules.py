@@ -538,10 +538,11 @@ class Block(nn.Module):
         r1, attn = self.attn(xn1, mask=mask, attn_mask=attn_mask, **attn_kwargs)
         if return_attention and not return_intermediaries:
             return attn
-        xmid = x = x + self.drop_path(self.ls1(r1))
+        r1 = self.ls1(r1)
+        xmid = x = x + self.drop_path(r1)
         xn2 = self.norm2(x)
-        r2 = self.mlp(xn2)
-        x = x + self.drop_path(self.ls2(r2))
+        r2 = self.ls2(self.mlp(xn2))
+        x = x + self.drop_path(r2)
         if not return_intermediaries:
             return x
         intermediaries = OrderedDict(
