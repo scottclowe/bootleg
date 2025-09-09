@@ -43,6 +43,7 @@ class VisionTransformerPredictor(nn.Module):
         zero_init_mask_tokens=False,
         prefix_tokens=0,
         reg_tokens=0,
+        num_global_targets=0,
         target_dim=None,
         use_sdpa=False,
         use_rope=False,
@@ -54,6 +55,11 @@ class VisionTransformerPredictor(nn.Module):
         target_dim = target_dim or embed_dim
         self.predictor_embed = nn.Linear(embed_dim, predictor_embed_dim, bias=True)
         self.mask_token = nn.Parameter(torch.zeros(1, 1, predictor_embed_dim))
+        self.num_global_targets = num_global_targets
+        if num_global_targets > 0:
+            self.mask_tokens_global = nn.Parameter(torch.zeros(1, num_global_targets, predictor_embed_dim))
+        else:
+            self.mask_tokens_global = None
         dpr = [x.item() for x in torch.linspace(0, drop_path_rate, depth)]  # stochastic depth decay rule
         # --
         # Position embedding
@@ -92,6 +98,8 @@ class VisionTransformerPredictor(nn.Module):
         self.init_std = init_std
         if not zero_init_mask_tokens:
             trunc_normal_(self.mask_token, std=self.init_std)
+            if self.mask_tokens_global is not None:
+                trunc_normal_(self.mask_tokens_global, std=self.init_std)
         self.apply(self._init_weights)
         self.fix_init_weight()
 
@@ -179,6 +187,10 @@ class VisionTransformerPredictor(nn.Module):
             masks = torch.cat([_mx, _my], dim=1)
             assert masks.shape == x.shape[:2]
 
+        # -- prepend global mask tokens
+        if self.num_global_targets > 0:
+            x = torch.cat((self.mask_tokens_global.expand(x.shape[0], -1, -1), x), dim=1)
+
         # -- prepend prefix tokens back again
         if num_prefix_tokens > 0:
             x = torch.cat([x_prefix.repeat(num_pred_masks, 1, 1), x], dim=1)
@@ -187,19 +199,20 @@ class VisionTransformerPredictor(nn.Module):
         if self.reg_tokens is not None:
             x = torch.cat((self.reg_tokens.expand(x.shape[0], -1, -1), x), dim=1)
 
-        tot_prefix_tokens = num_prefix_tokens + self.num_reg_tokens
+        tot_prefix_tokens = self.num_global_targets + num_prefix_tokens + self.num_reg_tokens
 
         # -- fwd prop
         for blk in self.predictor_blocks:
             x = blk(x, mask=masks, attn_mask=None, num_prefix_tokens=tot_prefix_tokens)
         x = self.predictor_norm(x)
 
-        # -- remove all prefix tokens
-        if tot_prefix_tokens > 0:
-            x = x[:, tot_prefix_tokens:, :]
+        # -- remove prefix tokens
+        if num_prefix_tokens + self.num_reg_tokens > 0:
+            x = x[:, num_prefix_tokens + self.num_reg_tokens:, :]
 
-        # -- return preds for mask tokens
-        x = x[:, N_ctxt:]
+        # -- remove context tokens
+        x = x[:, [*range(self.num_global_targets), *range(self.num_global_targets + N_ctxt, x.shape[1])]]
+
         x = self.predictor_proj(x)
 
         return x
@@ -322,12 +335,12 @@ class VisionTransformer(nn.Module):
         if self.reg_tokens is not None:
             nn.init.normal_(self.reg_tokens, std=1e-6)
 
-    def patchify(self, imgs):
+    def patchify(self, imgs, patch_size=None):
         """
         imgs: (N, 3, H, W)
         x: (N, L, patch_size**2 *3)
         """
-        p = self.patch_embed.patch_size
+        p = patch_size or self.patch_embed.patch_size
         assert imgs.shape[2] == imgs.shape[3] and imgs.shape[2] % p == 0
 
         h = w = imgs.shape[2] // p
@@ -336,12 +349,12 @@ class VisionTransformer(nn.Module):
         x = x.reshape(shape=(imgs.shape[0], h * w, p**2 * 3))
         return x
 
-    def unpatchify(self, x):
+    def unpatchify(self, x, patch_size=None):
         """
         x: (N, L, patch_size**2 *3)
         imgs: (N, 3, H, W)
         """
-        p = self.patch_embed.patch_size
+        p = patch_size or self.patch_embed.patch_size
         h = w = int(x.shape[1]**.5)
         assert h * w == x.shape[1]
 
@@ -408,19 +421,35 @@ class VisionTransformer(nn.Module):
         reps["final"] = x
         return reps
 
-    def forward(self, x, masks=None, target_names=None, remove_reg_tokens=True):
+    def forward(self, x, masks=None, target_names=None, remove_cls_tokens=None, remove_reg_tokens=True):
         if target_names is not None:
-            return self.forward_targets(x, masks=masks, target_names=target_names)
+            if remove_cls_tokens is None:
+                remove_cls_tokens = True
+            return self.forward_targets(
+                x,
+                masks=masks,
+                target_names=target_names,
+                remove_cls_tokens=remove_cls_tokens,
+                remove_reg_tokens=remove_reg_tokens,
+            )
+        elif remove_cls_tokens is None:
+            remove_cls_tokens = False
 
         x = self.forward_layers(x, masks=masks)["final"]
 
-        # -- remove register tokens
-        if remove_reg_tokens and self.reg_tokens is not None:
-            x = x[:, [*range(self.num_cls_tokens), *range(self.num_cls_tokens + self.num_reg_tokens, x.shape[1])]]
+        # -- remove cls and/or register tokens
+        if self.num_prefix_tokens == 0:
+            pass
+        elif remove_cls_tokens and remove_reg_tokens:
+            x = x[:, self.num_prefix_tokens:]
+        elif remove_cls_tokens and self.cls_tokens is not None:
+            x = x[:, self.num_cls_tokens:]
+        elif remove_reg_tokens and self.reg_tokens is not None:
+            x = x[:, [*range(self.num_cls_tokens), *range(self.num_prefix_tokens, x.shape[1])]]
 
         return x
 
-    def forward_targets(self, imgs, masks=None, target_names=None):
+    def forward_targets(self, imgs, masks=None, target_names=None, remove_cls_tokens=True, remove_reg_tokens=True):
         if masks is not None and not isinstance(masks, list):
             masks = [masks]
 
@@ -434,6 +463,17 @@ class VisionTransformer(nn.Module):
             im_target = self.patchify(imgs)
             if masks is not None:
                 im_target = apply_masks(im_target, masks)
+            if not remove_cls_tokens or not remove_reg_tokens:
+                # Need to pad the image targets so the shape is consistent with the output tokens
+                # To do this, we use a low-res version of the image as "global" tokens
+                # by taking the mean of patches of the image, where each patch is sized the same as the grid size
+                grid_size = imgs.shape[2] // self.patch_size
+                im_globals = self.patchify(imgs, patch_size=grid_size)
+                im_globals = im_globals.reshape(imgs.shape[0], self.patch_size**2, grid_size**2, 3)
+                im_globals = im_globals.mean(dim=-2, keepdim=False)
+                im_globals = im_globals.reshape(imgs.shape[0], 1, im_target.shape[2])
+                im_globals = im_globals.expand(-1, self.num_prefix_tokens, -1)
+                im_target = torch.cat((im_globals, im_target), dim=1)
             if image_key in target_names:
                 targets[image_key] = im_target
 
@@ -454,9 +494,16 @@ class VisionTransformer(nn.Module):
         for k, v in reps.items():
             if k not in target_names:
                 continue
-            if self.cls_tokens is not None or self.reg_tokens is not None:
-                # -- remove CLS and register tokens from hidden layers
-                v = v[:, self.num_cls_tokens + self.num_reg_tokens:]
+            # -- remove CLS and/or register tokens from hidden layers
+            if self.num_prefix_tokens == 0:
+                pass
+            elif remove_cls_tokens and remove_reg_tokens:
+                v = v[:, self.num_prefix_tokens:]
+            elif remove_cls_tokens and self.cls_tokens is not None:
+                v = v[:, self.num_cls_tokens:]
+            elif remove_reg_tokens and self.reg_tokens is not None:
+                v = v[:, [*range(self.num_cls_tokens), *range(self.num_prefix_tokens, v.shape[1])]]
+
             targets[k] = v
 
         return targets

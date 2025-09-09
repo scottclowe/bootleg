@@ -92,6 +92,7 @@ def main(args, resume_preempt=False, timeout=None):
     reg_tokens = args['meta']['reg_tokens'] = args['meta'].get('reg_tokens', 0)
     pred_reg_tokens = args['meta']['pred_reg_tokens'] = args['meta'].get('pred_reg_tokens', reg_tokens)
     target_names = args['meta']['targets'] = args['meta'].get('targets', ['final'])
+    target_reg_tokens = args['meta']['target_reg_tokens'] = args['meta'].get('target_reg_tokens', False)
     target_standardization = args['meta']['target_standardization'] = args['meta'].get('target_standardization', 'layer_norm')
     if not torch.cuda.is_available():
         device = torch.device('cpu')
@@ -219,6 +220,7 @@ def main(args, resume_preempt=False, timeout=None):
                            ('%d', 'time (ms)'))
 
     # -- init model
+    num_global_targets = reg_tokens if target_reg_tokens else 0
     encoder, predictor = init_model(
         device=device,
         patch_size=patch_size,
@@ -231,6 +233,7 @@ def main(args, resume_preempt=False, timeout=None):
         reg_tokens=reg_tokens,
         pred_reg_tokens=pred_reg_tokens,
         target_names=target_names,
+        num_global_targets=num_global_targets,
         zero_init_mask_tokens=zero_init_mask_tokens,
         use_sdpa=use_sdpa,
         use_rope=use_rope,
@@ -477,7 +480,7 @@ def main(args, resume_preempt=False, timeout=None):
                             start.record()
                         else:
                             etime_target_fwd = -1.
-                        hs = target_encoder(imgs, target_names=target_names)
+                        hs = target_encoder(imgs, target_names=target_names, remove_reg_tokens=not target_reg_tokens)
                         if log_timings:
                             end.record()
                             torch.cuda.synchronize()
@@ -493,7 +496,11 @@ def main(args, resume_preempt=False, timeout=None):
                         if itr == 0:
                             logger.info(f"target encoder output shape: {h.shape}")
                         # -- create targets (masked regions of h)
+                        if num_global_targets > 0:
+                            h_global, h = h[:, :num_global_targets], h[:, num_global_targets:]
                         h = apply_masks(h, masks_pred)
+                        if num_global_targets > 0:
+                            h = torch.cat([h_global, h], dim=1)
                         h = repeat_interleave_batch(h, B, repeat=len(masks_enc))
                         if itr == 0:
                             logger.info(f"target encoder reshaped....: {h.shape}")
