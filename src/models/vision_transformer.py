@@ -473,7 +473,12 @@ class VisionTransformer(nn.Module):
                 im_grid = self.patchify(imgs, patch_size=grid_size)
                 im_grid = im_grid.reshape(imgs.shape[0], self.patch_size**2, grid_size**2, 3)
                 im_globals = []
-                for i in range(self.num_prefix_tokens):
+                num_globals = 0
+                if not remove_cls_tokens:
+                    num_globals += self.num_cls_tokens
+                if not remove_reg_tokens:
+                    num_globals += self.num_reg_tokens
+                for i in range(num_globals):
                     if i % 6 == 0:
                         xi = im_grid.mean(dim=-2, keepdim=False)
                     elif i % 6 == 1:
