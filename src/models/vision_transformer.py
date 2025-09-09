@@ -468,12 +468,25 @@ class VisionTransformer(nn.Module):
                 # To do this, we use a low-res version of the image as "global" tokens
                 # by taking the mean of patches of the image, where each patch is sized the same as the grid size
                 grid_size = imgs.shape[2] // self.patch_size
-                im_globals = self.patchify(imgs, patch_size=grid_size)
-                im_globals = im_globals.reshape(imgs.shape[0], self.patch_size**2, grid_size**2, 3)
-                im_globals = im_globals.mean(dim=-2, keepdim=False)
-                im_globals = im_globals.reshape(imgs.shape[0], 1, im_target.shape[2])
-                im_globals = im_globals.expand(-1, self.num_prefix_tokens, -1)
-                im_target = torch.cat((im_globals, im_target), dim=1)
+                im_grid = self.patchify(imgs, patch_size=grid_size)
+                im_grid = im_grid.reshape(imgs.shape[0], self.patch_size**2, grid_size**2, 3)
+                im_globals = []
+                for i in range(self.num_prefix_tokens):
+                    if i % 6 == 0:
+                        xi = im_grid.mean(dim=-2, keepdim=False)
+                    elif i % 6 == 1:
+                        xi = im_grid.std(dim=-2, keepdim=False)
+                    elif i % 6 == 2:
+                        xi = torch.quantile(im_grid, 0.25, dim=-2, keepdim=False)
+                    elif i % 6 == 3:
+                        xi = torch.quantile(im_grid, 0.75, dim=-2, keepdim=False)
+                    elif i % 6 == 4:
+                        xi = torch.quantile(im_grid, [0.25, 0.75], dim=-2, keepdim=False)
+                        xi = xi[1] - xi[0]  # interquartile range
+                    elif i % 6 == 5:
+                        xi = im_grid.median(dim=-2, keepdim=False)
+                    im_globals.append(xi.reshape(imgs.shape[0], 1, im_target.shape[2]))
+                im_target = torch.cat([*im_globals, im_target], dim=1)
             if image_key in target_names:
                 targets[image_key] = im_target
 
