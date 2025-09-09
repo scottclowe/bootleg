@@ -217,9 +217,10 @@ class GoldenGateRoPE2d(nn.Module):
                 which position is measured
 
         Dimension key:
-            N: batch size
+            B: batch size
             H: image_size[0]
             W: image_size[1]
+            N: number of tokens per sample
             h: n_heads
             d: head_dim
             F: num_freqs == d // 2
@@ -245,24 +246,32 @@ class GoldenGateRoPE2d(nn.Module):
             * direction_spacing
         )
         directions_hF2 = torch.stack((torch.cos(phi_hF), torch.sin(phi_hF)), dim=-1)
-        freqs_hF2 = omega_F.unsqueeze(-1) * directions_hF2
+        freqs_h1F2 = (omega_F.unsqueeze(-1) * directions_hF2).unsqueeze(1)
 
         H, W = image_size
         xlim, ylim = math.sqrt(W / H), math.sqrt(H / W)
         x_HW = torch.linspace(-xlim, xlim, W).reshape(1, W).expand(H, W)
         y_HW = torch.linspace(-ylim, ylim, H).reshape(H, 1).expand(H, W)
-        positions_HW112 = torch.stack((x_HW, y_HW), dim=-1).reshape(H, W, 1, 1, 2)
+        positions_1N12 = torch.stack((x_HW, y_HW), dim=-1).reshape(1, H * W, 1, 2)
 
-        theta_HWhF = (freqs_hF2 * positions_HW112).sum(dim=-1)
-        self.register_buffer("cos_HWhF", torch.cos(theta_HWhF))
-        self.register_buffer("sin_HWhF", torch.sin(theta_HWhF))
+        theta_hNF = (freqs_h1F2 * positions_1N12).sum(dim=-1)
+        self.register_buffer("cos_hNF", torch.cos(theta_hNF))
+        self.register_buffer("sin_hNF", torch.sin(theta_hNF))
 
-    def forward(self, input_NHWhd: torch.Tensor) -> torch.Tensor:
-        x_NHWhF, y_NHWhF = input_NHWhd.float().chunk(2, dim=-1)
-        x_out_NHWhF = x_NHWhF * self.cos_HWhF - y_NHWhF * self.sin_HWhF
-        y_out_NHWhF = x_NHWhF * self.sin_HWhF + y_NHWhF * self.cos_HWhF
-        output_NHWhd = torch.cat((x_out_NHWhF, y_out_NHWhF), dim=-1)
-        return output_NHWhd.type_as(input_NHWhd)
+    def forward(self, qk, mask=None, T=None, H_patches=None, W_patches=None) -> torch.Tensor:
+        # qk: (2, B, h, N, d)
+        # mask: (B, N)
+        qkx, qky = qk.chunk(2, dim=-1)  # (2, B, h, N, F) each
+        cos_BhNF, sin_BhNF = self.cos_hNF.unsqueeze(0), self.sin_hNF.unsqueeze(0)
+        if mask is not None:
+            with torch.no_grad():
+                mask_BhNF = mask.unsqueeze(1).unsqueeze(-1).expand(-1, self.num_heads, -1, cos_BhNF.size(-1))
+                cos_BhNF = cos_BhNF.expand(mask.size(0), -1, -1, -1).gather(2, mask_BhNF)
+                sin_BhNF = sin_BhNF.expand(mask.size(0), -1, -1, -1).gather(2, mask_BhNF)
+        qkx_out_BhNF = qkx * cos_BhNF - qky * sin_BhNF
+        qky_out_BhNF = qkx * sin_BhNF + qky * cos_BhNF
+        qk = torch.cat((qkx_out_BhNF, qky_out_BhNF), dim=-1)
+        return qk
 
 
 class RoPEAttention(nn.Module):
@@ -310,6 +319,12 @@ class RoPEAttention(nn.Module):
                 grid_size=grid_size,
                 use_depth_axis=True,
                 skip_depth_for_images=skip_depth_for_images,
+            )
+        elif method == "goldengate2d":
+            self.rope = GoldenGateRoPE2d(
+                image_size=(grid_size, grid_size),
+                n_heads=num_heads,
+                head_dim=dim,
             )
         else:
             raise NotImplementedError(f"Unknown RoPE method: {repr(method)}")
