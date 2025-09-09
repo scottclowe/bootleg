@@ -371,7 +371,7 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
     start_epoch = 0
     wandb_run_id = None
     if resume_checkpoint:
-        classifiers, optimizer, scaler, start_epoch = load_checkpoint(
+        classifiers, optimizer, scaler, start_epoch, wandb_run_id = load_checkpoint(
             device=device,
             r_path=latest_path,
             classifiers=classifiers,
