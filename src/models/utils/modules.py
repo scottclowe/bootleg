@@ -140,26 +140,6 @@ class AxialRoPE3d(nn.Module):
         self.grid_size = grid_size
         self.skip_depth_for_images = skip_depth_for_images
 
-    def _get_frame_pos(self, ids, H_patches=None, W_patches=None):
-        if H_patches is None or W_patches is None:
-            tokens_per_frame = int(self.grid_size * self.grid_size)
-        else:
-            tokens_per_frame = int(H_patches * W_patches)
-        return ids // tokens_per_frame
-
-    def _get_height_pos(self, ids, H_patches=None, W_patches=None):
-        # Remove frame component from ids
-        if H_patches is None or W_patches is None:
-            tokens_per_frame = int(self.grid_size * self.grid_size)
-            tokens_per_row = self.grid_size
-        else:
-            tokens_per_frame = int(H_patches * W_patches)
-            tokens_per_row = W_patches
-        frame_ids = self._get_frame_pos(ids, H_patches, W_patches)
-        ids = ids - tokens_per_frame * frame_ids
-        # --
-        return ids // tokens_per_row
-
     def separate_positions(self, ids, H_patches=None, W_patches=None):
         if H_patches is None or W_patches is None:
             tokens_per_frame = int(self.grid_size * self.grid_size)
@@ -167,12 +147,14 @@ class AxialRoPE3d(nn.Module):
         else:
             tokens_per_frame = int(H_patches * W_patches)
             tokens_per_row = W_patches
-        frame_ids = self._get_frame_pos(ids, H_patches, W_patches)
+        frame_ids = ids // tokens_per_frame
         # --
-        height_ids = self._get_height_pos(ids, H_patches, W_patches)
+        # Remove frame component from ids
+        ids = ids - tokens_per_frame * frame_ids
+        height_ids = ids // tokens_per_row
         # --
-        # Remove frame component from ids (1st term) and height component (2nd term)
-        width_ids = (ids - tokens_per_frame * frame_ids) - tokens_per_row * height_ids
+        # Remove height component from ids
+        width_ids = ids - tokens_per_row * height_ids
         return frame_ids, height_ids, width_ids
 
     def forward(self, qk, mask=None, T=None, H_patches=None, W_patches=None):
