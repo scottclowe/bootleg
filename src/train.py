@@ -494,7 +494,7 @@ def main(args, resume_preempt=False, timeout=None):
                             h_global, h = h[:, :num_global_targets], h[:, num_global_targets:]
                         h = apply_masks(h, masks_pred)
                         if num_global_targets > 0:
-                            h = torch.cat([h_global, h], dim=1)
+                            h = torch.cat([h_global.repeat(len(masks_pred), 1, 1), h], dim=1)
                         # -- standardize targets
                         if target_standardization == 'layer_norm':
                             h = F.layer_norm(h, (h.size(-1),))  # normalize over feature-dim
