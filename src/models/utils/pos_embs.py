@@ -5,7 +5,10 @@
 # LICENSE file in the root directory of this source tree.
 #
 
+import math
+
 import numpy as np
+import torch
 
 
 def get_3d_sincos_pos_embed(
@@ -97,3 +100,159 @@ def get_1d_sincos_pos_embed_from_grid(embed_dim, pos):
 
     emb = np.concatenate([emb_sin, emb_cos], axis=1)  # (M, D)
     return emb
+
+
+@torch.no_grad()
+def make_axial_rope_3d(
+    head_dim: int,
+    grid_size: tuple[int, int] = (14, 14),
+    T: int = 1,
+    p_zero_freqs: float = 0.0,
+    use_depth_axis=True,
+):
+    ndim = 3 if use_depth_axis else 2
+    s_dim = math.floor(p_zero_freqs * head_dim)
+    dim_per_axis = (head_dim - s_dim) // ndim
+    dim_per_axis = int(2 * (dim_per_axis // 2))  # Ensure even; dim_per_axis = 2F
+    d_dim = 0 if not use_depth_axis else dim_per_axis
+    h_dim = dim_per_axis
+    w_dim = dim_per_axis
+    s_dim = head_dim - (d_dim + h_dim + w_dim)
+
+    # -- compute angle for each position
+    omega = torch.arange(dim_per_axis // 2)
+    omega = omega / (dim_per_axis / 2.0)
+    omega = 1.0 / 10000**omega  # (F,)
+
+    # -- create meshgrid for 3D positions
+    H, W = grid_size
+    N = T * H * W
+    x_THW = torch.arange(W).reshape(1, 1, W).expand(T, H, W)
+    y_THW = torch.arange(H).reshape(1, H, 1).expand(T, H, W)
+    to_stack = [y_THW, x_THW]
+    if use_depth_axis:
+        t_THW = torch.arange(T).reshape(T, 1, 1).expand(T, H, W)
+        to_stack = [t_THW] + to_stack
+    pos = torch.stack(to_stack, dim=-1).reshape(N, ndim)  # (N, 2) or (N, 3)
+
+    # -- compute sin and cos embeddings for each axis
+    freq = torch.einsum("..., f -> ... f", pos, omega)  # (..., N, 3, F), outer product
+
+    # -- build rotation matrix
+    emb_sin = freq.sin()  # (..., N, 3, F)
+    emb_cos = freq.cos()  # (..., N, 3, F)
+    emb_sin = emb_sin.reshape(N, -1)  # (N, 3F)
+    emb_cos = emb_cos.reshape(N, -1)  # (N, 3F)
+
+    # -- Add static embeddings for any leftover dimensions
+    if s_dim > 0:
+        emb_sin = torch.cat((emb_sin, torch.zeros(N, s_dim // 2)), dim=-1)
+        emb_cos = torch.cat((emb_cos, torch.ones(N, s_dim // 2)), dim=-1)
+
+    return emb_sin, emb_cos
+
+
+@torch.no_grad()
+def make_golden_gate_rope_2d(
+    head_dim: int,
+    num_heads: int,
+    grid_size: tuple[int, int] = (14, 14),
+    min_freq: float = 0.2,
+    max_freq: float = 20.0,
+    p_zero_freqs: float = 0.25,
+    direction_spacing: float = math.pi * (math.sqrt(5) - 1) / 2,
+):
+    """
+    Create 2D Golden Gate RoPE sin-cos embeddings.
+
+    Args:
+        head_dim: model dimension per attention head
+        num_heads: number of attention heads
+        grid_size: tuple of (height, width) of the token grid
+        min_freq, max_freq: lowest and highest nonzero frequency magnitudes
+        p_zero_freqs: proportion of frequencies set to 0
+        direction_spacing: difference in radians between adjacent directions along
+            which position is measured
+
+    Dimension key:
+        B: batch size
+        H: grid_size[0]
+        W: grid_size[1]
+        N: number of tokens per sample
+        h: n_heads
+        d: head_dim
+        F: num_freqs == d // 2
+
+    References:
+        - RoPE: https://arxiv.org/abs/2104.09864
+        - Golden Gate RoPE: https://jerryxio.ng/posts/nd-rope/
+    """
+    assert head_dim % 2 == 0
+    assert 0 <= p_zero_freqs <= 1
+    n_freqs = head_dim // 2
+    n_zero_freqs = round(p_zero_freqs * n_freqs)
+    omega_F = torch.cat(
+        (
+            torch.zeros(n_zero_freqs),
+            min_freq * (max_freq / min_freq) ** torch.linspace(0, 1, n_freqs - n_zero_freqs),
+        )
+    )
+    phi_hF = torch.arange(num_heads * n_freqs).reshape(num_heads, n_freqs) * direction_spacing
+    directions_hF2 = torch.stack((torch.cos(phi_hF), torch.sin(phi_hF)), dim=-1)
+    freqs_h1F2 = (omega_F.unsqueeze(-1) * directions_hF2).unsqueeze(1)
+
+    H, W = grid_size
+    xlim, ylim = math.sqrt(W / H), math.sqrt(H / W)
+    x_HW = torch.linspace(-xlim, xlim, W).reshape(1, W).expand(H, W)
+    y_HW = torch.linspace(-ylim, ylim, H).reshape(H, 1).expand(H, W)
+    positions_1N12 = torch.stack((x_HW, y_HW), dim=-1).reshape(1, H * W, 1, 2)
+
+    theta_hNF = (freqs_h1F2 * positions_1N12).sum(dim=-1)
+    emb_sin = torch.sin(theta_hNF)
+    emb_cos = torch.cos(theta_hNF)
+    return emb_sin, emb_cos
+
+
+def make_rope_embed(
+    dim: int,
+    num_heads: int,
+    method: str,
+    grid_size: tuple[int, int] = (14, 14),
+    T: int = 1,
+    **kwargs
+):
+    assert dim % num_heads == 0
+    head_dim = dim // num_heads
+    method = method.lower()
+    if method == "axial2d":
+        if T > 1:
+            raise ValueError("Should not use 2D RoPE embeddings for temporal data.")
+        emb_sin, emb_cos = make_axial_rope_3d(
+            head_dim=head_dim,
+            grid_size=grid_size,
+            T=T,
+            use_depth_axis=False,
+            **kwargs,
+        )  # shaped 2 x (num_patches, dim / (2 * num_heads))
+        emb_sin, emb_cos = emb_sin.unsqueeze(0), emb_cos.unsqueeze(0)
+    elif method in {"axial3d", "axial"}:
+        emb_sin, emb_cos = make_axial_rope_3d(
+            head_dim=head_dim,
+            grid_size=grid_size,
+            T=T,
+            use_depth_axis=False,
+            **kwargs,
+        )  # shaped 2 x (num_patches, dim / (2 * num_heads))
+        emb_sin, emb_cos = emb_sin.unsqueeze(0), emb_cos.unsqueeze(0)
+    elif method == "goldengate2d":
+        if T > 1:
+            raise ValueError("Should not use 2D RoPE embeddings for temporal data.")
+        emb_sin, emb_cos = make_golden_gate_rope_2d(
+            head_dim=head_dim,
+            num_heads=num_heads,
+            grid_size=grid_size,
+            **kwargs,
+        )  # shaped 2 x (h, num_patches, dim / (2 * num_heads))
+    else:
+        raise ValueError(f"Unrecognized RoPE method: {repr(method)}")
+    return emb_sin, emb_cos  # shaped 2 x (h, num_patches, dim / (2 * num_heads))

@@ -235,8 +235,8 @@ def main(args, resume_preempt=False, timeout=None):
         target_names=target_names,
         num_global_targets=num_global_targets,
         zero_init_mask_tokens=zero_init_mask_tokens,
-        use_sdpa=use_sdpa,
         use_rope=use_rope,
+        use_sdpa=use_sdpa,
         use_layer_scale=use_layer_scale,
         layer_scale_init_values=layer_scale_init_values,
     )

@@ -20,14 +20,14 @@ from src.utils.tensors import (
 from src.masks.utils import apply_masks
 from .utils.modules import Block
 from .utils.patch_embed import PatchEmbed
-from .utils.pos_embs import get_2d_sincos_pos_embed
+from .utils.pos_embs import get_2d_sincos_pos_embed, make_rope_embed
 
 
 class VisionTransformerPredictor(nn.Module):
     """Vision Transformer predictor module for masked prediction"""
     def __init__(
         self,
-        num_patches,
+        grid_size,
         embed_dim=768,
         predictor_embed_dim=384,
         depth=6,
@@ -44,15 +44,18 @@ class VisionTransformerPredictor(nn.Module):
         prefix_tokens=0,
         reg_tokens=0,
         num_global_targets=0,
+        use_rope=False,
         target_dim=None,
         use_sdpa=False,
-        use_rope=False,
         use_layer_scale=False,
         layer_scale_init_values=1e-5,
         **kwargs
     ):
         super().__init__()
         target_dim = target_dim or embed_dim
+        self.embed_dim = embed_dim
+        self.predictor_embed_dim = predictor_embed_dim
+        self.target_dim = target_dim
         self.predictor_embed = nn.Linear(embed_dim, predictor_embed_dim, bias=True)
         self.mask_token = nn.Parameter(torch.zeros(1, 1, predictor_embed_dim))
         self.num_global_targets = num_global_targets
@@ -60,23 +63,31 @@ class VisionTransformerPredictor(nn.Module):
             self.mask_tokens_global = nn.Parameter(torch.zeros(1, num_global_targets, predictor_embed_dim))
         else:
             self.mask_tokens_global = None
-        dpr = [x.item() for x in torch.linspace(0, drop_path_rate, depth)]  # stochastic depth decay rule
+        # --
+        if isinstance(grid_size, int):
+            grid_size = (grid_size, grid_size)
+        self.grid_size = grid_size
+        self.num_patches = num_patches = grid_size[0] * grid_size[1]
         # --
         # Position embedding
-        self.num_patches = num_patches
+        self.num_heads = num_heads
         self.use_rope = use_rope
         if self.use_rope:
             self.predictor_pos_embed = None
+            self.predictor_rope_embed = nn.Parameter(self._init_rope_embed(), requires_grad=False)
+            # predictor_rope_embed shaped (2, 1, h, num_patches, predictor_embed_dim // 2)
+            # where h = num_heads or 1 depending on rope method
         else:
             self.predictor_pos_embed = nn.Parameter(torch.zeros(1, num_patches, predictor_embed_dim), requires_grad=False)
+            self.predictor_rope_embed = None
         # --
+        dpr = [x.item() for x in torch.linspace(0, drop_path_rate, depth)]  # stochastic depth decay rule
         self.use_layer_scale = use_layer_scale
         self.predictor_blocks = nn.ModuleList([
             Block(
                 dim=predictor_embed_dim, num_heads=num_heads, mlp_ratio=mlp_ratio, qkv_bias=qkv_bias, qk_scale=qk_scale,
                 drop=drop_rate, attn_drop=attn_drop_rate, drop_path=dpr[i], norm_layer=norm_layer, use_sdpa=use_sdpa,
-                grid_size=int(num_patches**.5),
-                use_rope=use_rope, use_layer_scale=use_layer_scale, layer_scale_init_values=layer_scale_init_values,
+                use_layer_scale=use_layer_scale, layer_scale_init_values=layer_scale_init_values,
             )
             for i in range(depth)])
         self.predictor_norm = norm_layer(predictor_embed_dim)
@@ -105,9 +116,20 @@ class VisionTransformerPredictor(nn.Module):
 
     def _init_pos_embed(self, pos_embed):
         embed_dim = pos_embed.size(-1)
-        grid_size = int(self.num_patches**.5)  # TODO: update; currently assumes square input
+        grid_size = self.grid_size[0]  # TODO: update; currently assumes square input
         sincos = get_2d_sincos_pos_embed(embed_dim, grid_size, cls_token=False)
         pos_embed.copy_(torch.from_numpy(sincos).float().unsqueeze(0))
+
+    def _init_rope_embed(self):
+        emb_sin, emb_cos = make_rope_embed(
+            dim=self.predictor_embed_dim,
+            num_heads=self.num_heads,
+            method=self.use_rope,
+            grid_size=self.grid_size,
+            T=1,
+        )
+        rope_embed = torch.stack([emb_sin, emb_cos], dim=0).unsqueeze(1)
+        return rope_embed
 
     def fix_init_weight(self):
         def rescale(param, layer_id):
@@ -157,7 +179,7 @@ class VisionTransformerPredictor(nn.Module):
             x = x[:, num_prefix_tokens:, :]
 
         # -- add positional embedding to context tokens
-        if not self.use_rope:
+        if self.predictor_pos_embed is not None:
             x_pos_embed = self.predictor_pos_embed.expand(B, -1, -1)
             x += apply_masks(x_pos_embed, masks_x)
 
@@ -166,7 +188,7 @@ class VisionTransformerPredictor(nn.Module):
         # Make target tokens
         pred_tokens = self.mask_token.repeat(B * num_enc_masks * num_pred_masks, len(masks_y[0][0]), 1)
         # -- add pos embed
-        if not self.use_rope:
+        if self.predictor_pos_embed is not None:
             pos_embs = self.predictor_pos_embed.expand(B, -1, -1)
             pos_embs = apply_masks(pos_embs, masks_y)
             pos_embs = repeat_interleave_batch(pos_embs, B, repeat=num_enc_masks)
@@ -177,8 +199,8 @@ class VisionTransformerPredictor(nn.Module):
         x = torch.cat([x, pred_tokens], dim=1)
 
         # -- re-order tokens back into their HW positions within the image
-        masks = None
-        if self.use_rope:
+        rope_embed = self.predictor_rope_embed
+        if rope_embed is not None:
             # Positions of context & target tokens
             _mx = torch.cat(masks_x, dim=0)
             _my = torch.cat(masks_y, dim=0)
@@ -186,6 +208,14 @@ class VisionTransformerPredictor(nn.Module):
             _my = repeat_interleave_batch(_my, B, repeat=num_enc_masks)
             masks = torch.cat([_mx, _my], dim=1)
             assert masks.shape == x.shape[:2]
+            # expand shapes to (2, B*nE*nP, num_heads, num_tokens, dim//2)
+            masks = masks.reshape(1, masks.shape[0], 1, masks.shape[1], 1)
+            masks = masks.expand(2, -1, self.predictor_rope_embed.size(2), -1, self.predictor_rope_embed.size(-1))
+            rope_embed = torch.gather(
+                self.predictor_rope_embed.expand(-1, x.shape[0], -1, -1, -1),
+                dim=-2,
+                index=masks
+            )
 
         # Prepend any special, global tokens
         to_cat = []
@@ -205,7 +235,7 @@ class VisionTransformerPredictor(nn.Module):
 
         # -- fwd prop
         for blk in self.predictor_blocks:
-            x = blk(x, mask=masks, attn_mask=None, num_prefix_tokens=tot_prefix_tokens)
+            x = blk(x, num_prefix_tokens=tot_prefix_tokens, rope_emb=rope_embed)
 
         # -- remove prefix tokens
         if self.num_reg_tokens + num_prefix_tokens > 0:
@@ -240,9 +270,8 @@ class VisionTransformer(nn.Module):
         init_std=0.02,
         cls_tokens=0,
         reg_tokens=0,
-        use_sdpa=False,
         use_rope=False,
-        handle_nonsquare_inputs=True,
+        use_sdpa=False,
         use_layer_scale=False,
         layer_scale_init_values=1e-5,
         **kwargs
@@ -255,6 +284,7 @@ class VisionTransformer(nn.Module):
             img_size = (img_size, img_size)
         self.img_height, self.img_width = img_size
         self.patch_size = patch_size
+        self.grid_size = (self.img_height // self.patch_size, self.img_width // self.patch_size)
 
         self.patch_embed = PatchEmbed(
             img_size=img_size[0],
@@ -265,11 +295,14 @@ class VisionTransformer(nn.Module):
         # --
         # Position embedding
         self.use_rope = use_rope
-        self.handle_nonsquare_inputs = handle_nonsquare_inputs
         if self.use_rope:
             self.pos_embed = None
+            self.rope_embed = nn.Parameter(self._init_rope_embed(), requires_grad=False)
+            # rope_embed shaped (2, 1, h, num_patches, predictor_embed_dim // 2)
+            # where h = num_heads or 1 depending on rope method
         else:
             self.pos_embed = nn.Parameter(torch.zeros(1, num_patches, embed_dim), requires_grad=False)
+            self.rope_embed = None
         # --
         dpr = [x.item() for x in torch.linspace(0, drop_path_rate, depth)]  # stochastic depth decay rule
         self.use_layer_scale = use_layer_scale
@@ -277,8 +310,7 @@ class VisionTransformer(nn.Module):
             Block(
                 dim=embed_dim, num_heads=num_heads, mlp_ratio=mlp_ratio, qkv_bias=qkv_bias, qk_scale=qk_scale,
                 drop=drop_rate, attn_drop=attn_drop_rate, drop_path=dpr[i], norm_layer=norm_layer, use_sdpa=use_sdpa,
-                grid_size=img_size[0] // patch_size,
-                use_rope=use_rope, use_layer_scale=use_layer_scale, layer_scale_init_values=layer_scale_init_values,
+                use_layer_scale=use_layer_scale, layer_scale_init_values=layer_scale_init_values,
             )
             for i in range(depth)])
         self.norm = norm_layer(embed_dim)
@@ -308,9 +340,20 @@ class VisionTransformer(nn.Module):
 
     def _init_pos_embed(self, pos_embed):
         embed_dim = pos_embed.size(-1)
-        grid_size = self.img_height // self.patch_size  # TODO: update; currently assumes square input
+        grid_size = self.grid_size[0]  # TODO: update; currently assumes square input
         sincos = get_2d_sincos_pos_embed(embed_dim, grid_size, cls_token=False)
         pos_embed.copy_(torch.from_numpy(sincos).float().unsqueeze(0))
+
+    def _init_rope_embed(self):
+        emb_sin, emb_cos = make_rope_embed(
+            dim=self.embed_dim,
+            num_heads=self.num_heads,
+            method=self.use_rope,
+            grid_size=self.grid_size,
+            T=1,
+        )
+        rope_embed = torch.stack([emb_sin, emb_cos], dim=0).unsqueeze(1)
+        return rope_embed
 
     def fix_init_weight(self):
         def rescale(param, layer_id):
@@ -374,18 +417,24 @@ class VisionTransformer(nn.Module):
         if masks is not None and not isinstance(masks, list):
             masks = [masks]
 
-        _, _, H, W = x.shape
-        T = 1
-        H_patches = H // self.patch_size
-        W_patches = W // self.patch_size
-        if not self.handle_nonsquare_inputs:
-            T = H_patches = W_patches = None
-
         # -- patchify x
         x = self.patch_embed(x)
         B, N, D = x.shape
 
-        if not self.use_rope:
+        rope_embed = self.rope_embed
+        if rope_embed is not None and masks is not None:
+            # rope_embed is shaped (2, 1, h, num_patches, dim//2)
+            # masks is list of tensors shaped (B, N)
+            rope_masks = [
+                m.reshape(1, m.size(0), 1, m.size(1)).expand(2, -1, rope_embed.size(2), -1)
+                for m in masks
+            ]
+            rope_embed = rope_embed.expand(-1, B, -1, -1, -1)
+            # rope_embed is shaped (2, B, h, num_patches, dim//2)
+            # rope_masks is list of tensors shaped (2, B, h, N)
+            rope_embed = apply_masks(rope_embed, rope_masks)
+
+        if self.pos_embed is not None:
             # -- add positional embedding to x
             pos_embed = self.interpolate_pos_encoding(x, self.pos_embed)
             x += pos_embed
@@ -411,7 +460,7 @@ class VisionTransformer(nn.Module):
             if not requested.difference(reps.keys()):
                 return reps
             x, hidden = blk(
-                x, mask=masks, attn_mask=None, return_intermediaries=True, T=T, H_patches=H_patches, W_patches=W_patches
+                x, return_intermediaries=True, num_prefix_tokens=self.num_prefix_tokens, rope_emb=rope_embed
             )
             for k, v in hidden.items():
                 reps[f"block{i}.{k}"] = v

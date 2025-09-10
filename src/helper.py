@@ -80,8 +80,8 @@ def init_model(
     target_names=None,
     num_global_targets=0,
     zero_init_mask_tokens=False,
-    use_sdpa=False,
     use_rope=False,
+    use_sdpa=False,
     use_layer_scale=False,
     layer_scale_init_values=1e-5,
 ):
@@ -91,8 +91,8 @@ def init_model(
         patch_size=patch_size,
         cls_tokens=cls_tokens,
         reg_tokens=reg_tokens,
-        use_sdpa=use_sdpa,
         use_rope=use_rope,
+        use_sdpa=use_sdpa,
         use_layer_scale=use_layer_scale,
         layer_scale_init_values=layer_scale_init_values,
     )
@@ -109,7 +109,7 @@ def init_model(
                 target_dim += encoder.embed_dim
 
     predictor = vit.__dict__['vit_predictor'](
-        num_patches=encoder.patch_embed.num_patches,
+        grid_size=encoder.grid_size,
         embed_dim=encoder.embed_dim,
         predictor_embed_dim=pred_emb_dim,
         depth=pred_depth,
@@ -119,8 +119,8 @@ def init_model(
         reg_tokens=pred_reg_tokens,
         num_global_targets=num_global_targets,
         target_dim=target_dim,
-        use_sdpa=use_sdpa,
         use_rope=use_rope,
+        use_sdpa=use_sdpa,
         use_layer_scale=use_layer_scale,
         layer_scale_init_values=layer_scale_init_values,
     )
