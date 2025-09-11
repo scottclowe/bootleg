@@ -45,6 +45,7 @@ class VisionTransformerPredictor(nn.Module):
         reg_tokens=0,
         num_global_targets=0,
         use_rope=False,
+        learnable_pos_emb=False,
         target_dim=None,
         use_sdpa=False,
         use_layer_scale=False,
@@ -74,11 +75,13 @@ class VisionTransformerPredictor(nn.Module):
         self.use_rope = use_rope
         if self.use_rope:
             self.predictor_pos_embed = None
-            self.predictor_rope_embed = nn.Parameter(self._init_rope_embed(), requires_grad=False)
+            self.predictor_rope_embed = nn.Parameter(self._init_rope_embed(), requires_grad=learnable_pos_emb)
             # predictor_rope_embed shaped (2, 1, h, num_patches, predictor_embed_dim // 2)
             # where h = num_heads or 1 depending on rope method
         else:
-            self.predictor_pos_embed = nn.Parameter(torch.zeros(1, num_patches, predictor_embed_dim), requires_grad=False)
+            self.predictor_pos_embed = nn.Parameter(
+                torch.zeros(1, num_patches, predictor_embed_dim), requires_grad=learnable_pos_emb
+            )
             self.predictor_rope_embed = None
         # --
         dpr = [x.item() for x in torch.linspace(0, drop_path_rate, depth)]  # stochastic depth decay rule
@@ -271,6 +274,7 @@ class VisionTransformer(nn.Module):
         cls_tokens=0,
         reg_tokens=0,
         use_rope=False,
+        learnable_pos_emb=False,
         use_sdpa=False,
         use_layer_scale=False,
         layer_scale_init_values=1e-5,
@@ -297,11 +301,11 @@ class VisionTransformer(nn.Module):
         self.use_rope = use_rope
         if self.use_rope:
             self.pos_embed = None
-            self.rope_embed = nn.Parameter(self._init_rope_embed(), requires_grad=False)
+            self.rope_embed = nn.Parameter(self._init_rope_embed(), requires_grad=learnable_pos_emb)
             # rope_embed shaped (2, 1, h, num_patches, predictor_embed_dim // 2)
             # where h = num_heads or 1 depending on rope method
         else:
-            self.pos_embed = nn.Parameter(torch.zeros(1, num_patches, embed_dim), requires_grad=False)
+            self.pos_embed = nn.Parameter(torch.zeros(1, num_patches, embed_dim), requires_grad=learnable_pos_emb)
             self.rope_embed = None
         # --
         dpr = [x.item() for x in torch.linspace(0, drop_path_rate, depth)]  # stochastic depth decay rule

@@ -86,6 +86,7 @@ def main(args, resume_preempt=False, timeout=None):
     pred_attn_heads = args['meta'].get('pred_attn_heads', None)
     zero_init_mask_tokens = args['meta']['zero_init_mask_tokens'] = args['meta'].get('zero_init_mask_tokens', False)
     use_rope = args['meta']['use_rope'] = args['meta'].get('use_rope', False)
+    learnable_pos_emb = args['meta']['learnable_pos_emb'] = args['meta'].get('learnable_pos_emb', False)
     use_layer_scale = args['meta']['use_layer_scale'] = args['meta'].get('use_layer_scale', False)
     layer_scale_init_values = args['meta']['layer_scale_init_values'] = args['meta'].get('layer_scale_init_values', 1e-5)
     cls_tokens = args['meta']['cls_tokens'] = args['meta'].get('cls_tokens', 0)
@@ -236,6 +237,7 @@ def main(args, resume_preempt=False, timeout=None):
         num_global_targets=num_global_targets,
         zero_init_mask_tokens=zero_init_mask_tokens,
         use_rope=use_rope,
+        learnable_pos_emb=learnable_pos_emb,
         use_sdpa=use_sdpa,
         use_layer_scale=use_layer_scale,
         layer_scale_init_values=layer_scale_init_values,
