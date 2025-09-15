@@ -36,6 +36,7 @@ mask:
   - 0.2
   fix_size_bug: false
   fix_place_bug: false
+  decorrelate_rng: false
 meta:
   copy_data: false
   load_checkpoint: false

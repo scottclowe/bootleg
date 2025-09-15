@@ -37,6 +37,7 @@ class MaskCollator(object):
         rank=None,  # Global ordinal of this GPU
         fix_size_bug=True,
         fix_place_bug=True,
+        decorrelate_rng=True,
         seed=0,
     ):
         super(MaskCollator, self).__init__()
@@ -72,6 +73,7 @@ class MaskCollator(object):
         self._itr_counter = Value('i', -1)  # collator is shared across worker processes
         self.fix_size_bug = fix_size_bug  # whether to correct the bug in block size sampling
         self.fix_place_bug = fix_place_bug  # whether to correct the bug in block placement sampling
+        self.decorrelate_rng = decorrelate_rng  # whether to decorrelate rng b/w block size and placement sampling
 
         self.occurrence_rates_enc = torch.zeros(self.height * self.width, dtype=torch.int32)
         self.occurrence_rates_pred = torch.zeros(self.height * self.width, dtype=torch.int32)
@@ -85,12 +87,14 @@ class MaskCollator(object):
         return v
 
     def _sample_block_size(self, generator, scale, aspect_ratio_scale):
-        _rand = torch.rand(1, generator=generator).item()
         # -- Sample block scale
+        _rand = torch.rand(1, generator=generator).item()
         min_s, max_s = scale
         mask_scale = min_s + _rand * (max_s - min_s)
         max_keep = int(self.height * self.width * mask_scale)
         # -- Sample block aspect-ratio
+        if self.decorrelate_rng:
+            _rand = torch.rand(1, generator=generator).item()
         min_ar, max_ar = aspect_ratio_scale
         aspect_ratio = min_ar + _rand * (max_ar - min_ar)
         # -- Compute block height and width (given scale and aspect-ratio)

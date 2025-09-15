@@ -144,6 +144,7 @@ def main(args, resume_preempt=False, timeout=None):
         alternating_orientation = args['mask']['alternating_orientation'] = args['mask'].get('alternating_orientation', False)  # whether to alternate orientation of target blocks
         debias_truncation_enc = args['mask']['debias_truncation_enc'] = args['mask'].get('debias_truncation_enc', 0)  # shuffle encoder masks before truncating
         debias_truncation_pred = args['mask']['debias_truncation_pred'] = args['mask'].get('debias_truncation_pred', 0)  # shuffle predictor masks before truncating
+        decorrelate_rng = args["mask"]["decorrelate_rng"] = args["mask"].get("decorrelate_rng", True)
     else:
         mask_ratio = args['mask']['mask_out_ratio']  # ratio of patches to mask out in random masking
     # --
@@ -273,6 +274,7 @@ def main(args, resume_preempt=False, timeout=None):
             allow_overlap=allow_overlap,
             fix_size_bug=fix_size_bug,
             fix_place_bug=fix_place_bug,
+            decorrelate_rng=decorrelate_rng,
             alternating_orientation=alternating_orientation,
             debias_truncation_enc=debias_truncation_enc,
             debias_truncation_pred=debias_truncation_pred,
