@@ -33,6 +33,7 @@ mask:
   fix_size_bug: false
   fix_place_bug: false
   decorrelate_rng: false
+  log_uniform_aspect_ratio: false
 meta:
   copy_data: false
   load_checkpoint: false

@@ -31,6 +31,7 @@ class MaskCollator(object):
         min_keep=4,
         allow_overlap=False,
         alternating_orientation=False,
+        log_uniform_aspect_ratio=False,
         debias_truncation_enc=0,
         debias_truncation_pred=0,
         world_size=None,  # Number of GPUs
@@ -54,6 +55,7 @@ class MaskCollator(object):
         self.min_keep = min_keep  # minimum number of patches to keep
         self.allow_overlap = allow_overlap  # whether to allow overlap b/w enc and pred masks
         self.alternating_orientation = alternating_orientation  # whether orientation of masks should alternate
+        self.log_uniform_aspect_ratio = log_uniform_aspect_ratio  # whether to sample aspect-ratio log-uniformly
         self.debias_truncation_enc = debias_truncation_enc  # shuffle masks before truncating
         self.debias_truncation_pred = debias_truncation_pred  # shuffle masks before truncating
         if world_size is None:
@@ -96,7 +98,10 @@ class MaskCollator(object):
         if self.decorrelate_rng:
             _rand = torch.rand(1, generator=generator).item()
         min_ar, max_ar = aspect_ratio_scale
-        aspect_ratio = min_ar + _rand * (max_ar - min_ar)
+        if self.log_uniform_aspect_ratio:
+            aspect_ratio = math.exp(math.log(min_ar) + _rand * (math.log(max_ar) - math.log(min_ar)))
+        else:
+            aspect_ratio = min_ar + _rand * (max_ar - min_ar)
         # -- Compute block height and width (given scale and aspect-ratio)
         h = int(round(math.sqrt(max_keep * aspect_ratio)))
         w = int(round(math.sqrt(max_keep / aspect_ratio)))
