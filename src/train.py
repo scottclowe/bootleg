@@ -104,7 +104,7 @@ def main(args, resume_preempt=False, timeout=None):
         device = torch.device('cuda:0')
         torch.cuda.set_device(device)
     global_seed = args["meta"]["seed"] = args["meta"].get("seed", 0)
-    decorrelated_seeding = args["meta"]["seeding_decorrelated"] = args["meta"].get("seeding_decorrelated", True)
+    seeding_decorrelated = args["meta"]["seeding_decorrelated"] = args["meta"].get("seeding_decorrelated", True)
 
     # seed each GPU worker with the same seed, so we generate the same initial parameters (reseeded later)
     np.random.seed(global_seed)
@@ -255,7 +255,7 @@ def main(args, resume_preempt=False, timeout=None):
                 layer.mlp.fc2.weight.data.zero_()
 
     # -- seed each GPU worker with a different seed, to remove correlated randomness
-    seed_offset = rank if decorrelated_seeding else 0
+    seed_offset = rank if seeding_decorrelated else 0
     np.random.seed(global_seed + seed_offset)
     torch.manual_seed(global_seed + seed_offset)
 
