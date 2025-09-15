@@ -38,6 +38,7 @@ mask:
   fix_place_bug: false
   decorrelate_rng: false
   log_uniform_aspect_ratio: false
+  truncation_method: last
 meta:
   copy_data: false
   load_checkpoint: false

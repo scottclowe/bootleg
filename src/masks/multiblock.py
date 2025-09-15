@@ -17,6 +17,193 @@ import torch.distributed as dist
 logger = getLogger()
 
 
+def determine_furthest_side(mask_indices, shape=(14, 14), complement=False, sides="tblr", generator=None):
+    """
+    Determine the side (top, bottom, left, right) furthest from any (un)masked token.
+
+    Given a set of mask indices in a grid of given shape, determine which side
+    (top, bottom, left, right) is furthest from any (un)masked token.
+
+    Parameters
+    ----------
+    mask_indices : torch.Tensor
+        A 1D tensor containing the indices of the tokens in the mask.
+    shape : tuple of int
+        The shape of the grid (H, W).
+    complement : bool
+        If True, find the side furthest from the tokens not included in ``mask_indices``
+        instead of the side furthest from ones which are in ``mask_indices``.
+    sides : str
+        A string containing the possible sides to select from. Defaults to "tblr" (top,
+        bottom, left, right).
+    generator : torch.Generator
+        A random number generator used to yield a random side among joint furthest
+        sides in the event of a tie.
+
+    Returns
+    -------
+    str
+        A character representing the furthest side: 't', 'b', 'l', or 'r'.
+    """
+    M = torch.zeros(shape, dtype=bool)
+    M.view(-1)[mask_indices] = True
+    if complement:
+        M = ~M
+
+    side_dist_map = {}
+
+    # Find the distance of top and bottom from their nearest tokens in the mask
+    row_pres = M.any(dim=-1)
+    row_tot = row_pres.cumsum(dim=-1)
+
+    if row_pres[0] != 0:
+        side_dist_map["t"] = 0
+    else:
+        side_dist_map["t"] = (row_tot == 0).sum()
+    if row_pres[-1] != 0:
+        side_dist_map["b"] = 0
+    else:
+        side_dist_map["b"] = (row_tot == row_tot[-1]).sum() - 1
+
+    # Find the distance of left and right from their nearest tokens in the mask
+    col_pres = M.any(dim=0)
+    col_tot = col_pres.cumsum(dim=-1)
+
+    if col_pres[0] != 0:
+        side_dist_map["l"] = 0
+    else:
+        side_dist_map["l"] = (col_tot == 0).sum()
+    if col_pres[-1] != 0:
+        side_dist_map["r"] = 0
+    else:
+        side_dist_map["r"] = (col_tot == col_tot[-1]).sum() - 1
+
+    # Select the furthest side, with random ordering to break ties
+    side_dist = torch.tensor([side_dist_map[s] for s in sides])
+    order = torch.randperm(len(side_dist), generator=generator)
+    furthest_side = sides[order[torch.argmax(side_dist[order])]]
+    return furthest_side
+
+
+def truncate_mask_from_side(
+    mask,
+    target_len,
+    shape=(14, 14),
+    side_selector="random",
+    token_selector="randomuniform",
+    sides="tblr",
+    generator=None,
+):
+    """
+    Truncate a mask to a target length by removing tokens from one side of the mask.
+
+    Parameters
+    ----------
+    mask : torch.Tensor
+        A 1D tensor containing the indices of the tokens in the mask.
+
+    target_len : int
+        The desired length of the mask after truncation.
+
+    shape : tuple of int
+        The shape of the grid (H, W).
+
+    side_selector : str
+        The method for selecting the side from which to remove tokens. Options are:
+
+        - "random": Select a side uniformly at random.
+        - "furthest": Select the side furthest from any token in the mask.
+
+    token_selector : str
+        The method for selecting tokens to remove from the chosen side. Options are:
+
+        - "overallfirstlast": Remove tokens starting from the overall first or last token
+          in matrix (only supported for top and bottom sides).
+        - "randomuniform": Remove tokens uniformly at random from the row/column.
+        - "randomflip": Randomly remove tokens from left-to-right or right-to-left.
+        - "furthest": Remove tokens starting from the furthest from the center and working inwards.
+
+    sides : str
+        A string containing the possible sides to select from. Defaults to "tblr" (top,
+        bottom, left, right).
+
+    generator : torch.Generator
+        A random number generator used for stochastic selection.
+
+    Returns
+    -------
+    torch.Tensor
+        A 1D tensor containing the indices of the tokens in the truncated mask.
+    """
+    H, W = shape
+    full_idx = torch.arange(H * W).reshape(shape)
+
+    if side_selector == "random":
+        side = sides[torch.randint(len(sides), (), generator=generator)]
+    elif side_selector == "furthest":
+        side = determine_furthest_side(mask, shape=shape, complement=True, sides=sides, generator=generator)
+    else:
+        raise ValueError(f"Unrecognized side_selector: {side_selector}")
+
+    if len(mask) < target_len:
+        raise NotImplementedError("Growing masks is not supported, only trimming them")
+
+    for i in range(W if side in "lr" else H):
+        if side == "t":
+            row = full_idx[i]
+        elif side == "b":
+            row = full_idx[H - 1 - i]
+        elif side == "l":
+            row = full_idx[:, i]
+        elif side == "r":
+            row = full_idx[:, W - 1 - i]
+        else:
+            raise ValueError(f"Unrecognized side: {side}")
+
+        target_remove = len(mask) - target_len
+
+        if target_remove < len(row):
+            # Remove only part of this row
+            if token_selector == "overallfirstlast":
+                if side == "t":
+                    pass
+                elif side == "b":
+                    row = row.flip(0)
+                else:
+                    raise NotImplementedError("overallfirstlast order only supported for top and bottom sides")
+            elif token_selector == "randomuniform":
+                # Select tokens with a uniform probability across the row
+                row = row[torch.randperm(len(row), generator=generator)]
+            elif token_selector == "randomflip":
+                # Randomly remove from left-to-right or right-to-left
+                if torch.rand((), generator=generator) > 0.5:
+                    row = row.flip(0)
+            elif token_selector == "furthest":
+                # -- Select furthest tokens first and work inwards
+                a = row[:(len(row) + 1) // 2]
+                b = row.flip(0)[:(len(row) + 1) // 2]
+                row = torch.stack((a, b), dim=-1)
+                if torch.rand((), generator=generator) > 0.5:
+                    row = row.flip(-1)
+                row = row.flatten()
+            else:
+                raise ValueError(f"Unrecognized token_selector: {token_selector}")
+            # Find which of these are present in the mask
+            pres = torch.isin(row, mask)
+            tally = torch.cumsum(pres, 0)
+            if tally[-1] > target_remove:
+                n_remove = torch.where(tally > target_remove)[0][0]
+                row = row[:n_remove]
+                pres = pres[:n_remove]
+            row = row[pres]
+        # Remove elements from the mask
+        mask = mask[~torch.isin(mask, row)]
+        if len(mask) <= target_len:
+            break
+
+    return mask
+
+
 class MaskCollator(object):
 
     def __init__(
@@ -32,8 +219,7 @@ class MaskCollator(object):
         allow_overlap=False,
         alternating_orientation=False,
         log_uniform_aspect_ratio=False,
-        debias_truncation_enc=0,
-        debias_truncation_pred=0,
+        truncation_method="last",
         world_size=None,  # Number of GPUs
         rank=None,  # Global ordinal of this GPU
         fix_size_bug=True,
@@ -56,8 +242,7 @@ class MaskCollator(object):
         self.allow_overlap = allow_overlap  # whether to allow overlap b/w enc and pred masks
         self.alternating_orientation = alternating_orientation  # whether orientation of masks should alternate
         self.log_uniform_aspect_ratio = log_uniform_aspect_ratio  # whether to sample aspect-ratio log-uniformly
-        self.debias_truncation_enc = debias_truncation_enc  # shuffle masks before truncating
-        self.debias_truncation_pred = debias_truncation_pred  # shuffle masks before truncating
+        self.truncation_method = truncation_method  # method to use when truncating masks to make them equal length
         if world_size is None:
             if not dist.is_available():
                 raise RuntimeError("Requires distributed package to be available")
@@ -153,7 +338,7 @@ class MaskCollator(object):
         # --
         return mask, mask_complement
 
-    def subsample_mask(self, options, num_samples, mtype='enc', generator=None):
+    def _subsample_mask_autoweighted(self, options, num_samples, mtype='enc', generator=None):
         # -- Get occurrence rates to use for sampling weights
         if mtype == 'enc':
             occurrence_rates = self.occurrence_rates_enc
@@ -174,6 +359,76 @@ class MaskCollator(object):
         # -- Update occurrence rates
         occurrence_rates[selected] += 1
         return selected
+
+    def truncate_mask(self, mask_indices, num_keep, method=None, mtype="enc", generator=None):
+        if method is None:
+            method = self.truncation_method
+
+        shape = (self.height, self.width)
+        is_sorted = False
+
+        if method == "last":
+            # Original I-JEPA truncation method.
+            # This is very simple, but introduces a bias towards removing patches
+            # from the bottom row(s) of the image.
+            mask_indices = mask_indices[:num_keep]
+            is_sorted = True
+
+        elif method == "firstlast":
+            # Remove tokens starting from the overall first or last token in matrix
+            # This is better than "last" since it removes removes from the top-left
+            # corner half the time and the bottom-right the other half.
+            mask_indices = truncate_mask_from_side(
+                mask_indices,
+                num_keep,
+                shape=shape,
+                side_selector="random",
+                token_selector="overallfirstlast",
+                sides="tb",
+                generator=generator,
+            )
+            is_sorted = True
+
+        elif method.startswith("side-"):
+            # Progressively remove tokens from one side
+            # The side can be selected randomly or as the furthest from any token in the mask.
+            # Tokens on the selected side can be removed in various orders.
+            parts = method.split("-")
+            side_selector = parts[1]
+            token_selector = parts[2]
+            sides = parts[3] if len(parts) > 3 else "tblr"
+            if side_selector not in ["random", "furthest"]:
+                raise ValueError(f"Unrecognized side_selector: {side_selector}")
+            if token_selector in {"uniform", "flip"}:
+                token_selector = "random" + token_selector
+            if token_selector not in ["randomuniform", "randomflip", "furthest"]:
+                raise ValueError(f"Unrecognized token_selector: {token_selector}")
+            mask_indices = truncate_mask_from_side(
+                mask_indices,
+                num_keep,
+                shape=shape,
+                side_selector=side_selector,
+                token_selector=token_selector,
+                sides=sides,
+                generator=generator,
+            )
+
+        elif method == "global-uniform":
+            mask_indices = mask_indices[torch.randperm(len(mask_indices), generator=generator)[:num_keep]]
+
+        elif method == "global-autoweighted":
+            # Select random samples, weighted to balance out against previous occurrence rates
+            mask_indices = self._subsample_mask_autoweighted(
+                mask_indices, num_samples=num_keep, mtype=mtype, generator=generator
+            )
+
+        else:
+            raise ValueError(f"Unrecognized truncation method: {method}")
+
+        # Ensure mask is sorted (shouldn't make an impact if it isn't, but just in case)
+        if not is_sorted:
+            mask_indices = torch.sort(mask_indices).values
+        return mask_indices
 
     def __call__(self, batch):
         '''
@@ -236,52 +491,18 @@ class MaskCollator(object):
                     e_size = (w, h)
             collated_masks_enc.append(masks_e)
 
-        if self.debias_truncation_pred == 3:
-            # Select random samples, weighted based on occurrence rates
-            collated_masks_pred = [
-                [self.subsample_mask(cm, mtype='pred', num_samples=min_keep_pred, generator=g) for cm in cm_list]
-                for cm_list in collated_masks_pred
-            ]
-        elif self.debias_truncation_pred >= 2:
-            # Shuffle masks before truncating, so we will drop random tokens within the mask
-            collated_masks_pred = [
-                [cm[torch.randperm(len(cm), generator=g)] for cm in cm_list]
-                for cm_list in collated_masks_pred
-            ]
-        elif self.debias_truncation_pred > 0:
-            # Reflect masks before truncating, so we will drop a contiguous region from either the start or end
-            collated_masks_pred = [
-                [cm.flip(0) if torch.rand(1, generator=g) > 0.5 else cm for cm in cm_list]
-                for cm_list in collated_masks_pred
-            ]
-        collated_masks_pred = [[cm[:min_keep_pred] for cm in cm_list] for cm_list in collated_masks_pred]
-        if self.debias_truncation_pred > 0:
-            # Sort mask indices (shouldn't make an impact, but just in case)
-            collated_masks_pred = [[cm.sort().values for cm in cm_list] for cm_list in collated_masks_pred]
+        # Truncate masks to make them equal length
+        # -- predictor (targets)
+        collated_masks_pred = [
+            [self.truncate_mask(cm, min_keep_pred, mtype="pred", generator=g) for cm in cm_list]
+            for cm_list in collated_masks_pred
+        ]
         collated_masks_pred = torch.utils.data.default_collate(collated_masks_pred)
-        # --
-        if self.debias_truncation_enc == 3:
-            # Select random samples, weighted based on occurrence rates
-            collated_masks_enc = [
-                [self.subsample_mask(cm, mtype='enc', num_samples=min_keep_enc, generator=g) for cm in cm_list]
-                for cm_list in collated_masks_enc
-            ]
-        elif self.debias_truncation_enc >= 2:
-            # Shuffle masks before truncating, so we will drop random tokens within the mask
-            collated_masks_enc = [
-                [cm[torch.randperm(len(cm), generator=g)] for cm in cm_list]
-                for cm_list in collated_masks_enc
-            ]
-        elif self.debias_truncation_enc > 0:
-            # Reflect masks before truncating, so we will drop a contiguous region from either the start or end
-            collated_masks_enc = [
-                [cm.flip(0) if torch.rand(1, generator=g) > 0.5 else cm for cm in cm_list]
-                for cm_list in collated_masks_enc
-            ]
-        collated_masks_enc = [[cm[:min_keep_enc] for cm in cm_list] for cm_list in collated_masks_enc]
-        if self.debias_truncation_enc > 0:
-            # Sort mask indices (shouldn't make an impact, but just in case)
-            collated_masks_enc = [[cm.sort().values for cm in cm_list] for cm_list in collated_masks_enc]
+        # -- encoder (visible)
+        collated_masks_enc = [
+            [self.truncate_mask(cm, min_keep_enc, mtype="enc", generator=g) for cm in cm_list]
+            for cm_list in collated_masks_enc
+        ]
         collated_masks_enc = torch.utils.data.default_collate(collated_masks_enc)
 
         return collated_batch, collated_masks_enc, collated_masks_pred

@@ -28,8 +28,7 @@ mask:
   fix_size_bug: true
   fix_place_bug: true
   alternating_orientation: true
-  debias_truncation_enc: 1
-  debias_truncation_pred: 1
+  truncation_method: firstlast
 meta:
   seed: 130000
   seeding_decorrelated: true

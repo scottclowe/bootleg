@@ -34,8 +34,7 @@ mask:
   fix_size_bug: false
   fix_place_bug: false
   alternating_orientation: false
-  debias_truncation_enc: 0
-  debias_truncation_pred: 0
+  truncation_method: last
 meta:
   seed: 20000
   copy_data: false

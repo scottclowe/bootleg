@@ -143,8 +143,7 @@ def main(args, resume_preempt=False, timeout=None):
         fix_place_bug = args['mask']['fix_place_bug'] = args['mask'].get('fix_place_bug', True)  # correct bug where masks can't be placed on bottom row or right column
         alternating_orientation = args['mask']['alternating_orientation'] = args['mask'].get('alternating_orientation', False)  # whether to alternate orientation of target blocks
         log_uniform_aspect_ratio = args['mask']['log_uniform_aspect_ratio'] = args['mask'].get('log_uniform_aspect_ratio', False)  # whether to sample aspect ratio from log-uniform distribution
-        debias_truncation_enc = args['mask']['debias_truncation_enc'] = args['mask'].get('debias_truncation_enc', 0)  # shuffle encoder masks before truncating
-        debias_truncation_pred = args['mask']['debias_truncation_pred'] = args['mask'].get('debias_truncation_pred', 0)  # shuffle predictor masks before truncating
+        truncation_method = args['mask']['truncation_method'] = args['mask'].get('truncation_method', 'last')  # method for truncating masks
         decorrelate_rng = args["mask"]["decorrelate_rng"] = args["mask"].get("decorrelate_rng", True)
     else:
         mask_ratio = args['mask']['mask_out_ratio']  # ratio of patches to mask out in random masking
@@ -278,8 +277,7 @@ def main(args, resume_preempt=False, timeout=None):
             decorrelate_rng=decorrelate_rng,
             alternating_orientation=alternating_orientation,
             log_uniform_aspect_ratio=log_uniform_aspect_ratio,
-            debias_truncation_enc=debias_truncation_enc,
-            debias_truncation_pred=debias_truncation_pred,
+            truncation_method=truncation_method,
             world_size=world_size,
             rank=seed_offset,
             seed=global_seed,
