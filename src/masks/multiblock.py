@@ -225,6 +225,7 @@ class MaskCollator(object):
         fix_size_bug=True,
         fix_place_bug=True,
         decorrelate_rng=True,
+        conditional_hw=False,
         seed=0,
     ):
         super(MaskCollator, self).__init__()
@@ -261,6 +262,7 @@ class MaskCollator(object):
         self.fix_size_bug = fix_size_bug  # whether to correct the bug in block size sampling
         self.fix_place_bug = fix_place_bug  # whether to correct the bug in block placement sampling
         self.decorrelate_rng = decorrelate_rng  # whether to decorrelate rng b/w block size and placement sampling
+        self.conditional_hw = conditional_hw  # whether to conditionally sample mask width given from height
 
         self.occurrence_rates_enc = torch.zeros(self.height * self.width, dtype=torch.int32)
         self.occurrence_rates_pred = torch.zeros(self.height * self.width, dtype=torch.int32)
@@ -288,8 +290,21 @@ class MaskCollator(object):
         else:
             aspect_ratio = min_ar + _rand * (max_ar - min_ar)
         # -- Compute block height and width (given scale and aspect-ratio)
-        h = int(round(math.sqrt(max_keep * aspect_ratio)))
-        w = int(round(math.sqrt(max_keep / aspect_ratio)))
+        if not self.conditional_hw:
+            h = int(round(math.sqrt(max_keep * aspect_ratio)))
+            w = int(round(math.sqrt(max_keep / aspect_ratio)))
+        elif torch.rand((), generator=generator) > 0.5:
+            h = int(round(math.sqrt(max_keep * aspect_ratio)))
+            h = min(h, self.height)
+            w = int(round(0.5 * ((max_keep / h) + (h / aspect_ratio))))
+            w = min(w, self.width)
+            h = int(round(0.5 * ((max_keep / w) + (w * aspect_ratio))))
+        else:
+            w = int(round(math.sqrt(max_keep / aspect_ratio)))
+            w = min(w, self.width)
+            h = int(round(0.5 * ((max_keep / w) + (w * aspect_ratio))))
+            h = min(h, self.height)
+            w = int(round(0.5 * ((max_keep / h) + (h / aspect_ratio))))
         if not self.fix_size_bug:
             while h >= self.height:
                 h -= 1

@@ -145,6 +145,7 @@ def main(args, resume_preempt=False, timeout=None):
         log_uniform_aspect_ratio = args['mask']['log_uniform_aspect_ratio'] = args['mask'].get('log_uniform_aspect_ratio', False)  # whether to sample aspect ratio from log-uniform distribution
         truncation_method = args['mask']['truncation_method'] = args['mask'].get('truncation_method', 'last')  # method for truncating masks
         decorrelate_rng = args["mask"]["decorrelate_rng"] = args["mask"].get("decorrelate_rng", True)
+        conditional_hw = args["mask"]["conditional_hw"] = args["mask"].get("conditional_hw", False)
     else:
         mask_ratio = args['mask']['mask_out_ratio']  # ratio of patches to mask out in random masking
     # --
@@ -275,6 +276,7 @@ def main(args, resume_preempt=False, timeout=None):
             fix_size_bug=fix_size_bug,
             fix_place_bug=fix_place_bug,
             decorrelate_rng=decorrelate_rng,
+            conditional_hw=conditional_hw,
             alternating_orientation=alternating_orientation,
             log_uniform_aspect_ratio=log_uniform_aspect_ratio,
             truncation_method=truncation_method,
