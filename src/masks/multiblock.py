@@ -5,6 +5,7 @@
 # LICENSE file in the root directory of this source tree.
 #
 
+import functools
 import math
 
 from multiprocessing import Value
@@ -201,6 +202,67 @@ def truncate_mask_from_side(
         if len(mask) <= target_len:
             break
 
+    return mask
+
+
+@functools.cache
+def compute_pairwise_distances(shape):
+    """
+    Compute pairwise L2 squared distances between all locations in a grid of given shape.
+
+    Parameters
+    ----------
+    shape : tuple of int
+        The shape of the grid (H, W).
+
+    Returns
+    -------
+    torch.Tensor
+        A tensor of shape (H*W, H*W) and dtype int64 containing the pairwise L2
+        squared distances.
+    """
+    H, W = shape
+    x_WW = torch.arange(W).reshape(W, 1) - torch.arange(W).reshape(1, W)
+    y_HH = torch.arange(H).reshape(H, 1) - torch.arange(H).reshape(1, H)
+    l2sq_HWHW = x_WW.reshape(1, W, 1, W) ** 2 + y_HH.reshape(H, 1, H, 1) ** 2
+    l2sq_NN = l2sq_HWHW.reshape(H*W, H*W)
+    return l2sq_NN
+
+
+def truncate_mask_furthest(mask, target_len, shape=(14, 14), generator=None):
+    """
+    Truncate a mask to a target length by removing tokens furthest from the mask's complement.
+
+    Parameters
+    ----------
+    mask : torch.Tensor
+        A 1D tensor containing the indices of the tokens in the mask.
+
+    target_len : int
+        The desired length of the mask after truncation.
+
+    shape : tuple of int
+        The shape of the grid (H, W).
+
+    generator : torch.Generator
+        A random number generator used for stochastic selection.
+
+    Returns
+    -------
+    torch.Tensor
+        A 1D tensor containing the indices of the tokens in the truncated mask.
+    """
+    # Compute pairwise L2 squared distances
+    l2sq_NN = compute_pairwise_distances(shape)
+    # Create complement mask
+    mask_c = torch.ones((len(l2sq_NN), ), dtype=bool)
+    mask_c[mask] = False
+    # Find minimum distance of each token in mask to any token in complement
+    min_l2sq = l2sq_NN[mask_c][:, mask].min(dim=0).values
+    # Keep the target_len tokens in mask that are closest to the mask's complement
+    # with ties broken at random
+    order = torch.randperm(len(mask), generator=generator)
+    mask = mask[order[torch.argsort(min_l2sq[order], descending=False)][:target_len]]
     return mask
 
 
@@ -435,6 +497,15 @@ class MaskCollator(object):
             # Select random samples, weighted to balance out against previous occurrence rates
             mask_indices = self._subsample_mask_autoweighted(
                 mask_indices, num_samples=num_keep, mtype=mtype, generator=generator
+            )
+
+        elif method == "global-furthest":
+            # Remove tokens furthest from the mask's complement
+            mask_indices = truncate_mask_furthest(
+                mask_indices,
+                num_keep,
+                shape=shape,
+                generator=generator,
             )
 
         else:
