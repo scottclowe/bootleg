@@ -42,12 +42,16 @@ class AttentivePooler(nn.Module):
                 num_heads=num_heads,
                 mlp_ratio=mlp_ratio,
                 qkv_bias=qkv_bias,
-                norm_layer=norm_layer)
+                norm_layer=norm_layer,
+                use_proj=False,
+            )
         else:
             self.cross_attention_block = CrossAttention(
                 dim=embed_dim,
                 num_heads=num_heads,
-                qkv_bias=qkv_bias)
+                qkv_bias=qkv_bias,
+                use_proj=False,
+            )
 
         self.blocks = None
         if depth > 1:

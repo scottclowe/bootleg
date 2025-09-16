@@ -385,36 +385,57 @@ class CrossAttention(nn.Module):
         self,
         dim,
         num_heads=12,
+        cross_dim=None,
         qkv_bias=False,
-        use_sdpa=True
+        qk_scale=None,
+        attn_drop=0.,
+        proj_drop=0.,
+        use_proj=True,
+        use_sdpa=True,
     ):
         super().__init__()
+        cross_dim = cross_dim or dim
+        self.dim = dim
+        self.cross_dim = cross_dim
         self.num_heads = num_heads
-        head_dim = dim // num_heads
-        self.scale = head_dim ** -0.5
-        self.q = nn.Linear(dim, dim, bias=qkv_bias)
-        self.kv = nn.Linear(dim, int(dim*2), bias=qkv_bias)
-        self.proj = nn.Linear(dim, dim)
+        self.head_dim = head_dim = dim // num_heads
+        self.scale = qk_scale or head_dim ** -0.5
+        self.wq = nn.Linear(dim, dim, bias=qkv_bias)
+        self.wkv = nn.Linear(cross_dim, dim * 2, bias=qkv_bias)
+        self.attn_drop_prob = attn_drop
+        self.attn_drop = nn.Dropout(attn_drop)
+        self.proj = nn.Linear(dim, dim) if use_proj else nn.Identity()
+        self.proj_drop = nn.Dropout(proj_drop)
         self.use_sdpa = use_sdpa
 
-    def forward(self, q, x):
-        B, n, C = q.shape
-        q = self.q(q).reshape(B, n, self.num_heads, C // self.num_heads).permute(0, 2, 1, 3)
+    def forward(self, q, k, attn_mask=None):
+        B, Nq, C = q.shape
+        Nk = k.shape[1]
+        q = self.wq(q).reshape(B, Nq, self.num_heads, self.head_dim).permute(0, 2, 1, 3)
+        kv = self.wkv(k).reshape(B, Nk, 2, self.num_heads, self.head_dim).permute(2, 0, 3, 1, 4)
+        k, v = kv[0], kv[1]  # (B, num_heads, Nk, D)
 
-        B, N, C = x.shape
-        kv = self.kv(x).reshape(B, N, 2, self.num_heads, C // self.num_heads).permute(2, 0, 3, 1, 4)
-        k, v = kv[0], kv[1]  # (batch_size, num_heads, seq_len, feature_dim_per_head)
-
-        if self.use_sdpa:
+        if attn_mask is not None or self.use_sdpa:
             with torch.backends.cuda.sdp_kernel():
-                q = F.scaled_dot_product_attention(q, k, v)
+                x = F.scaled_dot_product_attention(
+                    q,
+                    k,
+                    v,
+                    attn_mask=attn_mask,
+                    dropout_p=self.attn_drop_prob,
+                    is_causal=False,
+                    scale=self.scale,
+                )
         else:
-            xattn = (q @ k.transpose(-2, -1)) * self.scale
+            xattn = (q @ k.transpose(-2, -1)) * self.scale  # [B, num_heads, D, D]
             xattn = xattn.softmax(dim=-1)  # (batch_size, num_heads, query_len, seq_len)
-            q = (xattn @ v)
+            xattn = self.attn_drop(xattn)
+            x = (xattn @ v)
 
-        q = q.transpose(1, 2).reshape(B, n, C)
-        return q
+        x = x.transpose(1, 2).reshape(B, Nq, self.dim)
+        x = self.proj(x)
+        x = self.proj_drop(x)
+        return x
 
 
 class CrossAttentionBlock(nn.Module):
@@ -422,20 +443,44 @@ class CrossAttentionBlock(nn.Module):
         self,
         dim,
         num_heads,
+        cross_dim=None,
         mlp_ratio=4.,
         qkv_bias=False,
+        qk_scale=None,
+        drop=0.,
+        attn_drop=0.,
+        drop_path=0.,
         act_layer=nn.GELU,
-        norm_layer=nn.LayerNorm
+        norm_layer=nn.LayerNorm,
+        use_proj=True,
+        use_sdpa=True,
     ):
         super().__init__()
-        self.norm1 = norm_layer(dim)
-        self.xattn = CrossAttention(dim, num_heads=num_heads, qkv_bias=qkv_bias)
+        cross_dim = cross_dim or dim
+        self.norm1 = norm_layer(cross_dim)
+        self.xattn = CrossAttention(
+            dim,
+            num_heads=num_heads,
+            cross_dim=cross_dim,
+            qkv_bias=qkv_bias,
+            qk_scale=qk_scale,
+            attn_drop=attn_drop,
+            proj_drop=drop,
+            use_proj=use_proj,
+            use_sdpa=use_sdpa,
+        )
+        self.drop_path = DropPath(drop_path) if drop_path > 0. else nn.Identity()
         self.norm2 = norm_layer(dim)
         mlp_hidden_dim = int(dim * mlp_ratio)
-        self.mlp = MLP(in_features=dim, hidden_features=mlp_hidden_dim, act_layer=act_layer)
+        self.mlp = MLP(
+            in_features=dim,
+            hidden_features=mlp_hidden_dim,
+            act_layer=act_layer,
+            drop=drop,
+        )
 
     def forward(self, q, x):
         y = self.xattn(q, self.norm1(x))
-        q = q + y
-        q = q + self.mlp(self.norm2(q))
-        return q
+        y = q + self.drop_path(y)
+        y = y + self.drop_path(self.mlp(self.norm2(y)))
+        return y
