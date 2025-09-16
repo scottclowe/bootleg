@@ -43,7 +43,7 @@ class AttentivePooler(nn.Module):
                 mlp_ratio=mlp_ratio,
                 qkv_bias=qkv_bias,
                 norm_layer=norm_layer,
-                use_proj=False,
+                use_residual=False,
             )
         else:
             self.cross_attention_block = CrossAttention(
