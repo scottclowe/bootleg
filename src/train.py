@@ -85,6 +85,7 @@ def main(args, resume_preempt=False, timeout=None):
     pred_emb_dim = args['meta']['pred_emb_dim']
     pred_attn_heads = args['meta'].get('pred_attn_heads', None)
     zero_init_mask_tokens = args['meta']['zero_init_mask_tokens'] = args['meta'].get('zero_init_mask_tokens', False)
+    zero_init_teacher = args['meta']['zero_init_teacher'] = args['meta'].get('zero_init_teacher', False)
     use_rope = args['meta']['use_rope'] = args['meta'].get('use_rope', False)
     learnable_pos_emb = args['meta']['learnable_pos_emb'] = args['meta'].get('learnable_pos_emb', False)
     use_layer_scale = args['meta']['use_layer_scale'] = args['meta'].get('use_layer_scale', False)
@@ -243,6 +244,11 @@ def main(args, resume_preempt=False, timeout=None):
         layer_scale_init_values=layer_scale_init_values,
     )
     target_encoder = copy.deepcopy(encoder)
+    if zero_init_teacher:
+        with torch.no_grad():
+            for layer in target_encoder.blocks:
+                layer.attn.proj.weight.data.zero_()
+                layer.mlp.fc2.weight.data.zero_()
 
     # -- seed each GPU worker with a different seed, to remove correlated randomness
     seed_offset = rank if decorrelated_seeding else 0
