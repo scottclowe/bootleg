@@ -40,13 +40,22 @@ class MLP(nn.Module):
         return x
 
 
-def apply_rot_embed_cat(x, emb_sincos):
+def apply_rot_embed_cat(x, emb_sincos, num_prefix_tokens=0):
+    # Split off global/prefix tokens - these do not have positions
+    if num_prefix_tokens != 0:
+        x_prefix = x[..., :num_prefix_tokens, :]
+        x = x[..., num_prefix_tokens:, :]
+
     emb_sin, emb_cos = emb_sincos
 
     x, y = x.chunk(2, dim=-1)
     x_out = x * emb_cos - y * emb_sin
     y_out = x * emb_sin + y * emb_cos
     out = torch.cat((x_out, y_out), dim=-1)
+
+    # Recombine global/prefix tokens
+    if num_prefix_tokens != 0:
+        out = torch.cat([x_prefix, out], dim=-2)
     return out
 
 
@@ -84,15 +93,8 @@ class Attention(nn.Module):
         if rope_emb is not None:
             num_rope_tokens = rope_emb.shape[-2]
             num_prefix_tokens = N - num_rope_tokens
-            # Split off global/prefix tokens - these do not have positions
-            if num_prefix_tokens != 0:
-                qk_prefix = qk[..., :num_prefix_tokens, :]
-                qk = qk[..., num_prefix_tokens:, :]
             # Apply RoPE to the non-prefix tokens
-            qk = apply_rot_embed_cat(qk, rope_emb).type_as(v)
-            # Recombine global/prefix tokens
-            if num_prefix_tokens != 0:
-                qk = torch.cat([qk_prefix, qk], dim=-2)
+            qk = apply_rot_embed_cat(qk, rope_emb, num_prefix_tokens=num_prefix_tokens).type_as(v)
 
         if attn_mask is not None or self.use_sdpa:
             with torch.backends.cuda.sdp_kernel():
@@ -420,29 +422,15 @@ class CrossAttention(nn.Module):
         if rope_emb_q is not None:
             num_rope_tokens = rope_emb_q.shape[-2]
             num_prefix_tokens = Nq - num_rope_tokens
-            # Split off global/prefix tokens - these do not have positions
-            if num_prefix_tokens != 0:
-                q_prefix = q[..., :num_prefix_tokens, :]
-                q = q[..., num_prefix_tokens:, :]
             # Apply RoPE to the non-prefix tokens
-            q = apply_rot_embed_cat(q, rope_emb_q).type_as(v)
-            # Recombine global/prefix tokens
-            if num_prefix_tokens != 0:
-                q = torch.cat([q_prefix, q], dim=-2)
+            q = apply_rot_embed_cat(q, rope_emb_q, num_prefix_tokens=num_prefix_tokens).type_as(v)
 
         # Rotate key embeddings using RoPE, if rope is specified for them
         if rope_emb_k is not None:
             num_rope_tokens = rope_emb_k.shape[-2]
             num_prefix_tokens = Nk - num_rope_tokens
-            # Split off global/prefix tokens - these do not have positions
-            if num_prefix_tokens != 0:
-                k_prefix = k[..., :num_prefix_tokens, :]
-                k = k[..., num_prefix_tokens:, :]
             # Apply RoPE to the non-prefix tokens
-            k = apply_rot_embed_cat(k, rope_emb_k).type_as(v)
-            # Recombine global/prefix tokens
-            if num_prefix_tokens != 0:
-                k = torch.cat([k_prefix, k], dim=-2)
+            k = apply_rot_embed_cat(k, rope_emb_k, num_prefix_tokens=num_prefix_tokens).type_as(v)
 
         if attn_mask is not None or self.use_sdpa:
             with torch.backends.cuda.sdp_kernel():
