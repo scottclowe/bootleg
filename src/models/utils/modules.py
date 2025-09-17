@@ -469,12 +469,26 @@ class CrossAttentionBlock(nn.Module):
         drop_path=0.,
         act_layer=nn.GELU,
         norm_layer=nn.LayerNorm,
+        self_attn=False,
         use_residual=True,
         use_sdpa=True,
     ):
         super().__init__()
         cross_dim = cross_dim or dim
         self.use_residual = use_residual
+        self.self_attn = self_attn
+        if self.self_attn:
+            self.norm0 = norm_layer(dim)
+            self.self_attn = Attention(
+                cross_dim,
+                num_heads=num_heads,
+                qkv_bias=qkv_bias,
+                qk_scale=qk_scale,
+                attn_drop=attn_drop,
+                proj_drop=drop,
+                use_proj=True,
+                use_sdpa=use_sdpa,
+            )
         self.norm1 = norm_layer(cross_dim)
         self.xattn = CrossAttention(
             dim,
@@ -497,8 +511,12 @@ class CrossAttentionBlock(nn.Module):
             drop=drop,
         )
 
-    def forward(self, q, k, **kwargs):
-        x = self.xattn(q, self.norm1(k), **kwargs)
+    def forward(self, q, k, attn_mask=None, rope_emb_q=None, rope_emb_k=None):
+        if self.self_attn:
+            q = q + self.drop_path(
+                self.self_attn(self.norm0(q), rope_emb=rope_emb_q)
+            )
+        x = self.xattn(q, self.norm1(k), attn_mask=attn_mask, rope_emb_q=rope_emb_q, rope_emb_k=rope_emb_k)
         if self.use_residual:
             x = q + self.drop_path(x)
         x = x + self.drop_path(self.mlp(self.norm2(x)))
