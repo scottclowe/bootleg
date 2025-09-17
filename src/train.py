@@ -75,8 +75,8 @@ def main(args, resume_preempt=False, timeout=None):
     # ----------------------------------------------------------------------- #
 
     # -- META
-    use_bfloat16 = args['meta']['use_bfloat16']
-    use_sdpa = args['meta'].get('use_sdpa', True)  # whether to use PyTorch's scaled dot-product attention (flash attention)
+    use_bfloat16 = args['meta']['use_bfloat16'] = args['meta'].get('use_bfloat16', True)
+    use_sdpa = args['meta']['use_sdpa'] = args['meta'].get('use_sdpa', True)  # whether to use PyTorch's scaled dot-product attention (flash attention)
     model_name = args['meta']['model_name']
     load_model = args['meta']['load_checkpoint'] or resume_preempt
     r_file = args['meta']['read_checkpoint']
