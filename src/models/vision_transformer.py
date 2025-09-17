@@ -5,6 +5,7 @@
 # LICENSE file in the root directory of this source tree.
 #
 
+from contextlib import nullcontext
 import math
 from collections import OrderedDict
 from functools import partial
@@ -71,6 +72,7 @@ class VisionTransformerPredictor(nn.Module):
         # Position embedding
         self.num_heads = num_heads
         self.use_rope = use_rope
+        self.learnable_pos_emb = learnable_pos_emb
         if self.use_rope:
             self.predictor_pos_embed = None
             self.predictor_rope_embed = nn.Parameter(self._init_rope_embed(), requires_grad=learnable_pos_emb)
@@ -179,44 +181,46 @@ class VisionTransformerPredictor(nn.Module):
             x_prefix = x[:, :num_prefix_tokens, :]
             x = x[:, num_prefix_tokens:, :]
 
-        # -- add positional embedding to context tokens
-        if self.predictor_pos_embed is not None:
-            x_pos_embed = self.predictor_pos_embed.expand(B, -1, -1)
-            x += apply_masks(x_pos_embed, masks_x)
-
         _, N_ctxt, D = x.shape
 
         # Make target tokens
         pred_tokens = self.mask_token.repeat(B * num_enc_masks * num_pred_masks, len(masks_y[0][0]), 1)
-        # -- add pos embed
-        if self.predictor_pos_embed is not None:
-            pos_embs = self.predictor_pos_embed.expand(B, -1, -1)
-            pos_embs = apply_masks(pos_embs, masks_y)
-            pos_embs = repeat_interleave_batch(pos_embs, B, repeat=num_enc_masks)
-            pred_tokens += pos_embs
+
+        # Handle absolute positional embeddings
+        with torch.no_grad() if not self.learnable_pos_emb else nullcontext():
+            if self.predictor_pos_embed is not None:
+                pos_embed = self.predictor_pos_embed.expand(B, -1, -1)
+                # -- add positional embedding to context tokens
+                x += apply_masks(pos_embed, masks_x)
+                # -- add positional embedding to target tokens
+                y_pos_embed = apply_masks(pos_embed, masks_y)
+                y_pos_embed = repeat_interleave_batch(y_pos_embed, B, repeat=num_enc_masks)
+                pred_tokens += y_pos_embed
 
         # Concatenate context & target tokens
         x = x.repeat(num_pred_masks, 1, 1)
         x = torch.cat([x, pred_tokens], dim=1)
 
-        # -- get RoPE embeddings for context and target tokens
-        rope_embed = self.predictor_rope_embed
-        if rope_embed is not None:
-            # Positions of context & target tokens
-            _mx = torch.cat(masks_x, dim=0)
-            _my = torch.cat(masks_y, dim=0)
-            _mx = _mx.repeat(num_pred_masks, 1)
-            _my = repeat_interleave_batch(_my, B, repeat=num_enc_masks)
-            masks = torch.cat([_mx, _my], dim=1)
-            assert masks.shape == x.shape[:2]
-            # expand shapes to (2, B*nE*nP, num_heads, num_tokens, dim//2)
-            masks = masks.reshape(1, masks.shape[0], 1, masks.shape[1], 1)
-            masks = masks.expand(2, -1, self.predictor_rope_embed.size(2), -1, self.predictor_rope_embed.size(-1))
-            rope_embed = torch.gather(
-                self.predictor_rope_embed.expand(-1, x.shape[0], -1, -1, -1),
-                dim=-2,
-                index=masks
-            )
+        # Handle preparation for RoPE embeddings
+        with torch.no_grad() if not self.learnable_pos_emb else nullcontext():
+            # -- get RoPE embeddings for context and target tokens
+            rope_embed = self.predictor_rope_embed
+            if rope_embed is not None:
+                # Positions of context & target tokens
+                _mx = torch.cat(masks_x, dim=0)
+                _my = torch.cat(masks_y, dim=0)
+                _mx = _mx.repeat(num_pred_masks, 1)
+                _my = repeat_interleave_batch(_my, B, repeat=num_enc_masks)
+                masks = torch.cat([_mx, _my], dim=1)
+                assert masks.shape == x.shape[:2]
+                # expand shapes to (2, B*nE*nP, num_heads, num_tokens, dim//2)
+                masks = masks.reshape(1, masks.shape[0], 1, masks.shape[1], 1)
+                masks = masks.expand(2, -1, self.predictor_rope_embed.size(2), -1, self.predictor_rope_embed.size(-1))
+                rope_embed = torch.gather(
+                    self.predictor_rope_embed.expand(-1, x.shape[0], -1, -1, -1),
+                    dim=-2,
+                    index=masks
+                )
 
         # Prepend any special, global tokens
         to_cat = []
@@ -298,6 +302,7 @@ class VisionTransformerPredictorCrossAttention(nn.Module):
         # Position embedding
         self.num_heads = num_heads
         self.use_rope = use_rope
+        self.learnable_pos_emb = learnable_pos_emb
         if self.use_rope:
             self.predictor_pos_embed = None
             self.predictor_rope_embed = nn.Parameter(self._init_rope_embed(), requires_grad=learnable_pos_emb)
@@ -407,48 +412,47 @@ class VisionTransformerPredictorCrossAttention(nn.Module):
             x_prefix = x[:, :num_prefix_tokens, :]
             x = x[:, num_prefix_tokens:, :]
 
-        # -- add positional embedding to context tokens
-        if self.predictor_pos_embed is not None:
-            x_pos_embed = self.predictor_pos_embed.expand(B, -1, -1)
-            x += apply_masks(x_pos_embed, masks_x)
-
         # Make target/query tokens
         y = self.mask_token.repeat(B * num_enc_masks, len(masks_y[0][0]) * num_pred_masks, 1)
-        # -- add pos embed
-        if self.predictor_pos_embed is not None:
-            pos_embs = self.predictor_pos_embed.expand(B, -1, -1)
-            pos_embs = apply_masks(pos_embs, masks_y, cat_dim=1)
-            pos_embs = repeat_interleave_batch(pos_embs, B, repeat=num_enc_masks)
-            y += pos_embs
 
-        # Get RoPE embeddings for context and target tokens
-        if self.predictor_rope_embed is None:
-            rope_embed_x = None
-            rope_embed_y = None
-        else:
-            # Positions of context tokens
-            mx = torch.cat(masks_x, dim=0)
-            assert mx.shape == x.shape[:2]
-            # expand shapes to (2, B*nE, num_heads, Nx, dim//2)
-            mx = mx.reshape(1, mx.shape[0], 1, mx.shape[1], 1)
-            mx = mx.expand(2, -1, self.predictor_rope_embed.size(2), -1, self.predictor_rope_embed.size(-1))
-            rope_embed_x = torch.gather(
-                self.predictor_rope_embed.expand(-1, x.shape[0], -1, -1, -1),
-                dim=-2,
-                index=mx,
-            )
-            # Positions of target tokens
-            my = torch.cat(masks_y, dim=1)
-            my = repeat_interleave_batch(my, B, repeat=num_enc_masks)
-            assert my.shape == y.shape[:2]
-            # expand shapes to (2, B*nE, num_heads, Ny * nP, dim//2)
-            my = my.reshape(1, my.shape[0], 1, my.shape[1], 1)
-            my = my.expand(2, -1, self.predictor_rope_embed.size(2), -1, self.predictor_rope_embed.size(-1))
-            rope_embed_y = torch.gather(
-                self.predictor_rope_embed.expand(-1, y.shape[0], -1, -1, -1),
-                dim=-2,
-                index=my,
-            )
+        # Handle positional embeddings, either add absolute positions or prepare RoPE
+        with torch.no_grad() if not self.learnable_pos_emb else nullcontext():
+            if self.predictor_pos_embed is not None:
+                pos_embed = self.predictor_pos_embed.expand(B, -1, -1)
+                # -- add positional embedding to context tokens
+                x += apply_masks(pos_embed, masks_x)
+                # -- add positional embedding to target tokens
+                y_pos_embed = apply_masks(pos_embed, masks_y, cat_dim=1)
+                y_pos_embed = repeat_interleave_batch(y_pos_embed, B, repeat=num_enc_masks)
+                y += y_pos_embed
+            # Get RoPE embeddings for context and target tokens
+            if self.predictor_rope_embed is None:
+                rope_embed_x = None
+                rope_embed_y = None
+            else:
+                # Positions of context tokens
+                mx = torch.cat(masks_x, dim=0)
+                assert mx.shape == x.shape[:2]
+                # expand shapes to (2, B*nE, num_heads, Nx, dim//2)
+                mx = mx.reshape(1, mx.shape[0], 1, mx.shape[1], 1)
+                mx = mx.expand(2, -1, self.predictor_rope_embed.size(2), -1, self.predictor_rope_embed.size(-1))
+                rope_embed_x = torch.gather(
+                    self.predictor_rope_embed.expand(-1, x.shape[0], -1, -1, -1),
+                    dim=-2,
+                    index=mx,
+                )
+                # Positions of target tokens
+                my = torch.cat(masks_y, dim=1)
+                my = repeat_interleave_batch(my, B, repeat=num_enc_masks)
+                assert my.shape == y.shape[:2]
+                # expand shapes to (2, B*nE, num_heads, Ny * nP, dim//2)
+                my = my.reshape(1, my.shape[0], 1, my.shape[1], 1)
+                my = my.expand(2, -1, self.predictor_rope_embed.size(2), -1, self.predictor_rope_embed.size(-1))
+                rope_embed_y = torch.gather(
+                    self.predictor_rope_embed.expand(-1, y.shape[0], -1, -1, -1),
+                    dim=-2,
+                    index=my,
+                )
 
         # -- add back global context tokens
         if num_prefix_tokens > 0:
@@ -525,6 +529,7 @@ class VisionTransformer(nn.Module):
         # --
         # Position embedding
         self.use_rope = use_rope
+        self.learnable_pos_emb = learnable_pos_emb
         if self.use_rope:
             self.pos_embed = None
             self.rope_embed = nn.Parameter(self._init_rope_embed(), requires_grad=learnable_pos_emb)
@@ -651,23 +656,25 @@ class VisionTransformer(nn.Module):
         x = self.patch_embed(x)
         B, N, D = x.shape
 
-        rope_embed = self.rope_embed
-        if rope_embed is not None and masks is not None:
-            # rope_embed is shaped (2, 1, h, num_patches, dim//2)
-            # masks is list of tensors shaped (B, N)
-            rope_masks = [
-                m.reshape(1, m.size(0), 1, m.size(1)).expand(2, -1, rope_embed.size(2), -1)
-                for m in masks
-            ]
-            rope_embed = rope_embed.expand(-1, B, -1, -1, -1)
-            # rope_embed is shaped (2, B, h, num_patches, dim//2)
-            # rope_masks is list of tensors shaped (2, B, h, N)
-            rope_embed = apply_masks(rope_embed, rope_masks)
-
-        if self.pos_embed is not None:
-            # -- add positional embedding to x
-            pos_embed = self.interpolate_pos_encoding(x, self.pos_embed)
-            x += pos_embed
+        # Handle positional embeddings, either add absolute positions or prepare RoPE
+        with torch.no_grad() if not self.learnable_pos_emb else nullcontext():
+            if self.pos_embed is not None:
+                # -- add positional embedding to x
+                pos_embed = self.interpolate_pos_encoding(x, self.pos_embed)
+                x += pos_embed
+            # Get RoPE embeddings for context tokens
+            rope_embed = self.rope_embed
+            if rope_embed is not None and masks is not None:
+                # rope_embed is shaped (2, 1, h, num_patches, dim//2)
+                # masks is list of tensors shaped (B, N)
+                rope_masks = [
+                    m.reshape(1, m.size(0), 1, m.size(1)).expand(2, -1, rope_embed.size(2), -1)
+                    for m in masks
+                ]
+                rope_embed = rope_embed.expand(-1, B, -1, -1, -1)
+                # rope_embed is shaped (2, B, h, num_patches, dim//2)
+                # rope_masks is list of tensors shaped (2, B, h, N)
+                rope_embed = apply_masks(rope_embed, rope_masks)
 
         # -- mask x
         if masks is not None:
