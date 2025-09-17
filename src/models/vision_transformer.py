@@ -184,7 +184,7 @@ class VisionTransformerPredictor(nn.Module):
         _, N_ctxt, D = x.shape
 
         # Make target tokens
-        pred_tokens = self.mask_token.repeat(B * num_enc_masks * num_pred_masks, len(masks_y[0][0]), 1)
+        y = self.mask_token.repeat(B * num_enc_masks * num_pred_masks, len(masks_y[0][0]), 1)
 
         # Handle absolute positional embeddings
         with torch.no_grad() if not self.learnable_pos_emb else nullcontext():
@@ -195,11 +195,11 @@ class VisionTransformerPredictor(nn.Module):
                 # -- add positional embedding to target tokens
                 y_pos_embed = apply_masks(pos_embed, masks_y)
                 y_pos_embed = repeat_interleave_batch(y_pos_embed, B, repeat=num_enc_masks)
-                pred_tokens += y_pos_embed
+                y += y_pos_embed
 
         # Concatenate context & target tokens
         x = x.repeat(num_pred_masks, 1, 1)
-        x = torch.cat([x, pred_tokens], dim=1)
+        xy = torch.cat([x, y], dim=1)
 
         # Handle preparation for RoPE embeddings
         with torch.no_grad() if not self.learnable_pos_emb else nullcontext():
@@ -212,12 +212,12 @@ class VisionTransformerPredictor(nn.Module):
                 _mx = _mx.repeat(num_pred_masks, 1)
                 _my = repeat_interleave_batch(_my, B, repeat=num_enc_masks)
                 masks = torch.cat([_mx, _my], dim=1)
-                assert masks.shape == x.shape[:2]
+                assert masks.shape == xy.shape[:2]
                 # expand shapes to (2, B*nE*nP, num_heads, num_tokens, dim//2)
                 masks = masks.reshape(1, masks.shape[0], 1, masks.shape[1], 1)
                 masks = masks.expand(2, -1, self.predictor_rope_embed.size(2), -1, self.predictor_rope_embed.size(-1))
                 rope_embed = torch.gather(
-                    self.predictor_rope_embed.expand(-1, x.shape[0], -1, -1, -1),
+                    self.predictor_rope_embed.expand(-1, xy.shape[0], -1, -1, -1),
                     dim=-2,
                     index=masks
                 )
@@ -226,32 +226,32 @@ class VisionTransformerPredictor(nn.Module):
         to_cat = []
         # -- register tokens
         if self.reg_tokens is not None:
-            to_cat.append(self.reg_tokens.expand(x.shape[0], -1, -1))
+            to_cat.append(self.reg_tokens.expand(xy.shape[0], -1, -1))
         # -- prefix tokens
         if num_prefix_tokens > 0:
             to_cat.append(x_prefix.repeat(num_pred_masks, 1, 1))
         # -- global mask tokens
         if self.num_global_targets > 0:
-            to_cat.append(self.mask_tokens_global.expand(x.shape[0], -1, -1))
+            to_cat.append(self.mask_tokens_global.expand(xy.shape[0], -1, -1))
         if len(to_cat) > 0:
-            to_cat.append(x)
-            x = torch.cat(to_cat, dim=1)  # (B, pred_reg + enc_prefix + global_tgt + N_ctxt + N_tgt, D)
+            to_cat.append(xy)
+            xy = torch.cat(to_cat, dim=1)  # (B, pred_reg + enc_prefix + global_tgt + N_ctxt + N_tgt, D)
 
         # -- fwd prop
         for blk in self.predictor_blocks:
-            x = blk(x, rope_emb=rope_embed)
+            xy = blk(xy, rope_emb=rope_embed)
 
         # -- remove prefix tokens
         if self.num_reg_tokens + num_prefix_tokens > 0:
-            x = x[:, self.num_reg_tokens + num_prefix_tokens:, :]
+            xy = xy[:, self.num_reg_tokens + num_prefix_tokens:, :]
 
         # -- remove context tokens
-        x = x[:, [*range(self.num_global_targets), *range(self.num_global_targets + N_ctxt, x.shape[1])]]
+        y = xy[:, [*range(self.num_global_targets), *range(self.num_global_targets + N_ctxt, xy.shape[1])]]
 
-        x = self.predictor_norm(x)
-        x = self.predictor_proj(x)
+        y = self.predictor_norm(y)
+        y = self.predictor_proj(y)
 
-        return x
+        return y
 
 
 class VisionTransformerPredictorCrossAttention(nn.Module):
