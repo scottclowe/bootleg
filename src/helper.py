@@ -74,6 +74,7 @@ def init_model(
     pred_depth=6,
     pred_emb_dim=384,
     pred_attn_heads=None,
+    pred_cross_attention=False,
     cls_tokens=0,
     reg_tokens=0,
     pred_reg_tokens=None,
@@ -110,7 +111,8 @@ def init_model(
             else:
                 target_dim += encoder.embed_dim
 
-    predictor = vit.__dict__['vit_predictor'](
+    pred_name = "vit_predictor_cross_attention" if pred_cross_attention else "vit_predictor"
+    predictor = vit.__dict__[pred_name](
         grid_size=encoder.grid_size,
         embed_dim=encoder.embed_dim,
         predictor_embed_dim=pred_emb_dim,

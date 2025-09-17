@@ -18,7 +18,7 @@ from src.utils.tensors import (
     repeat_interleave_batch
 )
 from src.masks.utils import apply_masks
-from .utils.modules import Block
+from .utils.modules import Block, CrossAttentionBlock
 from .utils.patch_embed import PatchEmbed
 from .utils.pos_embs import get_2d_sincos_pos_embed, make_rope_embed
 
@@ -248,6 +248,236 @@ class VisionTransformerPredictor(nn.Module):
         x = self.predictor_proj(x)
 
         return x
+
+
+class VisionTransformerPredictorCrossAttention(nn.Module):
+    """
+    Vision Transformer predictor module for masked prediction with cross-attention blocks.
+    """
+    def __init__(
+        self,
+        grid_size,
+        embed_dim=768,
+        predictor_embed_dim=384,
+        depth=6,
+        num_heads=12,
+        mlp_ratio=4.0,
+        qkv_bias=True,
+        qk_scale=None,
+        drop_rate=0.0,
+        attn_drop_rate=0.0,
+        drop_path_rate=0.0,
+        norm_layer=nn.LayerNorm,
+        init_std=0.02,
+        zero_init_mask_tokens=False,
+        prefix_tokens=0,
+        reg_tokens=0,
+        target_dim=None,
+        num_global_targets=0,
+        use_rope=False,
+        learnable_pos_emb=False,
+        use_sdpa=False,
+        self_attn=False,
+    ):
+        super().__init__()
+        self.embed_dim = embed_dim
+        self.predictor_embed_dim = predictor_embed_dim
+        self.target_dim = target_dim = target_dim or embed_dim
+        self.mask_token = nn.Parameter(torch.zeros(1, 1, predictor_embed_dim))
+        self.num_global_targets = num_global_targets
+        if num_global_targets > 0:
+            self.mask_tokens_global = nn.Parameter(torch.zeros(1, num_global_targets, predictor_embed_dim))
+        else:
+            self.mask_tokens_global = None
+        # --
+        if isinstance(grid_size, int):
+            grid_size = (grid_size, grid_size)
+        self.grid_size = grid_size
+        self.num_patches = num_patches = grid_size[0] * grid_size[1]
+        # --
+        # Position embedding
+        self.num_heads = num_heads
+        self.use_rope = use_rope
+        if self.use_rope:
+            self.predictor_pos_embed = None
+            self.predictor_rope_embed = nn.Parameter(self._init_rope_embed(), requires_grad=learnable_pos_emb)
+            # predictor_rope_embed shaped (2, 1, h, num_patches, predictor_embed_dim // 2)
+            # where h = num_heads or 1 depending on rope method
+        else:
+            self.predictor_pos_embed = nn.Parameter(
+                torch.zeros(1, num_patches, predictor_embed_dim), requires_grad=learnable_pos_emb
+            )
+            self.predictor_rope_embed = None
+        # --
+        dpr = [x.item() for x in torch.linspace(0, drop_path_rate, depth)]  # stochastic depth decay rule
+        self.predictor_blocks = nn.ModuleList(
+            [
+                CrossAttentionBlock(
+                    dim=predictor_embed_dim,
+                    cross_dim=embed_dim,
+                    num_heads=num_heads,
+                    mlp_ratio=mlp_ratio,
+                    qkv_bias=qkv_bias,
+                    qk_scale=qk_scale,
+                    drop=drop_rate,
+                    attn_drop=attn_drop_rate,
+                    drop_path=dpr[i],
+                    norm_layer=norm_layer,
+                    use_sdpa=use_sdpa,
+                    self_attn=self_attn,
+                )
+                for i in range(depth)
+            ]
+        )
+        self.predictor_norm = norm_layer(predictor_embed_dim)
+        self.predictor_proj = nn.Linear(predictor_embed_dim, target_dim, bias=True)
+        # --
+        assert prefix_tokens >= 0
+        self.num_prefix_tokens = prefix_tokens
+        # Can't use register tokens with cross-attention
+        assert reg_tokens == 0 or self_attn, "Cannot use register tokens without self-attention"
+        self.num_reg_tokens = reg_tokens
+        # ------ initialize weights
+        if self.predictor_pos_embed is not None:
+            self._init_pos_embed(self.predictor_pos_embed.data)  # sincos pos-embed
+        self.init_std = init_std
+        if not zero_init_mask_tokens:
+            trunc_normal_(self.mask_token, std=self.init_std)
+            if self.mask_tokens_global is not None:
+                trunc_normal_(self.mask_tokens_global, std=self.init_std)
+        self.apply(self._init_weights)
+        self.fix_init_weight()
+
+    def _init_pos_embed(self, pos_embed):
+        embed_dim = pos_embed.size(-1)
+        grid_size = self.grid_size[0]  # TODO: update; currently assumes square input
+        sincos = get_2d_sincos_pos_embed(embed_dim, grid_size, cls_token=False)
+        pos_embed.copy_(torch.from_numpy(sincos).float().unsqueeze(0))
+
+    def _init_rope_embed(self):
+        emb_sin, emb_cos = make_rope_embed(
+            dim=self.predictor_embed_dim,
+            num_heads=self.num_heads,
+            method=self.use_rope,
+            grid_size=self.grid_size,
+            T=1,
+        )
+        rope_embed = torch.stack([emb_sin, emb_cos], dim=0).unsqueeze(1)
+        return rope_embed
+
+    def fix_init_weight(self):
+        def rescale(param, layer_id):
+            param.div_(math.sqrt(2.0 * layer_id))
+
+        for layer_id, layer in enumerate(self.predictor_blocks):
+            rescale(layer.xattn.proj.weight.data, layer_id + 1)
+            rescale(layer.mlp.fc2.weight.data, layer_id + 1)
+
+    def _init_weights(self, m):
+        if isinstance(m, nn.Linear):
+            trunc_normal_(m.weight, std=self.init_std)
+            if isinstance(m, nn.Linear) and m.bias is not None:
+                nn.init.constant_(m.bias, 0)
+        elif isinstance(m, nn.LayerNorm):
+            nn.init.constant_(m.bias, 0)
+            nn.init.constant_(m.weight, 1.0)
+        elif isinstance(m, nn.Conv2d):
+            trunc_normal_(m.weight, std=self.init_std)
+            if m.bias is not None:
+                nn.init.constant_(m.bias, 0)
+
+    def forward(self, x, masks_x, masks_y, num_prefix_tokens=None):
+        assert (masks_y is not None) and (masks_x is not None), 'Cannot run predictor without mask indices'
+        if num_prefix_tokens is None:
+            num_prefix_tokens = self.num_prefix_tokens
+
+        if not isinstance(masks_x, list):
+            masks_x = [masks_x]
+
+        if not isinstance(masks_y, list):
+            masks_y = [masks_y]
+
+        # -- Batch Size
+        num_enc_masks = len(masks_x)
+        num_pred_masks = len(masks_y)
+        B = len(x) // len(masks_x)
+
+        # -- split off global context tokens while we handle positioning
+        if num_prefix_tokens > 0:
+            x_prefix = x[:, :num_prefix_tokens, :]
+            x = x[:, num_prefix_tokens:, :]
+
+        # -- add positional embedding to context tokens
+        if self.predictor_pos_embed is not None:
+            x_pos_embed = self.predictor_pos_embed.expand(B, -1, -1)
+            x += apply_masks(x_pos_embed, masks_x)
+
+        # Make target/query tokens
+        y = self.mask_token.repeat(B * num_enc_masks, len(masks_y[0][0]) * num_pred_masks, 1)
+        # -- add pos embed
+        if self.predictor_pos_embed is not None:
+            pos_embs = self.predictor_pos_embed.expand(B, -1, -1)
+            pos_embs = apply_masks(pos_embs, masks_y, cat_dim=1)
+            pos_embs = repeat_interleave_batch(pos_embs, B, repeat=num_enc_masks)
+            y += pos_embs
+
+        # Get RoPE embeddings for context and target tokens
+        if self.predictor_rope_embed is None:
+            rope_embed_x = None
+            rope_embed_y = None
+        else:
+            # Positions of context tokens
+            mx = torch.cat(masks_x, dim=0)
+            assert mx.shape == x.shape[:2]
+            # expand shapes to (2, B*nE, num_heads, Nx, dim//2)
+            mx = mx.reshape(1, mx.shape[0], 1, mx.shape[1], 1)
+            mx = mx.expand(2, -1, self.predictor_rope_embed.size(2), -1, self.predictor_rope_embed.size(-1))
+            rope_embed_x = torch.gather(
+                self.predictor_rope_embed.expand(-1, x.shape[0], -1, -1, -1),
+                dim=-2,
+                index=mx,
+            )
+            # Positions of target tokens
+            my = torch.cat(masks_y, dim=1)
+            my = repeat_interleave_batch(my, B, repeat=num_enc_masks)
+            assert my.shape == y.shape[:2]
+            # expand shapes to (2, B*nE, num_heads, Ny * nP, dim//2)
+            my = my.reshape(1, my.shape[0], 1, my.shape[1], 1)
+            my = my.expand(2, -1, self.predictor_rope_embed.size(2), -1, self.predictor_rope_embed.size(-1))
+            rope_embed_y = torch.gather(
+                self.predictor_rope_embed.expand(-1, y.shape[0], -1, -1, -1),
+                dim=-2,
+                index=my,
+            )
+
+        # -- add back global context tokens
+        if num_prefix_tokens > 0:
+            x = torch.cat([x_prefix, x], dim=1)
+
+        # Prepend any special, global tokens
+        to_cat = []
+        # -- register tokens
+        if self.num_reg_tokens > 0:
+            to_cat.append(self.reg_tokens.expand(y.shape[0], -1, -1))
+        # -- global mask tokens
+        if self.num_global_targets > 0:
+            to_cat.append(self.mask_tokens_global.expand(y.shape[0], -1, -1))
+        if len(to_cat) > 0:
+            to_cat.append(y)
+            y = torch.cat(to_cat, dim=1)  # (B, pred_reg + global_tgt + N_tgt, D)
+
+        # -- fwd prop
+        for blk in self.predictor_blocks:
+            y = blk(q=y, k=x, rope_emb_q=rope_embed_y, rope_emb_k=rope_embed_x)
+
+        # -- remove register tokens
+        if self.num_reg_tokens > 0:
+            y = y[:, self.num_reg_tokens:, :]
+
+        y = self.predictor_norm(y)
+        y = self.predictor_proj(y)
+
+        return y
 
 
 class VisionTransformer(nn.Module):
@@ -596,6 +826,13 @@ def vit_predictor(**kwargs):
     model = VisionTransformerPredictor(
         mlp_ratio=4, qkv_bias=True, norm_layer=partial(nn.LayerNorm, eps=1e-6),
         **kwargs)
+    return model
+
+
+def vit_predictor_cross_attention(**kwargs):
+    model = VisionTransformerPredictorCrossAttention(
+        mlp_ratio=4, qkv_bias=True, norm_layer=partial(nn.LayerNorm, eps=1e-6), **kwargs
+    )
     return model
 
 

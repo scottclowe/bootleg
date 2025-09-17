@@ -84,6 +84,7 @@ def main(args, resume_preempt=False, timeout=None):
     pred_depth = args['meta']['pred_depth']
     pred_emb_dim = args['meta']['pred_emb_dim']
     pred_attn_heads = args['meta'].get('pred_attn_heads', None)
+    pred_cross_attention = args['meta']['pred_cross_attention'] = args['meta'].get('pred_cross_attention', False)
     zero_init_mask_tokens = args['meta']['zero_init_mask_tokens'] = args['meta'].get('zero_init_mask_tokens', False)
     zero_init_teacher = args['meta']['zero_init_teacher'] = args['meta'].get('zero_init_teacher', False)
     use_rope = args['meta']['use_rope'] = args['meta'].get('use_rope', False)
@@ -230,6 +231,7 @@ def main(args, resume_preempt=False, timeout=None):
         pred_depth=pred_depth,
         pred_emb_dim=pred_emb_dim,
         pred_attn_heads=pred_attn_heads,
+        pred_cross_attention=pred_cross_attention,
         model_name=model_name,
         cls_tokens=cls_tokens,
         reg_tokens=reg_tokens,
@@ -505,9 +507,11 @@ def main(args, resume_preempt=False, timeout=None):
                         # -- create targets (masked regions of h)
                         if num_global_targets > 0:
                             h_global, h = h[:, :num_global_targets], h[:, num_global_targets:]
-                        h = apply_masks(h, masks_pred)
+                        pred_cat_dim = 1 if pred_cross_attention else 0
+                        h = apply_masks(h, masks_pred, cat_dim=pred_cat_dim)
                         if num_global_targets > 0:
-                            h = torch.cat([h_global.repeat(len(masks_pred), 1, 1), h], dim=1)
+                            h_global = h_global if pred_cat_dim == 1 else h_global.repeat(len(masks_pred), 1, 1)
+                            h = torch.cat([h_global, h], dim=1)
                         # -- standardize targets
                         if target_standardization == 'layer_norm':
                             h = F.layer_norm(h, (h.size(-1),))  # normalize over feature-dim
