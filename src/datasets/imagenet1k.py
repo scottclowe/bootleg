@@ -14,6 +14,7 @@ import numpy as np
 
 from logging import getLogger
 
+from timm.data.loader import MultiEpochsDataLoader
 import torch
 import torchvision
 
@@ -51,7 +52,8 @@ def make_imagenet1k(
     training=True,
     copy_data=False,
     drop_last=None,
-    subset_file=None
+    subset_file=None,
+    use_multi_epochs_loader=False,
 ):
     if drop_last is None:
         drop_last = training
@@ -69,7 +71,8 @@ def make_imagenet1k(
         dataset=dataset,
         num_replicas=world_size,
         rank=rank)
-    data_loader = torch.utils.data.DataLoader(
+    loader_class = MultiEpochsDataLoader if use_multi_epochs_loader else torch.utils.data.DataLoader
+    data_loader = loader_class(
         dataset,
         collate_fn=collator,
         sampler=dist_sampler,

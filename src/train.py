@@ -124,6 +124,7 @@ def main(args, resume_preempt=False, timeout=None):
     image_folder = args['data']['image_folder']
     crop_size = args['data']['crop_size']
     crop_scale = args['data']['crop_scale']
+    use_multi_epochs_loader = args['data']['use_multi_epochs_loader'] = args['data'].get('use_multi_epochs_loader', False)
     # --
 
     # -- MASK
@@ -313,7 +314,9 @@ def main(args, resume_preempt=False, timeout=None):
             root_path=root_path,
             image_folder=image_folder,
             copy_data=copy_data,
-            drop_last=True)
+            drop_last=True,
+            use_multi_epochs_loader=use_multi_epochs_loader,
+        )
     ipe = len(unsupervised_loader)
 
     # -- init optimizer and scheduler
