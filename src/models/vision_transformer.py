@@ -43,20 +43,18 @@ class VisionTransformerPredictor(nn.Module):
         zero_init_mask_tokens=False,
         prefix_tokens=0,
         reg_tokens=0,
+        target_dim=None,
         num_global_targets=0,
         use_rope=False,
         learnable_pos_emb=False,
-        target_dim=None,
-        use_sdpa=False,
         use_layer_scale=False,
         layer_scale_init_values=1e-5,
-        **kwargs
+        use_sdpa=False,
     ):
         super().__init__()
-        target_dim = target_dim or embed_dim
         self.embed_dim = embed_dim
         self.predictor_embed_dim = predictor_embed_dim
-        self.target_dim = target_dim
+        self.target_dim = target_dim = target_dim or embed_dim
         self.predictor_embed = nn.Linear(embed_dim, predictor_embed_dim, bias=True)
         self.mask_token = nn.Parameter(torch.zeros(1, 1, predictor_embed_dim))
         self.num_global_targets = num_global_targets
@@ -101,7 +99,7 @@ class VisionTransformerPredictor(nn.Module):
         # Add register tokens
         # See "Vision Transformers Need Registers" (2023). https://arxiv.org/abs/2309.16588
         assert reg_tokens >= 0
-        self.num_postfix_tokens = self.num_reg_tokens = reg_tokens
+        self.num_reg_tokens = reg_tokens
         if reg_tokens:
             self.reg_tokens = nn.Parameter(torch.zeros(1, reg_tokens, predictor_embed_dim))
         else:
@@ -274,10 +272,9 @@ class VisionTransformer(nn.Module):
         reg_tokens=0,
         use_rope=False,
         learnable_pos_emb=False,
-        use_sdpa=False,
         use_layer_scale=False,
         layer_scale_init_values=1e-5,
-        **kwargs
+        use_sdpa=False,
     ):
         super().__init__()
         self.num_features = self.embed_dim = embed_dim
