@@ -514,8 +514,8 @@ class CrossAttentionBlock(nn.Module):
         )
 
     def forward(self, q, k, **kwargs):
-        y = self.xattn(q, self.norm1(k), **kwargs)
+        x = self.xattn(q, self.norm1(k), **kwargs)
         if self.use_residual:
-            y = q + self.drop_path(y)
-        y = y + self.drop_path(self.mlp(self.norm2(y)))
-        return y
+            x = q + self.drop_path(x)
+        x = x + self.drop_path(self.mlp(self.norm2(x)))
+        return x
