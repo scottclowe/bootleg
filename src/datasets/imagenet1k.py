@@ -80,7 +80,7 @@ def make_imagenet1k(
         drop_last=drop_last,
         pin_memory=pin_mem,
         num_workers=num_workers,
-        persistent_workers=False,
+        persistent_workers=True,
         worker_init_fn=worker_seed_fn,
     )
     logger.info('ImageNet unsupervised data loader created')
