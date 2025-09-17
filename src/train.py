@@ -170,7 +170,7 @@ def main(args, resume_preempt=False, timeout=None):
         folder = args['logging']['folder'] = os.path.join(folder, config_filename)
 
     os.makedirs(folder, exist_ok=True)
-    dump = os.path.join(folder, 'params-ijepa.yaml')
+    dump = os.path.join(folder, "params-pretrain.yaml")
     with open(dump, 'w') as f:
         yaml.dump(args, f)
     # ----------------------------------------------------------------------- #
