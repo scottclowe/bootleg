@@ -181,10 +181,11 @@ class VisionTransformerPredictor(nn.Module):
             x_prefix = x[:, :num_prefix_tokens, :]
             x = x[:, num_prefix_tokens:, :]
 
-        _, N_ctxt, D = x.shape
+        _, Nx, D = x.shape
 
         # Make target tokens
-        y = self.mask_token.repeat(B * num_enc_masks * num_pred_masks, len(masks_y[0][0]), 1)
+        Ny = len(masks_y[0][0])
+        y = self.mask_token.repeat(B * num_enc_masks * num_pred_masks, Ny, 1)
 
         # Handle absolute positional embeddings
         with torch.no_grad() if not self.learnable_pos_emb else nullcontext():
@@ -235,18 +236,19 @@ class VisionTransformerPredictor(nn.Module):
             to_cat.append(self.mask_tokens_global.expand(xy.shape[0], -1, -1))
         if len(to_cat) > 0:
             to_cat.append(xy)
-            xy = torch.cat(to_cat, dim=1)  # (B, pred_reg + enc_prefix + global_tgt + N_ctxt + N_tgt, D)
+            xy = torch.cat(to_cat, dim=1)  # (B, pred_reg + enc_prefix + global_tgt + Nx + Ny, D)
 
         # -- fwd prop
         for blk in self.predictor_blocks:
             xy = blk(xy, rope_emb=rope_embed)
 
-        # -- remove prefix tokens
-        if self.num_reg_tokens + num_prefix_tokens > 0:
-            xy = xy[:, self.num_reg_tokens + num_prefix_tokens:, :]
-
-        # -- remove context tokens
-        y = xy[:, [*range(self.num_global_targets), *range(self.num_global_targets + N_ctxt, xy.shape[1])]]
+        # -- remove prefix and context tokens
+        with torch.no_grad():
+            select = torch.zeros(xy.shape[1], dtype=torch.bool)
+            offset = self.num_reg_tokens + num_prefix_tokens
+            select[offset : offset + self.num_global_targets] = True
+            select[-Ny:] = True
+        y = xy[:, select]
 
         y = self.predictor_norm(y)
         y = self.predictor_proj(y)
@@ -731,7 +733,10 @@ class VisionTransformer(nn.Module):
         elif remove_cls_tokens and self.cls_tokens is not None:
             x = x[:, self.num_cls_tokens:]
         elif remove_reg_tokens and self.reg_tokens is not None:
-            x = x[:, [*range(self.num_cls_tokens), *range(self.num_prefix_tokens, x.shape[1])]]
+            with torch.no_grad():
+                select = torch.ones(x.shape[1], dtype=torch.bool)
+                select[self.num_cls_tokens : self.num_prefix_tokens] = False
+            x = x[:, select]
 
         return x
 
@@ -806,7 +811,10 @@ class VisionTransformer(nn.Module):
             elif remove_cls_tokens and self.cls_tokens is not None:
                 v = v[:, self.num_cls_tokens:]
             elif remove_reg_tokens and self.reg_tokens is not None:
-                v = v[:, [*range(self.num_cls_tokens), *range(self.num_prefix_tokens, v.shape[1])]]
+                with torch.no_grad():
+                    select = torch.ones(v.shape[1], dtype=torch.bool)
+                    select[self.num_cls_tokens : self.num_prefix_tokens] = False
+                v = v[:, select]
 
             targets[k] = v
 
