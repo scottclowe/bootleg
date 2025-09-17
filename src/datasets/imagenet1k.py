@@ -6,6 +6,7 @@
 #
 
 import os
+import random
 import subprocess
 import time
 
@@ -17,6 +18,24 @@ import torch
 import torchvision
 
 logger = getLogger()
+
+
+def worker_seed_fn(worker_id):
+    r"""
+    Seed builtin :mod:`random` and :mod:`numpy`.
+
+    A worker initialization function for :class:`torch.utils.data.DataLoader`
+    objects which seeds builtin :mod:`random` and :mod:`numpy` with the
+    torch seed for the worker.
+
+    Parameters
+    ----------
+    worker_id : int
+        The ID of the worker.
+    """
+    worker_seed = torch.utils.data.get_worker_info().seed
+    random.seed(worker_seed)
+    np.random.seed(worker_seed % 0x1_0000_0000)  # Don't exceed maximum value of 2**32-1
 
 
 def make_imagenet1k(
@@ -58,7 +77,9 @@ def make_imagenet1k(
         drop_last=drop_last,
         pin_memory=pin_mem,
         num_workers=num_workers,
-        persistent_workers=False)
+        persistent_workers=False,
+        worker_init_fn=worker_seed_fn,
+    )
     logger.info('ImageNet unsupervised data loader created')
 
     return dataset, data_loader, dist_sampler
