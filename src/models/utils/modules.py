@@ -408,12 +408,45 @@ class CrossAttention(nn.Module):
         self.proj_drop = nn.Dropout(proj_drop)
         self.use_sdpa = use_sdpa
 
-    def forward(self, q, k, attn_mask=None):
+    def forward(
+        self,
+        q,
+        k,
+        attn_mask=None,
+        rope_emb_q=None,
+        num_prefix_tokens_q=0,
+        rope_emb_k=None,
+        num_prefix_tokens_k=0,
+    ):
         B, Nq, C = q.shape
         Nk = k.shape[1]
         q = self.wq(q).reshape(B, Nq, self.num_heads, self.head_dim).permute(0, 2, 1, 3)
         kv = self.wkv(k).reshape(B, Nk, 2, self.num_heads, self.head_dim).permute(2, 0, 3, 1, 4)
         k, v = kv[0], kv[1]  # (B, num_heads, Nk, D)
+
+        # Rotate query embeddings using RoPE, if rope is specified for them
+        if rope_emb_q is not None:
+            # Split off global/prefix tokens - these do not have positions
+            if num_prefix_tokens_q > 0:
+                q_prefix = q[..., :num_prefix_tokens_q, :]
+                q = q[..., num_prefix_tokens_q:, :]
+            # Apply RoPE to the non-prefix tokens
+            q = apply_rot_embed_cat(q, rope_emb_q).type_as(v)
+            # Recombine global/prefix tokens
+            if num_prefix_tokens_q > 0:
+                q = torch.cat([q_prefix, q], dim=-2)
+
+        # Rotate key embeddings using RoPE, if rope is specified for them
+        if rope_emb_k is not None:
+            # Split off global/prefix tokens - these do not have positions
+            if num_prefix_tokens_k > 0:
+                k_prefix = k[..., :num_prefix_tokens_k, :]
+                k = k[..., num_prefix_tokens_k:, :]
+            # Apply RoPE to the non-prefix tokens
+            k = apply_rot_embed_cat(k, rope_emb_k).type_as(v)
+            # Recombine global/prefix tokens
+            if num_prefix_tokens_k > 0:
+                k = torch.cat([k_prefix, k], dim=-2)
 
         if attn_mask is not None or self.use_sdpa:
             with torch.backends.cuda.sdp_kernel():
@@ -480,8 +513,8 @@ class CrossAttentionBlock(nn.Module):
             drop=drop,
         )
 
-    def forward(self, q, x):
-        y = self.xattn(q, self.norm1(x))
+    def forward(self, q, k, **kwargs):
+        y = self.xattn(q, self.norm1(k), **kwargs)
         if self.use_residual:
             y = q + self.drop_path(y)
         y = y + self.drop_path(self.mlp(self.norm2(y)))
