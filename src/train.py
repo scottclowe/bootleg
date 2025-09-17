@@ -124,7 +124,7 @@ def main(args, resume_preempt=False, timeout=None):
     image_folder = args['data']['image_folder']
     crop_size = args['data']['crop_size']
     crop_scale = args['data']['crop_scale']
-    use_multi_epochs_loader = args['data']['use_multi_epochs_loader'] = args['data'].get('use_multi_epochs_loader', False)
+    use_multi_epochs_loader = args['data']['use_multi_epochs_loader'] = args['data'].get('use_multi_epochs_loader', True)
     # --
 
     # -- MASK
