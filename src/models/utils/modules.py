@@ -74,7 +74,7 @@ class Attention(nn.Module):
         self.use_sdpa = use_sdpa
         self.is_causal = is_causal
 
-    def forward(self, x, attn_mask=None, num_prefix_tokens=0, rope_emb=None):
+    def forward(self, x, attn_mask=None, rope_emb=None):
         B, N, C = x.size()
 
         qkv = self.qkv(x).unflatten(-1, (3, self.num_heads, -1)).permute(2, 0, 3, 1, 4)
@@ -82,6 +82,8 @@ class Attention(nn.Module):
 
         # Rotate q and k embeddings simultaneously using RoPE, if rope is specified
         if rope_emb is not None:
+            num_rope_tokens = rope_emb.shape[-2]
+            num_prefix_tokens = N - num_rope_tokens
             # Split off global/prefix tokens - these do not have positions
             if num_prefix_tokens != 0:
                 qk_prefix = qk[..., :num_prefix_tokens, :]
@@ -360,11 +362,10 @@ class Block(nn.Module):
         attn_mask=None,
         return_attention=False,
         return_intermediaries=False,
-        num_prefix_tokens=0,
         rope_emb=None,
     ):
         xn1 = self.norm1(x)
-        r1, attn = self.attn(xn1, attn_mask=attn_mask, num_prefix_tokens=num_prefix_tokens, rope_emb=rope_emb)
+        r1, attn = self.attn(xn1, attn_mask=attn_mask, rope_emb=rope_emb)
         if return_attention and not return_intermediaries:
             return attn
         r1 = self.ls1(r1)
@@ -408,16 +409,7 @@ class CrossAttention(nn.Module):
         self.proj_drop = nn.Dropout(proj_drop)
         self.use_sdpa = use_sdpa
 
-    def forward(
-        self,
-        q,
-        k,
-        attn_mask=None,
-        rope_emb_q=None,
-        num_prefix_tokens_q=0,
-        rope_emb_k=None,
-        num_prefix_tokens_k=0,
-    ):
+    def forward( self, q, k, attn_mask=None, rope_emb_q=None, rope_emb_k=None):
         B, Nq, C = q.shape
         Nk = k.shape[1]
         q = self.wq(q).reshape(B, Nq, self.num_heads, self.head_dim).permute(0, 2, 1, 3)
@@ -426,26 +418,30 @@ class CrossAttention(nn.Module):
 
         # Rotate query embeddings using RoPE, if rope is specified for them
         if rope_emb_q is not None:
+            num_rope_tokens = rope_emb_q.shape[-2]
+            num_prefix_tokens = Nq - num_rope_tokens
             # Split off global/prefix tokens - these do not have positions
-            if num_prefix_tokens_q != 0:
-                q_prefix = q[..., :num_prefix_tokens_q, :]
-                q = q[..., num_prefix_tokens_q:, :]
+            if num_prefix_tokens != 0:
+                q_prefix = q[..., :num_prefix_tokens, :]
+                q = q[..., num_prefix_tokens:, :]
             # Apply RoPE to the non-prefix tokens
             q = apply_rot_embed_cat(q, rope_emb_q).type_as(v)
             # Recombine global/prefix tokens
-            if num_prefix_tokens_q != 0:
+            if num_prefix_tokens != 0:
                 q = torch.cat([q_prefix, q], dim=-2)
 
         # Rotate key embeddings using RoPE, if rope is specified for them
         if rope_emb_k is not None:
+            num_rope_tokens = rope_emb_k.shape[-2]
+            num_prefix_tokens = Nk - num_rope_tokens
             # Split off global/prefix tokens - these do not have positions
-            if num_prefix_tokens_k != 0:
-                k_prefix = k[..., :num_prefix_tokens_k, :]
-                k = k[..., num_prefix_tokens_k:, :]
+            if num_prefix_tokens != 0:
+                k_prefix = k[..., :num_prefix_tokens, :]
+                k = k[..., num_prefix_tokens:, :]
             # Apply RoPE to the non-prefix tokens
             k = apply_rot_embed_cat(k, rope_emb_k).type_as(v)
             # Recombine global/prefix tokens
-            if num_prefix_tokens_k != 0:
+            if num_prefix_tokens != 0:
                 k = torch.cat([k_prefix, k], dim=-2)
 
         if attn_mask is not None or self.use_sdpa:

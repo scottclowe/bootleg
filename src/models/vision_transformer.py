@@ -234,11 +234,10 @@ class VisionTransformerPredictor(nn.Module):
         if len(to_cat) > 0:
             to_cat.append(x)
             x = torch.cat(to_cat, dim=1)  # (B, pred_reg + enc_prefix + global_tgt + N_ctxt + N_tgt, D)
-        tot_prefix_tokens = self.num_reg_tokens + num_prefix_tokens + self.num_global_targets
 
         # -- fwd prop
         for blk in self.predictor_blocks:
-            x = blk(x, num_prefix_tokens=tot_prefix_tokens, rope_emb=rope_embed)
+            x = blk(x, rope_emb=rope_embed)
 
         # -- remove prefix tokens
         if self.num_reg_tokens + num_prefix_tokens > 0:
@@ -463,9 +462,7 @@ class VisionTransformer(nn.Module):
         for i, blk in enumerate(self.blocks):
             if not requested.difference(reps.keys()):
                 return reps
-            x, hidden = blk(
-                x, return_intermediaries=True, num_prefix_tokens=self.num_prefix_tokens, rope_emb=rope_embed
-            )
+            x, hidden = blk(x, return_intermediaries=True, rope_emb=rope_embed)
             for k, v in hidden.items():
                 reps[f"block{i}.{k}"] = v
 
