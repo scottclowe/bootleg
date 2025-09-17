@@ -447,6 +447,11 @@ def main(args, resume_preempt=False, timeout=None):
         time_pred_meter = AverageMeter()
         time_backward_meter = AverageMeter()
 
+        # Use training mode for trainable modules; use eval mode for target_encoder
+        target_encoder.eval()
+        encoder.train()
+        predictor.train()
+
         # Initialize batch timer
         t_end_batch = time.time()
 
