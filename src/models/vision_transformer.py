@@ -171,7 +171,7 @@ class VisionTransformerPredictor(nn.Module):
         num_pred_masks = len(masks_y)
         B = len(x) // len(masks_x)
 
-        # -- map from encoder-dim to pedictor-dim
+        # -- map from encoder-dim to predictor-dim
         x = self.predictor_embed(x)
 
         # -- split off prefix tokens while we handle positioning
@@ -199,7 +199,7 @@ class VisionTransformerPredictor(nn.Module):
         x = x.repeat(num_pred_masks, 1, 1)
         x = torch.cat([x, pred_tokens], dim=1)
 
-        # -- re-order tokens back into their HW positions within the image
+        # -- get RoPE embeddings for context and target tokens
         rope_embed = self.predictor_rope_embed
         if rope_embed is not None:
             # Positions of context & target tokens
