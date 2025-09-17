@@ -83,13 +83,13 @@ class Attention(nn.Module):
         # Rotate q and k embeddings simultaneously using RoPE, if rope is specified
         if rope_emb is not None:
             # Split off global/prefix tokens - these do not have positions
-            if num_prefix_tokens > 0:
+            if num_prefix_tokens != 0:
                 qk_prefix = qk[..., :num_prefix_tokens, :]
                 qk = qk[..., num_prefix_tokens:, :]
             # Apply RoPE to the non-prefix tokens
             qk = apply_rot_embed_cat(qk, rope_emb).type_as(v)
             # Recombine global/prefix tokens
-            if num_prefix_tokens > 0:
+            if num_prefix_tokens != 0:
                 qk = torch.cat([qk_prefix, qk], dim=-2)
 
         if attn_mask is not None or self.use_sdpa:
@@ -427,25 +427,25 @@ class CrossAttention(nn.Module):
         # Rotate query embeddings using RoPE, if rope is specified for them
         if rope_emb_q is not None:
             # Split off global/prefix tokens - these do not have positions
-            if num_prefix_tokens_q > 0:
+            if num_prefix_tokens_q != 0:
                 q_prefix = q[..., :num_prefix_tokens_q, :]
                 q = q[..., num_prefix_tokens_q:, :]
             # Apply RoPE to the non-prefix tokens
             q = apply_rot_embed_cat(q, rope_emb_q).type_as(v)
             # Recombine global/prefix tokens
-            if num_prefix_tokens_q > 0:
+            if num_prefix_tokens_q != 0:
                 q = torch.cat([q_prefix, q], dim=-2)
 
         # Rotate key embeddings using RoPE, if rope is specified for them
         if rope_emb_k is not None:
             # Split off global/prefix tokens - these do not have positions
-            if num_prefix_tokens_k > 0:
+            if num_prefix_tokens_k != 0:
                 k_prefix = k[..., :num_prefix_tokens_k, :]
                 k = k[..., num_prefix_tokens_k:, :]
             # Apply RoPE to the non-prefix tokens
             k = apply_rot_embed_cat(k, rope_emb_k).type_as(v)
             # Recombine global/prefix tokens
-            if num_prefix_tokens_k > 0:
+            if num_prefix_tokens_k != 0:
                 k = torch.cat([k_prefix, k], dim=-2)
 
         if attn_mask is not None or self.use_sdpa:
