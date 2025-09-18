@@ -284,6 +284,27 @@ class LayerScaleNormFlat(nn.Module):
         return x.mul_(self.gamma / x_scale) if self.inplace else x * (self.gamma / x_scale)
 
 
+def make_layer_scale(dim, layer_scale_method, init_values=1e-5):
+    if not layer_scale_method:
+        ls = nn.Identity()
+    elif layer_scale_method == "fullgrad":
+        ls = LayerScaleFullGrad(dim, init_values=init_values)
+    elif layer_scale_method == "l1":
+        ls = LayerScaleNorm(dim, p=1, init_values=init_values)
+    elif layer_scale_method == "l2":
+        ls = LayerScaleNorm(dim, p=2, init_values=init_values)
+    elif layer_scale_method == "l1flat":
+        ls = LayerScaleNormFlat(p=1, init_values=init_values)
+    elif layer_scale_method == "l2flat":
+        ls = LayerScaleNormFlat(p=2, init_values=init_values)
+    elif layer_scale_method in {"bn", "batchnorm"}:
+        ls = nn.BatchNorm1d(dim, affine=True)
+        ls.weight.data.fill_(init_values)
+    else:
+        ls = LayerScale(dim, init_values=init_values)
+    return ls
+
+
 class Block(nn.Module):
     def __init__(
         self,
@@ -312,24 +333,7 @@ class Block(nn.Module):
             proj_drop=drop,
             use_sdpa=use_sdpa,
         )
-        if not use_layer_scale:
-            ls = nn.Identity()
-        elif use_layer_scale == "fullgrad":
-            ls = LayerScaleFullGrad(dim, init_values=layer_scale_init_values)
-        elif use_layer_scale == "l1":
-            ls = LayerScaleNorm(dim, p=1, init_values=layer_scale_init_values)
-        elif use_layer_scale == "l2":
-            ls = LayerScaleNorm(dim, p=2, init_values=layer_scale_init_values)
-        elif use_layer_scale == "l1flat":
-            ls = LayerScaleNormFlat(p=1, init_values=layer_scale_init_values)
-        elif use_layer_scale == "l2flat":
-            ls = LayerScaleNormFlat(p=2, init_values=layer_scale_init_values)
-        elif use_layer_scale in {"bn", "batchnorm"}:
-            ls = nn.BatchNorm1d(dim, affine=True)
-            ls.weight.data.fill_(layer_scale_init_values)
-        else:
-            ls = LayerScale(dim, init_values=layer_scale_init_values)
-        self.ls1 = ls
+        self.ls1 = make_layer_scale(dim, use_layer_scale, init_values=layer_scale_init_values)
         self.drop_path = DropPath(drop_path) if drop_path > 0. else nn.Identity()
         self.norm2 = norm_layer(dim)
         mlp_hidden_dim = int(dim * mlp_ratio)
@@ -339,24 +343,7 @@ class Block(nn.Module):
             act_layer=act_layer,
             drop=drop,
         )
-        if not use_layer_scale:
-            ls = nn.Identity()
-        elif use_layer_scale == "fullgrad":
-            ls = LayerScaleFullGrad(dim, init_values=layer_scale_init_values)
-        elif use_layer_scale == "l1":
-            ls = LayerScaleNorm(dim, p=1, init_values=layer_scale_init_values)
-        elif use_layer_scale == "l2":
-            ls = LayerScaleNorm(dim, p=2, init_values=layer_scale_init_values)
-        elif use_layer_scale == "l1flat":
-            ls = LayerScaleNormFlat(p=1, init_values=layer_scale_init_values)
-        elif use_layer_scale == "l2flat":
-            ls = LayerScaleNormFlat(p=2, init_values=layer_scale_init_values)
-        elif use_layer_scale in {"bn", "batchnorm"}:
-            ls = nn.BatchNorm1d(dim, affine=True)
-            ls.weight.data.fill_(layer_scale_init_values)
-        else:
-            ls = LayerScale(dim, init_values=layer_scale_init_values)
-        self.ls2 = ls
+        self.ls2 = make_layer_scale(dim, use_layer_scale, init_values=layer_scale_init_values)
 
     def forward(
         self,
