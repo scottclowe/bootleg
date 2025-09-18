@@ -346,6 +346,9 @@ class VisionTransformerPredictorCrossAttention(nn.Module):
         assert prefix_tokens >= 0
         self.num_prefix_tokens = prefix_tokens
         # Can't use register tokens with cross-attention
+        if not self_attn and reg_tokens != 0:
+            reg_tokens = 0
+            print("Warning: Cannot use register tokens without self-attention. Setting reg_tokens to 0")
         assert reg_tokens == 0 or self_attn, "Cannot use register tokens without self-attention"
         self.num_reg_tokens = reg_tokens
         # ------ initialize weights
