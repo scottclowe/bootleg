@@ -97,6 +97,7 @@ def main(args, resume_preempt=False, timeout=None):
     target_names = args['meta']['targets'] = args['meta'].get('targets', ['final'])
     target_reg_tokens = args['meta']['target_reg_tokens'] = args['meta'].get('target_reg_tokens', False)
     target_standardization = args['meta']['target_standardization'] = args['meta'].get('target_standardization', 'layer_norm')
+    multitarget_standardization = args['meta']['multitarget_standardization'] = args['meta'].get('multitarget_standardization', True)
     if not torch.cuda.is_available():
         device = torch.device('cpu')
     else:
@@ -429,25 +430,57 @@ def main(args, resume_preempt=False, timeout=None):
         target_names=target_names,
         num_global_targets=num_global_targets,
         target_standardization=target_standardization,
+        multitarget_standardization=multitarget_standardization,
     ):
         pred_cat_dim = 1 if pred_cross_attention else 0
-        h = torch.cat([hs[k] for k in target_names], dim=-1)  # concat targets
-        B = len(h)
-        # -- create targets (masked regions of h)
-        if num_global_targets > 0:
-            h_global, h = h[:, :num_global_targets], h[:, num_global_targets:]
-        h = apply_masks(h, masks_pred, cat_dim=pred_cat_dim)
-        if num_global_targets > 0:
-            h_global = h_global if pred_cat_dim == 1 else h_global.repeat(len(masks_pred), 1, 1)
-            h = torch.cat([h_global, h], dim=1)
-        # -- standardize targets
-        if target_standardization == 'layer_norm':
-            h = F.layer_norm(h, (h.size(-1),))  # normalize over feature-dim
-        elif target_standardization == 'noop':
-            pass
+        if multitarget_standardization:
+            # Merge features together and standardize jointly
+            # -- Concat all target features first
+            h = torch.cat([hs[k] for k in target_names], dim=-1)
+            # -- Apply masks (need to cut out global targets first)
+            if num_global_targets != 0:
+                h_global, h = h[:, :num_global_targets], h[:, num_global_targets:]
+            h = apply_masks(h, masks_pred, cat_dim=pred_cat_dim)
+            # -- Add back any global targets
+            if num_global_targets != 0:
+                if pred_cat_dim != 1:
+                    h_global = h_global.repeat(len(masks_pred), 1, 1)
+                h = torch.cat([h_global, h], dim=1)
+            # -- Standardize all targets simultaneously
+            if target_standardization == "layer_norm":
+                h = F.layer_norm(h, (h.size(-1),))  # normalize over feature-dim
+            elif target_standardization == "noop":
+                pass
+            else:
+                raise ValueError(f"Unknown target standardization: {target_standardization}")
         else:
-            raise ValueError(f"Unknown target standardization: {target_standardization}")
-        h = repeat_interleave_batch(h, B, repeat=len(masks_enc))
+            # Apply masks and standardize each target separately, then concat
+            # -- Apply masks to each target (need to cut out global targets first)
+            hs_global = {}
+            if num_global_targets != 0:
+                for k in target_names:
+                    hs_global[k] = hs[k][:, :num_global_targets]
+                    hs[k] = hs[k][:, num_global_targets:]
+            for k in target_names:
+                hs[k] = apply_masks(hs[k], masks_pred, cat_dim=pred_cat_dim)
+            # -- Add back any global targets
+            if num_global_targets != 0:
+                for k in target_names:
+                    hs_global_k = hs_global[k]
+                    if pred_cat_dim != 1:
+                        hs_global_k = hs_global_k.repeat(len(masks_pred), 1, 1)
+                    hs[k] = torch.cat([hs_global_k, hs[k]], dim=1)
+            # -- Standardize each target
+            for k in target_names:
+                if target_standardization == "layer_norm":
+                    hs[k] = F.layer_norm(hs[k], (hs[k].size(-1),))  # normalize over feature-dim
+                elif target_standardization == "noop":
+                    pass
+                else:
+                    raise ValueError(f"Unknown target standardization: {target_standardization}")
+            # -- Concat all target features
+            h = torch.cat([hs[k] for k in target_names], dim=-1)
+        h = repeat_interleave_batch(h, len(h), repeat=len(masks_enc))
         return h
 
     def generalized_loss_fn(z, h, loss_name):
