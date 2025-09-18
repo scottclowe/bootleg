@@ -421,6 +421,35 @@ def main(args, resume_preempt=False, timeout=None):
             if epoch % checkpoint_freq == 0:
                 torch.save(save_dict, save_path.format(epoch=f'{epoch}'))
 
+    @torch.no_grad()
+    def prepare_targets(
+        hs,
+        masks_enc,
+        masks_pred,
+        target_names=target_names,
+        num_global_targets=num_global_targets,
+        target_standardization=target_standardization,
+    ):
+        pred_cat_dim = 1 if pred_cross_attention else 0
+        h = torch.cat([hs[k] for k in target_names], dim=-1)  # concat targets
+        B = len(h)
+        # -- create targets (masked regions of h)
+        if num_global_targets > 0:
+            h_global, h = h[:, :num_global_targets], h[:, num_global_targets:]
+        h = apply_masks(h, masks_pred, cat_dim=pred_cat_dim)
+        if num_global_targets > 0:
+            h_global = h_global if pred_cat_dim == 1 else h_global.repeat(len(masks_pred), 1, 1)
+            h = torch.cat([h_global, h], dim=1)
+        # -- standardize targets
+        if target_standardization == 'layer_norm':
+            h = F.layer_norm(h, (h.size(-1),))  # normalize over feature-dim
+        elif target_standardization == 'noop':
+            pass
+        else:
+            raise ValueError(f"Unknown target standardization: {target_standardization}")
+        h = repeat_interleave_batch(h, B, repeat=len(masks_enc))
+        return h
+
     def generalized_loss_fn(z, h, loss_name):
         if hasattr(F, loss_name):
             loss = getattr(F, loss_name)(z, h)
@@ -503,26 +532,7 @@ def main(args, resume_preempt=False, timeout=None):
                             end.record()
                             torch.cuda.synchronize()
                             etime_target_fwd = start.elapsed_time(end)
-                        h = torch.cat([hs[k] for k in target_names], dim=-1)  # concat targets
-                        B = len(h)
-                        if itr == 0:
-                            logger.info(f"target encoder output shape: {h.shape}")
-                        # -- create targets (masked regions of h)
-                        if num_global_targets > 0:
-                            h_global, h = h[:, :num_global_targets], h[:, num_global_targets:]
-                        pred_cat_dim = 1 if pred_cross_attention else 0
-                        h = apply_masks(h, masks_pred, cat_dim=pred_cat_dim)
-                        if num_global_targets > 0:
-                            h_global = h_global if pred_cat_dim == 1 else h_global.repeat(len(masks_pred), 1, 1)
-                            h = torch.cat([h_global, h], dim=1)
-                        # -- standardize targets
-                        if target_standardization == 'layer_norm':
-                            h = F.layer_norm(h, (h.size(-1),))  # normalize over feature-dim
-                        elif target_standardization == 'noop':
-                            pass
-                        else:
-                            raise ValueError(f"Unknown target standardization: {target_standardization}")
-                        h = repeat_interleave_batch(h, B, repeat=len(masks_enc))
+                        h = prepare_targets(hs, masks_enc, masks_pred)
                         if itr == 0:
                             logger.info(f"target encoder reshaped....: {h.shape}")
                         return h, etime_target_fwd
