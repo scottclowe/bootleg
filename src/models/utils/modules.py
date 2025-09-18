@@ -456,6 +456,8 @@ class CrossAttentionBlock(nn.Module):
         drop_path=0.,
         act_layer=nn.GELU,
         norm_layer=nn.LayerNorm,
+        use_layer_scale=False,
+        layer_scale_init_values=1e-5,
         self_attn=False,
         use_residual=True,
         use_sdpa=True,
@@ -488,6 +490,10 @@ class CrossAttentionBlock(nn.Module):
             use_proj=use_residual,
             use_sdpa=use_sdpa,
         )
+        if use_residual:
+            self.ls1 = make_layer_scale(dim, use_layer_scale, init_values=layer_scale_init_values)
+        else:
+            self.ls1 = nn.Identity()
         self.drop_path = DropPath(drop_path) if drop_path > 0. else nn.Identity()
         self.norm2 = norm_layer(dim)
         mlp_hidden_dim = int(dim * mlp_ratio)
@@ -497,14 +503,13 @@ class CrossAttentionBlock(nn.Module):
             act_layer=act_layer,
             drop=drop,
         )
+        self.ls2 = make_layer_scale(dim, use_layer_scale, init_values=layer_scale_init_values)
 
     def forward(self, q, k, attn_mask=None, rope_emb_q=None, rope_emb_k=None):
         if self.self_attn:
-            q = q + self.drop_path(
-                self.self_attn(self.norm0(q), rope_emb=rope_emb_q)
-            )
+            q = q + self.drop_path(self.self_attn(self.norm0(q), rope_emb=rope_emb_q))
         x = self.xattn(q, self.norm1(k), attn_mask=attn_mask, rope_emb_q=rope_emb_q, rope_emb_k=rope_emb_k)
         if self.use_residual:
-            x = q + self.drop_path(x)
-        x = x + self.drop_path(self.mlp(self.norm2(x)))
+            x = q + self.drop_path(self.ls1(x))
+        x = x + self.drop_path(self.ls2(self.mlp(self.norm2(x))))
         return x

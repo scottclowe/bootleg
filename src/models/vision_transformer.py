@@ -282,6 +282,8 @@ class VisionTransformerPredictorCrossAttention(nn.Module):
         num_global_targets=0,
         use_rope=False,
         learnable_pos_emb=False,
+        use_layer_scale=False,
+        layer_scale_init_values=1e-5,
         use_sdpa=False,
         self_attn=False,
     ):
@@ -330,6 +332,8 @@ class VisionTransformerPredictorCrossAttention(nn.Module):
                     attn_drop=attn_drop_rate,
                     drop_path=dpr[i],
                     norm_layer=norm_layer,
+                    use_layer_scale=use_layer_scale,
+                    layer_scale_init_values=layer_scale_init_values,
                     use_sdpa=use_sdpa,
                     self_attn=self_attn,
                 )
