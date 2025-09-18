@@ -124,6 +124,12 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
     write_tag = "probe"
     use_wandb = args_logging["wandb"] = args_logging.get("use_wandb", False)
 
+    if eval_tag is not None:
+        pass
+    elif args_eval.get("config_file") is not None:
+        config_filename = os.path.splitext(os.path.basename(args_eval["config_file"]))[0]
+        eval_tag = args_logging["tag"] = config_filename
+
     # ----------------------------------------------------------------------- #
 
     try:

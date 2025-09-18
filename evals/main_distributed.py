@@ -184,6 +184,7 @@ def launch_evals():
     for f in config_fnames:
         with open(f, 'r') as y_file:
             _params = yaml.load(y_file, Loader=yaml.FullLoader)
+            _params["config_file"] = os.path.splitext(os.path.basename(f))[0]
             nodes = int(_params.get('nodes', nodes))
             tasks_per_node = int(_params.get('tasks_per_node', tasks_per_node))
             configs += [_params]
