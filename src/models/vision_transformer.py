@@ -304,11 +304,15 @@ class VisionTransformerPredictorCrossAttention(nn.Module):
         self.use_rope = use_rope
         self.learnable_pos_emb = learnable_pos_emb
         if self.use_rope:
+            self.encoder_pos_embed = None
             self.predictor_pos_embed = None
             self.predictor_rope_embed = nn.Parameter(self._init_rope_embed(), requires_grad=learnable_pos_emb)
             # predictor_rope_embed shaped (2, 1, h, num_patches, predictor_embed_dim // 2)
             # where h = num_heads or 1 depending on rope method
         else:
+            self.encoder_pos_embed = nn.Parameter(
+                torch.zeros(1, num_patches, embed_dim), requires_grad=learnable_pos_emb
+            )
             self.predictor_pos_embed = nn.Parameter(
                 torch.zeros(1, num_patches, predictor_embed_dim), requires_grad=learnable_pos_emb
             )
@@ -348,6 +352,8 @@ class VisionTransformerPredictorCrossAttention(nn.Module):
         assert reg_tokens == 0 or self_attn, "Cannot use register tokens without self-attention"
         self.num_reg_tokens = reg_tokens
         # ------ initialize weights
+        if self.encoder_pos_embed is not None:
+            self._init_pos_embed(self.encoder_pos_embed.data)  # sincos pos-embed
         if self.predictor_pos_embed is not None:
             self._init_pos_embed(self.predictor_pos_embed.data)  # sincos pos-embed
         self.init_std = init_std
@@ -422,12 +428,13 @@ class VisionTransformerPredictorCrossAttention(nn.Module):
 
         # Handle positional embeddings, either add absolute positions or prepare RoPE
         with torch.no_grad() if not self.learnable_pos_emb else nullcontext():
-            if self.predictor_pos_embed is not None:
-                pos_embed = self.predictor_pos_embed.expand(B, -1, -1)
+            if self.encoder_pos_embed is not None:
                 # -- add positional embedding to context tokens
-                x += apply_masks(pos_embed, masks_x)
+                x += apply_masks(self.encoder_pos_embed.expand(B, -1, -1), masks_x)
+            if self.predictor_pos_embed is not None:
                 # -- add positional embedding to target tokens
-                y_pos_embed = apply_masks(pos_embed, masks_y, cat_dim=1)
+                y_pos_embed = self.predictor_pos_embed.expand(B, -1, -1)
+                y_pos_embed = apply_masks(y_pos_embed, masks_y, cat_dim=1)
                 y_pos_embed = repeat_interleave_batch(y_pos_embed, B, repeat=num_enc_masks)
                 y += y_pos_embed
             # Get RoPE embeddings for context and target tokens
