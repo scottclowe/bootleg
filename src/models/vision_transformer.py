@@ -12,12 +12,8 @@ from functools import partial
 
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 
-from src.utils.tensors import (
-    trunc_normal_,
-    repeat_interleave_batch
-)
+from src.utils.tensors import trunc_normal_, repeat_interleave_batch
 from src.masks.utils import apply_masks
 from .utils.modules import Block, CrossAttentionBlock
 from .utils.patch_embed import PatchEmbed
