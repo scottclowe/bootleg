@@ -30,7 +30,9 @@ class AttentivePooler(nn.Module):
         norm_layer=nn.LayerNorm,
         init_std=0.02,
         qkv_bias=True,
-        complete_block=True
+        complete_block=True,
+        use_proj=None,
+        use_residual=True,
     ):
         super().__init__()
         self.query_tokens = nn.Parameter(torch.zeros(1, num_queries, embed_dim))
@@ -43,14 +45,16 @@ class AttentivePooler(nn.Module):
                 mlp_ratio=mlp_ratio,
                 qkv_bias=qkv_bias,
                 norm_layer=norm_layer,
-                use_residual=False,
+                use_proj=use_proj,
+                use_residual=use_residual,
             )
         else:
+            use_proj = False if use_proj is None else use_proj
             self.cross_attention_block = CrossAttention(
                 dim=embed_dim,
                 num_heads=num_heads,
                 qkv_bias=qkv_bias,
-                use_proj=False,
+                use_proj=use_proj,
             )
 
         self.blocks = None
@@ -75,9 +79,10 @@ class AttentivePooler(nn.Module):
             param.div_(math.sqrt(2.0 * layer_id))
 
         if self.complete_block:
-            rescale(self.cross_attention_block.xattn.proj.weight.data, 1)
+            if hasattr(self.cross_attention_block.xattn.proj, "weight"):
+                rescale(self.cross_attention_block.xattn.proj.weight.data, 1)
             rescale(self.cross_attention_block.mlp.fc2.weight.data, 1)
-        else:
+        elif hasattr(self.cross_attention_block.proj, "weight"):
             rescale(self.cross_attention_block.proj.weight.data, 1)
         if self.blocks is not None:
             for layer_id, layer in enumerate(self.blocks, 1):
@@ -119,6 +124,8 @@ class AttentiveClassifier(nn.Module):
         qkv_bias=True,
         num_classes=1000,
         complete_block=True,
+        use_proj=None,
+        use_residual=True,
     ):
         super().__init__()
         self.pooler = AttentivePooler(
@@ -131,6 +138,8 @@ class AttentiveClassifier(nn.Module):
             init_std=init_std,
             qkv_bias=qkv_bias,
             complete_block=complete_block,
+            use_proj=use_proj,
+            use_residual=use_residual,
         )
         self.linear = nn.Linear(embed_dim, num_classes, bias=True)
 

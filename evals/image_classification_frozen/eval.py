@@ -196,14 +196,27 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
     for ckwargs in classifiers_kwargs:
         if ckwargs["classifier_type"] == "attentive":
             num_heads = ckwargs["num_heads"] or encoder.num_heads
+            complete_block = ckwargs.get("complete_block", True)
+            use_proj = ckwargs.get("use_proj", False)
+            use_residual = ckwargs.get("use_residual", True)
             classifier = AttentiveClassifier(
                 embed_dim=encoder.embed_dim,
                 num_heads=num_heads,
                 depth=ckwargs["num_probe_blocks"],
-                num_classes=num_classes
+                num_classes=num_classes,
+                complete_block=complete_block,
+                use_proj=use_proj,
+                use_residual=use_residual,
             )
-            ckwargs["classifier_type_sh"] = "AttP"
-            classifier_code = f"{ckwargs['classifier_type_sh']}(h{num_heads},b{ckwargs['num_probe_blocks']})"
+            ckwargs["classifier_type_sh"] = "Att"
+            ckwargs["classifier_type_sh"] += "B" if complete_block else "P"
+            extra = ""
+            if use_proj is not None:
+                extra += ",proj"
+            if complete_block:
+                extra += ","
+                extra += "res" if use_residual else "nores"
+            classifier_code = f"{ckwargs['classifier_type_sh']}(h{num_heads},b{ckwargs['num_probe_blocks']}{extra})"
         elif ckwargs["classifier_type"] == "linear":
             class AvgPoolDim1(torch.nn.Module):
                 def __init__(self, prefix_tokens=0):

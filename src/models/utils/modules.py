@@ -459,6 +459,7 @@ class CrossAttentionBlock(nn.Module):
         use_layer_scale=False,
         layer_scale_init_values=1e-5,
         self_attn=False,
+        use_proj=None,
         use_residual=True,
         use_sdpa=True,
     ):
@@ -479,6 +480,7 @@ class CrossAttentionBlock(nn.Module):
                 use_sdpa=use_sdpa,
             )
         self.norm1 = norm_layer(cross_dim)
+        use_proj = use_residual if use_proj is None else use_proj
         self.xattn = CrossAttention(
             dim,
             num_heads=num_heads,
@@ -487,7 +489,7 @@ class CrossAttentionBlock(nn.Module):
             qk_scale=qk_scale,
             attn_drop=attn_drop,
             proj_drop=drop,
-            use_proj=use_residual,
+            use_proj=use_proj,
             use_sdpa=use_sdpa,
         )
         if use_residual:
