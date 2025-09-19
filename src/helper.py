@@ -87,7 +87,8 @@ def init_model(
     use_layer_scale=False,
     layer_scale_init_values=1e-5,
 ):
-    pred_reg_tokens = pred_reg_tokens or reg_tokens
+    if pred_reg_tokens is None:
+        pred_reg_tokens = reg_tokens
     encoder = vit.__dict__[model_name](
         img_size=(crop_size, crop_size),
         patch_size=patch_size,
