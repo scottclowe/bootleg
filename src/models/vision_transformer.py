@@ -787,10 +787,10 @@ class VisionTransformer(nn.Module):
                     elif i % 6 == 3:
                         xi = torch.quantile(im_grid, 0.75, dim=-2, keepdim=False)
                     elif i % 6 == 4:
-                        xi = torch.quantile(im_grid, [0.25, 0.75], dim=-2, keepdim=False)
+                        xi = torch.quantile(im_grid, torch.tensor([0.25, 0.75]), dim=-2, keepdim=False)
                         xi = xi[1] - xi[0]  # interquartile range
                     elif i % 6 == 5:
-                        xi = im_grid.median(dim=-2, keepdim=False)
+                        xi = im_grid.median(dim=-2, keepdim=False).values
                     im_globals.append(xi.reshape(imgs.shape[0], 1, im_target.shape[2]))
                 im_target = torch.cat([*im_globals, im_target], dim=1)
             if image_key in target_names:
