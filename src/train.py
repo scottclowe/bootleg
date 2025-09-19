@@ -93,7 +93,7 @@ def main(args, resume_preempt=False, timeout=None):
     layer_scale_init_values = args['meta']['layer_scale_init_values'] = args['meta'].get('layer_scale_init_values', 1e-5)
     cls_tokens = args['meta']['cls_tokens'] = args['meta'].get('cls_tokens', 0)
     reg_tokens = args['meta']['reg_tokens'] = args['meta'].get('reg_tokens', 0)
-    pred_reg_tokens = args['meta']['pred_reg_tokens'] = args['meta'].get('pred_reg_tokens', reg_tokens)
+    pred_reg_tokens = args['meta']['pred_reg_tokens'] = args['meta'].get('pred_reg_tokens', 0)
     target_names = args['meta']['targets'] = args['meta'].get('targets', ['final'])
     target_reg_tokens = args['meta']['target_reg_tokens'] = args['meta'].get('target_reg_tokens', False)
     target_standardization = args['meta']['target_standardization'] = args['meta'].get('target_standardization', 'layer_norm')
