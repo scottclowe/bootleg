@@ -218,7 +218,8 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
             ckwargs["classifier_type_sh"] += "B" if complete_block else "P"
             extra = ""
             if use_proj is not None:
-                extra += ",proj"
+                extra += ","
+                extra += "proj" if use_proj else "noproj"
             if complete_block:
                 extra += ","
                 extra += "res" if use_residual else "nores"
