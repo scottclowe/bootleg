@@ -335,7 +335,7 @@ class VisionTransformerPredictorCrossAttention(nn.Module):
                     use_layer_scale=use_layer_scale,
                     layer_scale_init_values=layer_scale_init_values,
                     use_sdpa=use_sdpa,
-                    self_attn=self_attn,
+                    self_attn=self_attn and i > 0,  # only use self-attention after first layer
                 )
                 for i in range(depth)
             ]
