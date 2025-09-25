@@ -4,7 +4,7 @@ logging:
   tag: probe-lrs_base-aug-bc_np-nr
   use_wandb: true
 data:
-  root_path: /datasets/
+  root_path: ~/datasets/
   image_folder: imagenet/
   num_classes: 1000
   resolution: 224
