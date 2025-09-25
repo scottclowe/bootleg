@@ -32,6 +32,7 @@ import yaml
 import numpy as np
 
 import torch
+import torch.distributed as dist
 import torch.multiprocessing as mp
 import torch.nn.functional as F
 from torch.nn.parallel import DistributedDataParallel
@@ -227,6 +228,7 @@ def main(args, resume_preempt=False, timeout=None):
                            ('%d', 'time (ms)'))
 
     # -- init model
+    input_dim = (patch_size ** 2) * 3
     num_global_targets = reg_tokens if target_reg_tokens else 0
     encoder, predictor = init_model(
         device=device,
@@ -478,15 +480,34 @@ def main(args, resume_preempt=False, timeout=None):
         h = repeat_interleave_batch(h, len(h), repeat=len(masks_enc))
         return h
 
+    def split_into_target_components(z):
+        n_hidden_targets = len(target_names)
+        if target_names[0].startswith("image"):
+            n_hidden_targets -= 1
+            z_component_img = z[:input_dim].mean(keepdim=True)
+            z = z[input_dim:]
+        z_components = z.reshape(n_hidden_targets, -1).mean(dim=-1)
+        if target_names[0].startswith("image"):
+            z_components = torch.cat([z_component_img, z_components], dim=0)
+        return z_components
+
     def generalized_loss_fn(z, h, loss_name):
         if hasattr(F, loss_name):
-            loss = getattr(F, loss_name)(z, h)
+            loss = getattr(F, loss_name)(z, h, reduction="none")
         elif loss_name == "l1+l2":
-            loss = 0.5 * (F.l1_loss(z, h) + F.mse_loss(z, h))
+            loss = 0.5 * (F.l1_loss(z, h, reduction="none") + F.mse_loss(z, h, reduction="none"))
         else:
             raise ValueError(f"Unknown loss function: {loss_name}")
+        # Take mean over token and feature dimensions, leaving only feature dim
+        loss = loss.mean(dim=[0, 1])
+        # Compute mean of each loss component for logging
+        with torch.no_grad():
+            loss_components = split_into_target_components(loss.detach().clone())
+        if dist.is_initialized() and world_size > 1:
+            dist.all_reduce(loss_components, async_op=True)
+        loss = loss.mean()  # Mean over feature dim
         loss = AllReduce.apply(loss)
-        return loss
+        return loss, loss_components
 
     loss_fn = partial(generalized_loss_fn, loss_name=loss_name)
 
@@ -505,6 +526,7 @@ def main(args, resume_preempt=False, timeout=None):
         torch.manual_seed(global_seed + seed_offset + epoch * world_size)
 
         loss_meter = AverageMeter()
+        loss_component_meters = {k: AverageMeter() for k in target_names}
         maskA_meter = AverageMeter()
         maskB_meter = AverageMeter()
         time_meter = AverageMeter()
@@ -593,7 +615,7 @@ def main(args, resume_preempt=False, timeout=None):
                 with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bfloat16):
                     (h, etime_target_fwd), etime_target = gpu_timer(forward_target, log_timings=log_timings)
                     (z, etime_enc, etime_pred), etime_context = gpu_timer(forward_context, log_timings=log_timings)
-                    loss = loss_fn(z, h)
+                    loss, loss_components = loss_fn(z, h)
 
                 #  Step 2. Backward & step
                 if log_timings:
@@ -630,9 +652,9 @@ def main(args, resume_preempt=False, timeout=None):
                         param_k.data.mul_(a).add_(b * param_q.detach().data)
                     ema_bias = ema_bias_new
 
-                return (float(loss), _new_lr, _new_wd, grad_stats, etime_target_fwd, etime_target, etime_enc, etime_pred, etime_backward)
+                return (float(loss), loss_components, _new_lr, _new_wd, grad_stats, etime_target_fwd, etime_target, etime_enc, etime_pred, etime_backward)
 
-            (loss, _new_lr, _new_wd, grad_stats, etime_target_fwd, etime_target, etime_enc, etime_pred, etime_backward), etime = gpu_timer(train_step)
+            (loss, loss_components, _new_lr, _new_wd, grad_stats, etime_target_fwd, etime_target, etime_enc, etime_pred, etime_backward), etime = gpu_timer(train_step)
             loss_meter.update(loss)
             time_meter.update(etime)
             time_target_fwd_meter.update(etime_target_fwd)
@@ -640,6 +662,8 @@ def main(args, resume_preempt=False, timeout=None):
             time_enc_meter.update(etime_enc)
             time_pred_meter.update(etime_pred)
             time_backward_meter.update(etime_backward)
+            for k, v in zip(target_names, loss_components):
+                loss_component_meters[k].update(v)
 
             # -- Logging
             def log_stats(force=False):
@@ -700,6 +724,8 @@ def main(args, resume_preempt=False, timeout=None):
                             log_dict["Pretraining/stepwise/grad_stats/last_layer"] = grad_stats.last_layer
                             log_dict["Pretraining/stepwise/grad_stats/min"] = grad_stats.min
                             log_dict["Pretraining/stepwise/grad_stats/max"] = grad_stats.max
+                        for k in target_names:
+                            log_dict[f"Pretraining/stepwise/{loss_name}/{k}"] = loss_component_meters[k].val
                         # Send to wandb
                         wandb.log(log_dict, step=total_batches)
 
@@ -743,6 +769,8 @@ def main(args, resume_preempt=False, timeout=None):
                 "Pretraining/epochwise/duration/backward": time_backward_meter.sum / 1000,
                 "Pretraining/epochwise/duration/overall": time.time() - t_start_epoch,
             }
+            for k in target_names:
+                log_dict[f"Pretraining/epochwise/{loss_name}/{k}"] = loss_component_meters[k].avg
             # Send to wandb
             wandb.log(log_dict, step=total_batches)
 
