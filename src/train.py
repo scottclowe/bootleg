@@ -437,19 +437,25 @@ def main(args, resume_preempt=False, timeout=None):
         multitarget_standardization=multitarget_standardization,
     ):
         pred_cat_dim = 1 if pred_cross_attention else 0
+        # Apply masks to each target (need to cut out global targets first)
+        hs_global = {}
+        if num_global_targets != 0:
+            for k in target_names:
+                hs_global[k] = hs[k][:, :num_global_targets]
+                hs[k] = hs[k][:, num_global_targets:]
+        for k in target_names:
+            hs[k] = apply_masks(hs[k], masks_pred, cat_dim=pred_cat_dim)
+        # -- Add back any global targets
+        if num_global_targets != 0:
+            for k in target_names:
+                hs_global_k = hs_global[k]
+                if pred_cat_dim != 1:
+                    hs_global_k = hs_global_k.repeat(len(masks_pred), 1, 1)
+                hs[k] = torch.cat([hs_global_k, hs[k]], dim=1)
         if multitarget_standardization:
             # Merge features together and standardize jointly
             # -- Concat all target features first
             h = torch.cat([hs[k] for k in target_names], dim=-1)
-            # -- Apply masks (need to cut out global targets first)
-            if num_global_targets != 0:
-                h_global, h = h[:, :num_global_targets], h[:, num_global_targets:]
-            h = apply_masks(h, masks_pred, cat_dim=pred_cat_dim)
-            # -- Add back any global targets
-            if num_global_targets != 0:
-                if pred_cat_dim != 1:
-                    h_global = h_global.repeat(len(masks_pred), 1, 1)
-                h = torch.cat([h_global, h], dim=1)
             # -- Standardize all targets simultaneously
             if target_standardization == "layer_norm":
                 h = F.layer_norm(h, (h.size(-1),))  # normalize over feature-dim
@@ -458,22 +464,7 @@ def main(args, resume_preempt=False, timeout=None):
             else:
                 raise ValueError(f"Unknown target standardization: {target_standardization}")
         else:
-            # Apply masks and standardize each target separately, then concat
-            # -- Apply masks to each target (need to cut out global targets first)
-            hs_global = {}
-            if num_global_targets != 0:
-                for k in target_names:
-                    hs_global[k] = hs[k][:, :num_global_targets]
-                    hs[k] = hs[k][:, num_global_targets:]
-            for k in target_names:
-                hs[k] = apply_masks(hs[k], masks_pred, cat_dim=pred_cat_dim)
-            # -- Add back any global targets
-            if num_global_targets != 0:
-                for k in target_names:
-                    hs_global_k = hs_global[k]
-                    if pred_cat_dim != 1:
-                        hs_global_k = hs_global_k.repeat(len(masks_pred), 1, 1)
-                    hs[k] = torch.cat([hs_global_k, hs[k]], dim=1)
+            # Standardize each target individually, then merge features
             # -- Standardize each target
             for k in target_names:
                 if target_standardization == "layer_norm":
