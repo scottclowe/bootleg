@@ -505,7 +505,7 @@ def main(args, resume_preempt=False, timeout=None):
             loss_components = split_into_target_components(loss.detach().clone())
         if dist.is_initialized() and world_size > 1:
             loss_components /= world_size
-            dist.all_reduce(loss_components, async_op=True)
+            dist.reduce(loss_components, dst=0, async_op=True)
         loss = loss.mean()  # Mean over feature dim
         loss = AllReduce.apply(loss)
         return loss, loss_components
