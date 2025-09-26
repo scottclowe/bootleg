@@ -238,6 +238,248 @@ classifiers:
     warmup: 5
     wd_final: 0.0005
     wd_ref: 0.0005
+  - classifier_type: attpool
+    complete_block: false
+    ipe_scale: 1.0
+    lr_final: 0.0
+    lr_ref: 0.001
+    lr_start: 0.001
+    num_heads: null
+    num_probe_blocks: 1
+    warmup: 0.0
+    wd_final: 0.001
+    wd_ref: 0.001
+  - classifier_type: attpool
+    complete_block: false
+    ipe_scale: 1.0
+    lr_final: 0.0
+    lr_ref: 0.001
+    lr_start: 0.001
+    num_heads: null
+    num_probe_blocks: 1
+    warmup: 0.0
+    wd_final: 0.0
+    wd_ref: 0.001
+  - classifier_type: attpool
+    complete_block: false
+    ipe_scale: 1.0
+    lr_final: 0.0
+    lr_ref: 0.0005
+    lr_start: 0.0002
+    num_heads: null
+    num_probe_blocks: 1
+    warmup: 5
+    wd_final: 0.008
+    wd_ref: 0.008
+  - classifier_type: attpool
+    complete_block: false
+    ipe_scale: 1.0
+    lr_final: 0.0
+    lr_ref: 0.0005
+    lr_start: 0.0002
+    num_heads: null
+    num_probe_blocks: 1
+    warmup: 5
+    wd_final: 0.004
+    wd_ref: 0.004
+  - classifier_type: attpool
+    complete_block: false
+    ipe_scale: 1.0
+    lr_final: 0.0
+    lr_ref: 0.0005
+    lr_start: 0.0002
+    num_heads: null
+    num_probe_blocks: 1
+    warmup: 5
+    wd_final: 0.002
+    wd_ref: 0.002
+  - classifier_type: attpool
+    complete_block: false
+    ipe_scale: 1.0
+    lr_final: 0.0
+    lr_ref: 0.0005
+    lr_start: 0.0002
+    num_heads: null
+    num_probe_blocks: 1
+    warmup: 5
+    wd_final: 0.001
+    wd_ref: 0.001
+  - classifier_type: attpool
+    complete_block: false
+    ipe_scale: 1.0
+    lr_final: 0.0
+    lr_ref: 0.0005
+    lr_start: 0.0002
+    num_heads: null
+    num_probe_blocks: 1
+    warmup: 5
+    wd_final: 0.0005
+    wd_ref: 0.0005
+  - classifier_type: attpool
+    complete_block: false
+    ipe_scale: 1.0
+    lr_final: 0.0
+    lr_ref: 0.001
+    lr_start: 0.0002
+    num_heads: null
+    num_probe_blocks: 1
+    warmup: 5
+    wd_final: 0.008
+    wd_ref: 0.008
+  - classifier_type: attpool
+    complete_block: false
+    ipe_scale: 1.0
+    lr_final: 0.0
+    lr_ref: 0.001
+    lr_start: 0.0002
+    num_heads: null
+    num_probe_blocks: 1
+    warmup: 5
+    wd_final: 0.004
+    wd_ref: 0.004
+  - classifier_type: attpool
+    complete_block: false
+    ipe_scale: 1.0
+    lr_final: 0.0
+    lr_ref: 0.001
+    lr_start: 0.0002
+    num_heads: null
+    num_probe_blocks: 1
+    warmup: 5
+    wd_final: 0.002
+    wd_ref: 0.002
+  - classifier_type: attpool
+    complete_block: false
+    ipe_scale: 1.0
+    lr_final: 0.0
+    lr_ref: 0.001
+    lr_start: 0.0002
+    num_heads: null
+    num_probe_blocks: 1
+    warmup: 5
+    wd_final: 0.001
+    wd_ref: 0.001
+  - classifier_type: attpool
+    complete_block: false
+    ipe_scale: 1.0
+    lr_final: 0.0
+    lr_ref: 0.001
+    lr_start: 0.0002
+    num_heads: null
+    num_probe_blocks: 1
+    warmup: 5
+    wd_final: 0.0005
+    wd_ref: 0.0005
+  - classifier_type: attpool
+    complete_block: false
+    ipe_scale: 1.0
+    lr_final: 0.0
+    lr_ref: 0.0015
+    lr_start: 0.0002
+    num_heads: null
+    num_probe_blocks: 1
+    warmup: 5
+    wd_final: 0.008
+    wd_ref: 0.008
+  - classifier_type: attpool
+    complete_block: false
+    ipe_scale: 1.0
+    lr_final: 0.0
+    lr_ref: 0.0015
+    lr_start: 0.0002
+    num_heads: null
+    num_probe_blocks: 1
+    warmup: 5
+    wd_final: 0.004
+    wd_ref: 0.004
+  - classifier_type: attpool
+    complete_block: false
+    ipe_scale: 1.0
+    lr_final: 0.0
+    lr_ref: 0.0015
+    lr_start: 0.0002
+    num_heads: null
+    num_probe_blocks: 1
+    warmup: 5
+    wd_final: 0.002
+    wd_ref: 0.002
+  - classifier_type: attpool
+    complete_block: false
+    ipe_scale: 1.0
+    lr_final: 0.0
+    lr_ref: 0.0015
+    lr_start: 0.0002
+    num_heads: null
+    num_probe_blocks: 1
+    warmup: 5
+    wd_final: 0.001
+    wd_ref: 0.001
+  - classifier_type: attpool
+    complete_block: false
+    ipe_scale: 1.0
+    lr_final: 0.0
+    lr_ref: 0.0015
+    lr_start: 0.0002
+    num_heads: null
+    num_probe_blocks: 1
+    warmup: 5
+    wd_final: 0.0005
+    wd_ref: 0.0005
+  - classifier_type: attpool
+    complete_block: false
+    ipe_scale: 1.0
+    lr_final: 0.0
+    lr_ref: 0.002
+    lr_start: 0.0002
+    num_heads: null
+    num_probe_blocks: 1
+    warmup: 5
+    wd_final: 0.008
+    wd_ref: 0.008
+  - classifier_type: attpool
+    complete_block: false
+    ipe_scale: 1.0
+    lr_final: 0.0
+    lr_ref: 0.002
+    lr_start: 0.0002
+    num_heads: null
+    num_probe_blocks: 1
+    warmup: 5
+    wd_final: 0.004
+    wd_ref: 0.004
+  - classifier_type: attpool
+    complete_block: false
+    ipe_scale: 1.0
+    lr_final: 0.0
+    lr_ref: 0.002
+    lr_start: 0.0002
+    num_heads: null
+    num_probe_blocks: 1
+    warmup: 5
+    wd_final: 0.002
+    wd_ref: 0.002
+  - classifier_type: attpool
+    complete_block: false
+    ipe_scale: 1.0
+    lr_final: 0.0
+    lr_ref: 0.002
+    lr_start: 0.0002
+    num_heads: null
+    num_probe_blocks: 1
+    warmup: 5
+    wd_final: 0.001
+    wd_ref: 0.001
+  - classifier_type: attpool
+    complete_block: false
+    ipe_scale: 1.0
+    lr_final: 0.0
+    lr_ref: 0.002
+    lr_start: 0.0002
+    num_heads: null
+    num_probe_blocks: 1
+    warmup: 5
+    wd_final: 0.0005
+    wd_ref: 0.0005
   - classifier_type: linear
     batchnorm_after_average: true
     batchnorm_before_average: false
