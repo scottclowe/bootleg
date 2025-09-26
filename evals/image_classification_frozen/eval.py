@@ -200,11 +200,15 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
     classifier_type_sh = None
     classifiers_kwargs_use = []
     for ckwargs in classifiers_kwargs:
-        if ckwargs["classifier_type"] == "attentive":
+        if ckwargs["classifier_type"] in {"attentive", "attpool", "attprobe", "attblock"}:
             num_heads = ckwargs["num_heads"] or encoder.num_heads
-            complete_block = ckwargs.get("complete_block", True)
+            complete_block = ckwargs.get("complete_block", ckwargs["classifier_type"] != "attpool")
+            if not complete_block:
+                ckwargs["classifier_type"] = "attpool"
+            elif ckwargs["classifier_type"] == "attpool":
+                raise ValueError("attpool classifier must not use a complete cross-attention block")
             use_proj = ckwargs.get("use_proj", False)
-            use_residual = ckwargs.get("use_residual", True)
+            use_residual = ckwargs.get("use_residual", complete_block)
             classifier = AttentiveClassifier(
                 embed_dim=encoder.embed_dim,
                 num_heads=num_heads,
@@ -224,6 +228,7 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
                 extra += ","
                 extra += "res" if use_residual else "nores"
             classifier_code = f"{ckwargs['classifier_type_sh']}(h{num_heads},b{ckwargs['num_probe_blocks']}{extra})"
+
         elif ckwargs["classifier_type"] == "linear":
             class AvgPoolDim1(torch.nn.Module):
                 def __init__(self, prefix_tokens=0):
@@ -257,6 +262,7 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
             classifier = torch.nn.Sequential(*layers)
             classifier = torch.nn.SyncBatchNorm.convert_sync_batchnorm(classifier)
             classifier_code = ckwargs["classifier_type_sh"]
+
         elif ckwargs["classifier_type"] in {"cls", "cls+reg"}:
             if (ckwargs["classifier_type"] == "cls+reg") or ckwargs.get("include_reg_tokens", False):
                 if (ckwargs["classifier_type"] == "cls+reg") and (reg_tokens < 1):
@@ -285,8 +291,10 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
                     return self.fc(x)
 
             classifier = CLSClassifier(encoder.embed_dim, num_classes, cls_tokens=prefix_tokens_use)
+
         else:
             raise ValueError(f'Unknown classifier type: {ckwargs['classifier_type']}')
+
         classifier = classifier.to(device)
         classifier = DistributedDataParallel(classifier, static_graph=True)
         classifiers.append(classifier)
