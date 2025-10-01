@@ -543,7 +543,7 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
             time_elapsed = time.time() -_GLOBAL_T0 + 5
             # timeout is in minutes, so we have to convert it to seconds
             time_remaining = (timeout - 2) * 60 - time_elapsed
-            if time_epoch * 1.02 > time_remaining:
+            if time_epoch * 1.05 > time_remaining:
                 logger.info(
                     f"Only {time_remaining / 60:.1f} minutes remaining for the job,"
                     f" but an epoch takes {time_epoch / 60:.1f} minutes."
