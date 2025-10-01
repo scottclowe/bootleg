@@ -783,7 +783,7 @@ def main(args, resume_preempt=False, timeout=None):
             # Time elapsed since the job was launched
             time_elapsed = time.time() -_GLOBAL_T0 + 5
             # timeout is in minutes, so we have to convert it to seconds
-            time_remaining = timeout * 60 - time_elapsed
+            time_remaining = (timeout - 2) * 60 - time_elapsed
             if time_epoch * 1.02 > time_remaining:
                 logger.info(
                     f"Only {time_remaining / 60:.1f} minutes remaining for the job,"
