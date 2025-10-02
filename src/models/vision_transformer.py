@@ -281,7 +281,7 @@ class VisionTransformerPredictorCrossAttention(nn.Module):
         use_layer_scale=False,
         layer_scale_init_values=1e-5,
         use_sdpa=False,
-        self_attn=False,
+        self_attn="none",
     ):
         super().__init__()
         self.embed_dim = embed_dim
@@ -335,7 +335,7 @@ class VisionTransformerPredictorCrossAttention(nn.Module):
                     use_layer_scale=use_layer_scale,
                     layer_scale_init_values=layer_scale_init_values,
                     use_sdpa=use_sdpa,
-                    self_attn=self_attn and i > 0,  # only use self-attention after first layer
+                    self_attn="none" if (self_attn == "first") and (i == 0) else self_attn,
                 )
                 for i in range(depth)
             ]
@@ -346,10 +346,10 @@ class VisionTransformerPredictorCrossAttention(nn.Module):
         assert prefix_tokens >= 0
         self.num_prefix_tokens = prefix_tokens
         # Can't use register tokens with cross-attention
-        if not self_attn and reg_tokens != 0:
+        if (self_attn != "none") and (reg_tokens != 0):
             reg_tokens = 0
             print("Warning: Cannot use register tokens without self-attention. Setting reg_tokens to 0")
-        assert reg_tokens == 0 or self_attn, "Cannot use register tokens without self-attention"
+        assert (reg_tokens == 0) or (self_attn != "none"), "Cannot use register tokens without self-attention"
         self.num_reg_tokens = reg_tokens
         # ------ initialize weights
         if self.encoder_pos_embed is not None:
