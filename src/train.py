@@ -86,6 +86,7 @@ def main(args, resume_preempt=False, timeout=None):
     pred_emb_dim = args['meta']['pred_emb_dim']
     pred_attn_heads = args['meta'].get('pred_attn_heads', None)
     pred_cross_attention = args['meta']['pred_cross_attention'] = args['meta'].get('pred_cross_attention', False)
+    pred_self_attn = args['meta']['pred_self_attn'] = args['meta'].get('pred_self_attn', 'none')
     zero_init_mask_tokens = args['meta']['zero_init_mask_tokens'] = args['meta'].get('zero_init_mask_tokens', False)
     zero_init_teacher = args['meta']['zero_init_teacher'] = args['meta'].get('zero_init_teacher', False)
     use_rope = args['meta']['use_rope'] = args['meta'].get('use_rope', False)
@@ -238,6 +239,7 @@ def main(args, resume_preempt=False, timeout=None):
         pred_emb_dim=pred_emb_dim,
         pred_attn_heads=pred_attn_heads,
         pred_cross_attention=pred_cross_attention,
+        pred_self_attn=pred_self_attn,
         model_name=model_name,
         cls_tokens=cls_tokens,
         reg_tokens=reg_tokens,

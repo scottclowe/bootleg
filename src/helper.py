@@ -75,6 +75,7 @@ def init_model(
     pred_emb_dim=384,
     pred_attn_heads=None,
     pred_cross_attention=False,
+    pred_self_attn="none",
     cls_tokens=0,
     reg_tokens=0,
     pred_reg_tokens=None,
@@ -113,6 +114,9 @@ def init_model(
                 target_dim += encoder.embed_dim
 
     pred_name = "vit_predictor_cross_attention" if pred_cross_attention else "vit_predictor"
+    predictor_kwargs = {}
+    if pred_cross_attention:
+        predictor_kwargs["self_attn"] = pred_self_attn
     predictor = vit.__dict__[pred_name](
         grid_size=encoder.grid_size,
         embed_dim=encoder.embed_dim,
@@ -129,6 +133,7 @@ def init_model(
         use_sdpa=use_sdpa,
         use_layer_scale=use_layer_scale,
         layer_scale_init_values=layer_scale_init_values,
+        **predictor_kwargs,
     )
 
     def init_weights(m):
