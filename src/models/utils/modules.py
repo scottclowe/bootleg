@@ -479,7 +479,6 @@ class CrossAttentionBlock(nn.Module):
                 qk_scale=qk_scale,
                 attn_drop=attn_drop,
                 proj_drop=drop,
-                use_proj=True,
                 use_sdpa=use_sdpa,
             )
         self.norm1 = norm_layer(cross_dim)
