@@ -84,9 +84,10 @@ class Attention(nn.Module):
         self.is_causal = is_causal
 
     def forward(self, x, attn_mask=None, rope_emb=None):
-        B, N, C = x.size()
-
-        qkv = self.qkv(x).unflatten(-1, (3, self.num_heads, -1)).permute(2, 0, 3, 1, 4)
+        shape = x.shape
+        B = math.prod(shape[:-2])  # temporarily merge all leading dimension into one batch-like dimension
+        N = shape[-2]
+        qkv = self.qkv(x).view(B, N, 3, self.num_heads, -1).permute(2, 0, 3, 1, 4)  # [3, B, num_heads, N, D]
         qk, v = qkv[:2], qkv[2]  # [2, B, num_heads, N, D] and [B, num_heads, N, D]
 
         # Rotate q and k embeddings simultaneously using RoPE, if rope is specified
@@ -114,7 +115,7 @@ class Attention(nn.Module):
             attn = self.attn_drop(attn)
             x = attn @ v
 
-        x = x.transpose(1, 2).reshape(B, N, C)
+        x = x.transpose(-3, -2).reshape(shape)
         x = self.proj(x)
         x = self.proj_drop(x)
         return x, attn
