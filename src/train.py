@@ -231,6 +231,7 @@ def main(args, resume_preempt=False, timeout=None):
     # -- init model
     input_dim = (patch_size ** 2) * 3
     num_global_targets = reg_tokens if target_reg_tokens else 0
+    stack_pred_masks = pred_cross_attention
     encoder, predictor = init_model(
         device=device,
         patch_size=patch_size,
@@ -440,7 +441,6 @@ def main(args, resume_preempt=False, timeout=None):
         target_standardization=target_standardization,
         multitarget_standardization=multitarget_standardization,
     ):
-        pred_cat_dim = 1 if pred_cross_attention else 0
         # Apply masks to each target (need to cut out global targets first)
         hs_global = {}
         if num_global_targets != 0:
@@ -448,14 +448,16 @@ def main(args, resume_preempt=False, timeout=None):
                 hs_global[k] = hs[k][:, :num_global_targets]
                 hs[k] = hs[k][:, num_global_targets:]
         for k in target_names:
-            hs[k] = apply_masks(hs[k], masks_pred, cat_dim=pred_cat_dim)
+            hs[k] = apply_masks(hs[k], masks_pred, stack=stack_pred_masks)
         # -- Add back any global targets
         if num_global_targets != 0:
             for k in target_names:
                 hs_global_k = hs_global[k]
-                if pred_cat_dim != 1:
+                if stack_pred_masks:
+                    hs_global_k = hs_global_k.unsqueeze(0).expand(len(masks_pred), -1, -1, -1)
+                else:
                     hs_global_k = hs_global_k.repeat(len(masks_pred), 1, 1)
-                hs[k] = torch.cat([hs_global_k, hs[k]], dim=1)
+                hs[k] = torch.cat([hs_global_k, hs[k]], dim=-2)
         if multitarget_standardization:
             # Merge features together and standardize jointly
             # -- Concat all target features first
@@ -501,7 +503,7 @@ def main(args, resume_preempt=False, timeout=None):
         else:
             raise ValueError(f"Unknown loss function: {loss_name}")
         # Take mean over token and feature dimensions, leaving only feature dim
-        loss = loss.mean(dim=[0, 1])
+        loss = loss.mean(dim=tuple(range(loss.ndim - 1)))
         # Compute mean of each loss component for logging
         with torch.no_grad():
             loss_components = split_into_target_components(loss.detach().clone())

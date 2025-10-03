@@ -399,9 +399,10 @@ class CrossAttention(nn.Module):
         self.use_sdpa = use_sdpa
 
     def forward( self, q, k, attn_mask=None, rope_emb_q=None, rope_emb_k=None):
-        B, Nq, C = q.shape
-        Nk = k.shape[1]
-        q = self.wq(q).reshape(B, Nq, self.num_heads, self.head_dim).permute(0, 2, 1, 3)
+        q_shape = q.shape
+        Nq = q_shape[-2]
+        B, Nk, Ck = k.shape
+        q = self.wq(q).unflatten(-1, (self.num_heads, self.head_dim)).transpose(-3, -2)  # (..., num_heads, Nq, D)
         kv = self.wkv(k).reshape(B, Nk, 2, self.num_heads, self.head_dim).permute(2, 0, 3, 1, 4)
         k, v = kv[0], kv[1]  # (B, num_heads, Nk, D)
 
@@ -436,7 +437,7 @@ class CrossAttention(nn.Module):
             xattn = self.attn_drop(xattn)
             x = (xattn @ v)
 
-        x = x.transpose(1, 2).reshape(B, Nq, self.dim)
+        x = x.transpose(-3, -2).reshape(q_shape)
         x = self.proj(x)
         x = self.proj_drop(x)
         return x

@@ -417,6 +417,7 @@ class VisionTransformerPredictorCrossAttention(nn.Module):
         num_enc_masks = len(masks_x)
         num_pred_masks = len(masks_y)
         B = len(x) // len(masks_x)
+        assert num_enc_masks == 1, "Cross-attention predictor only supports a single encoder mask"
 
         # -- split off global context tokens while we handle positioning
         if num_prefix_tokens > 0:
@@ -424,7 +425,7 @@ class VisionTransformerPredictorCrossAttention(nn.Module):
             x = x[:, num_prefix_tokens:, :]
 
         # Make target/query tokens
-        y = self.mask_token.repeat(B * num_enc_masks, len(masks_y[0][0]) * num_pred_masks, 1)
+        y = self.mask_token.repeat(num_pred_masks, B * num_enc_masks, len(masks_y[0][0]), 1)
 
         # Handle positional embeddings, either add absolute positions or prepare RoPE
         with torch.no_grad() if not self.learnable_pos_emb else nullcontext():
@@ -434,8 +435,8 @@ class VisionTransformerPredictorCrossAttention(nn.Module):
             if self.predictor_pos_embed is not None:
                 # -- add positional embedding to target tokens
                 y_pos_embed = self.predictor_pos_embed.expand(B, -1, -1)
-                y_pos_embed = apply_masks(y_pos_embed, masks_y, cat_dim=1)
-                y_pos_embed = repeat_interleave_batch(y_pos_embed, B, repeat=num_enc_masks)
+                y_pos_embed = apply_masks(y_pos_embed, masks_y, stack=True)
+                # y_pos_embed = repeat_interleave_batch(y_pos_embed, B, repeat=num_enc_masks)
                 y += y_pos_embed
             # Get RoPE embeddings for context and target tokens
             if self.predictor_rope_embed is None:
@@ -454,14 +455,14 @@ class VisionTransformerPredictorCrossAttention(nn.Module):
                     index=mx,
                 )
                 # Positions of target tokens
-                my = torch.cat(masks_y, dim=1)
-                my = repeat_interleave_batch(my, B, repeat=num_enc_masks)
+                my = torch.stack(masks_y, dim=0)
+                # my = repeat_interleave_batch(my, B, repeat=num_enc_masks)
                 assert my.shape == y.shape[:2]
-                # expand shapes to (2, B*nE, num_heads, Ny * nP, dim//2)
-                my = my.reshape(1, my.shape[0], 1, my.shape[1], 1)
-                my = my.expand(2, -1, self.predictor_rope_embed.size(2), -1, self.predictor_rope_embed.size(-1))
+                # expand shapes to (2, nP, B*nE, num_heads, Ny, dim//2)
+                my = my.reshape(1, my.shape[0], my.shape[1], 1, my.shape[2], 1)
+                my = my.expand(2, -1, -1, self.predictor_rope_embed.size(2), -1, self.predictor_rope_embed.size(-1))
                 rope_embed_y = torch.gather(
-                    self.predictor_rope_embed.expand(-1, y.shape[0], -1, -1, -1),
+                    self.predictor_rope_embed.expand(-1, y.shape[0], y.shape[1], -1, -1, -1),
                     dim=-2,
                     index=my,
                 )
@@ -474,10 +475,10 @@ class VisionTransformerPredictorCrossAttention(nn.Module):
         to_cat = []
         # -- register tokens
         if self.num_reg_tokens > 0:
-            to_cat.append(self.reg_tokens.expand(y.shape[0], -1, -1))
+            to_cat.append(self.reg_tokens.unsqueeze(0).expand(y.shape[0], y.shape[1], -1, -1))
         # -- global mask tokens
         if self.num_global_targets > 0:
-            to_cat.append(self.mask_tokens_global.expand(y.shape[0], -1, -1))
+            to_cat.append(self.mask_tokens_global.unsqueeze(0).expand(y.shape[0], y.shape[1], -1, -1))
         if len(to_cat) > 0:
             to_cat.append(y)
             y = torch.cat(to_cat, dim=1)  # (B, pred_reg + global_tgt + N_tgt, D)
@@ -488,7 +489,7 @@ class VisionTransformerPredictorCrossAttention(nn.Module):
 
         # -- remove register tokens
         if self.num_reg_tokens > 0:
-            y = y[:, self.num_reg_tokens:, :]
+            y = y[..., self.num_reg_tokens:, :]
 
         y = self.predictor_norm(y)
         y = self.predictor_proj(y)
