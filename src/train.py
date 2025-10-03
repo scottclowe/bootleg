@@ -603,14 +603,13 @@ def main(args, resume_preempt=False, timeout=None):
                         logger.info(f"encoder output shape.......: {z.shape}")
                     if log_timings:
                         mid.record()
-                        torch.cuda.synchronize()
-                        etime_enc = start.elapsed_time(mid)
                     z = predictor(z, masks_enc, masks_pred)
                     if itr == 0:
                         logger.info(f"predictor output shape.....: {z.shape}")
                     if log_timings:
                         end.record()
                         torch.cuda.synchronize()
+                        etime_enc = start.elapsed_time(mid)
                         etime_pred = mid.elapsed_time(end)
                     return z, etime_enc, etime_pred
 
