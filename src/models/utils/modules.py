@@ -470,7 +470,7 @@ class CrossAttentionBlock(nn.Module):
         self.use_residual = use_residual
         self.self_attn = self_attn
         if self.self_attn:
-            assert self_attn in {"first", "second", "none"}, "self_attn must be either 'first', 'second', or 'none'"
+            assert self_attn in {"first", "second", "third", "none"}, "self_attn must be either 'first', 'second', 'third', or 'none'"
         if self.self_attn and self.self_attn != "none":
             self.norm_sa = norm_layer(dim)
             self.self_attn = Attention(
@@ -519,4 +519,6 @@ class CrossAttentionBlock(nn.Module):
         if self.self_attn == "second":
             x = x + self.drop_path(self.self_attn(self.norm_sa(x), rope_emb=rope_emb_q))
         x = x + self.drop_path(self.ls2(self.mlp(self.norm2(x))))
+        if self.self_attn == "third":
+            x = x + self.drop_path(self.self_attn(self.norm_sa(x), rope_emb=rope_emb_q))
         return x
