@@ -475,7 +475,7 @@ class CrossAttentionBlock(nn.Module):
         if self.self_attn_mode and self.self_attn_mode != "none":
             self.norm_sa = norm_layer(dim)
             self.self_attn = Attention(
-                cross_dim,
+                dim,
                 num_heads=num_heads,
                 qkv_bias=qkv_bias,
                 qk_scale=qk_scale,
