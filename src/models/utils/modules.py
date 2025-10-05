@@ -83,7 +83,7 @@ class Attention(nn.Module):
         self.use_sdpa = use_sdpa
         self.is_causal = is_causal
 
-    def forward(self, x, attn_mask=None, rope_emb=None):
+    def forward(self, x, attn_mask=None, rope_emb=None, return_attention=False):
         shape = x.shape
         B = math.prod(shape[:-2])  # temporarily merge all leading dimension into one batch-like dimension
         N = shape[-2]
@@ -118,7 +118,9 @@ class Attention(nn.Module):
         x = x.transpose(-3, -2).reshape(shape)
         x = self.proj(x)
         x = self.proj_drop(x)
-        return x, attn
+        if return_attention:
+            return x, attn
+        return x
 
 
 def drop_path(x, drop_prob: float = 0., training: bool = False):
@@ -355,7 +357,7 @@ class Block(nn.Module):
         rope_emb=None,
     ):
         xn1 = self.norm1(x)
-        r1, attn = self.attn(xn1, attn_mask=attn_mask, rope_emb=rope_emb)
+        r1, attn = self.attn(xn1, attn_mask=attn_mask, rope_emb=rope_emb, return_attention=True)
         if return_attention and not return_intermediaries:
             return attn
         r1 = self.ls1(r1)
