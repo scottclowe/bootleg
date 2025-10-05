@@ -469,8 +469,9 @@ class CrossAttentionBlock(nn.Module):
         cross_dim = cross_dim or dim
         self.use_residual = use_residual
         self.self_attn_mode = self_attn
+        mlp_hidden_dim = int(dim * mlp_ratio)
         if self.self_attn_mode:
-            assert self.self_attn_mode in {"first", "second", "third", "none"}, "self_attn must be either 'first', 'second', 'third', or 'none'"
+            assert self.self_attn_mode in {"first", "second", "third", "secondmlp", "none"}, "self_attn must be either 'first', 'second', 'third', 'secondmlp', or 'none'"
         if self.self_attn_mode and self.self_attn_mode != "none":
             self.norm_sa = norm_layer(dim)
             self.self_attn = Attention(
@@ -483,6 +484,15 @@ class CrossAttentionBlock(nn.Module):
                 use_sdpa=use_sdpa,
             )
             self.ls_sa = make_layer_scale(dim, use_layer_scale, init_values=layer_scale_init_values)
+            if self.self_attn_mode == "secondmlp":
+                self.norm_sa2 = norm_layer(dim)
+                self.mlp_sa = MLP(
+                    in_features=dim,
+                    hidden_features=mlp_hidden_dim,
+                    act_layer=act_layer,
+                    drop=drop,
+                )
+                self.ls_sa2 = make_layer_scale(dim, use_layer_scale, init_values=layer_scale_init_values)
         self.norm1 = norm_layer(cross_dim)
         use_proj = use_residual if use_proj is None else use_proj
         self.xattn = CrossAttention(
@@ -502,7 +512,6 @@ class CrossAttentionBlock(nn.Module):
             self.ls1 = nn.Identity()
         self.drop_path = DropPath(drop_path) if drop_path > 0. else nn.Identity()
         self.norm2 = norm_layer(dim)
-        mlp_hidden_dim = int(dim * mlp_ratio)
         self.mlp = MLP(
             in_features=dim,
             hidden_features=mlp_hidden_dim,
@@ -520,6 +529,8 @@ class CrossAttentionBlock(nn.Module):
         if self.self_attn_mode == "second":
             x = x + self.drop_path(self.ls_sa(self.self_attn(self.norm_sa(x), rope_emb=rope_emb_q)))
         x = x + self.drop_path(self.ls2(self.mlp(self.norm2(x))))
-        if self.self_attn_mode == "third":
+        if self.self_attn_mode in {"third", "secondmlp"}:
             x = x + self.drop_path(self.ls_sa(self.self_attn(self.norm_sa(x), rope_emb=rope_emb_q)))
+            if self.self_attn_mode == "secondmlp":
+                x = x + self.drop_path(self.ls_sa2(self.mlp_sa(self.norm_sa2(x))))
         return x
