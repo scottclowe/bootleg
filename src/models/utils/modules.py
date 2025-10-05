@@ -482,6 +482,7 @@ class CrossAttentionBlock(nn.Module):
                 proj_drop=drop,
                 use_sdpa=use_sdpa,
             )
+            self.ls_sa = make_layer_scale(dim, use_layer_scale, init_values=layer_scale_init_values)
         self.norm1 = norm_layer(cross_dim)
         use_proj = use_residual if use_proj is None else use_proj
         self.xattn = CrossAttention(
@@ -512,13 +513,13 @@ class CrossAttentionBlock(nn.Module):
 
     def forward(self, q, k, attn_mask=None, rope_emb_q=None, rope_emb_k=None):
         if self.self_attn_mode == "first":
-            q = q + self.drop_path(self.self_attn(self.norm_sa(q), rope_emb=rope_emb_q))
+            q = q + self.drop_path(self.ls_sa(self.self_attn(self.norm_sa(q), rope_emb=rope_emb_q)))
         x = self.xattn(q, self.norm1(k), attn_mask=attn_mask, rope_emb_q=rope_emb_q, rope_emb_k=rope_emb_k)
         if self.use_residual:
             x = q + self.drop_path(self.ls1(x))
         if self.self_attn_mode == "second":
-            x = x + self.drop_path(self.self_attn(self.norm_sa(x), rope_emb=rope_emb_q))
+            x = x + self.drop_path(self.ls_sa(self.self_attn(self.norm_sa(x), rope_emb=rope_emb_q)))
         x = x + self.drop_path(self.ls2(self.mlp(self.norm2(x))))
         if self.self_attn_mode == "third":
-            x = x + self.drop_path(self.self_attn(self.norm_sa(x), rope_emb=rope_emb_q))
+            x = x + self.drop_path(self.ls_sa(self.self_attn(self.norm_sa(x), rope_emb=rope_emb_q)))
         return x
