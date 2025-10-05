@@ -468,10 +468,10 @@ class CrossAttentionBlock(nn.Module):
         super().__init__()
         cross_dim = cross_dim or dim
         self.use_residual = use_residual
-        self.self_attn = self_attn
-        if self.self_attn:
-            assert self_attn in {"first", "second", "third", "none"}, "self_attn must be either 'first', 'second', 'third', or 'none'"
-        if self.self_attn and self.self_attn != "none":
+        self.self_attn_mode = self_attn
+        if self.self_attn_mode:
+            assert self.self_attn_mode in {"first", "second", "third", "none"}, "self_attn must be either 'first', 'second', 'third', or 'none'"
+        if self.self_attn_mode and self.self_attn_mode != "none":
             self.norm_sa = norm_layer(dim)
             self.self_attn = Attention(
                 cross_dim,
@@ -511,14 +511,14 @@ class CrossAttentionBlock(nn.Module):
         self.ls2 = make_layer_scale(dim, use_layer_scale, init_values=layer_scale_init_values)
 
     def forward(self, q, k, attn_mask=None, rope_emb_q=None, rope_emb_k=None):
-        if self.self_attn == "first":
+        if self.self_attn_mode == "first":
             q = q + self.drop_path(self.self_attn(self.norm_sa(q), rope_emb=rope_emb_q))
         x = self.xattn(q, self.norm1(k), attn_mask=attn_mask, rope_emb_q=rope_emb_q, rope_emb_k=rope_emb_k)
         if self.use_residual:
             x = q + self.drop_path(self.ls1(x))
-        if self.self_attn == "second":
+        if self.self_attn_mode == "second":
             x = x + self.drop_path(self.self_attn(self.norm_sa(x), rope_emb=rope_emb_q))
         x = x + self.drop_path(self.ls2(self.mlp(self.norm2(x))))
-        if self.self_attn == "third":
+        if self.self_attn_mode == "third":
             x = x + self.drop_path(self.self_attn(self.norm_sa(x), rope_emb=rope_emb_q))
         return x
