@@ -534,14 +534,16 @@ def main(args, resume_preempt=False, timeout=None):
         loss_component_meters = {k: AverageMeter() for k in target_names}
         maskA_meter = AverageMeter()
         maskB_meter = AverageMeter()
-        time_meter = AverageMeter()
-        time_data = AverageMeter()
+        time_data_meter = AverageMeter()
+        time_model_meter = AverageMeter()
         time_target_fwd_meter = AverageMeter()
-        time_target_meter = AverageMeter()
-        time_enc_meter = AverageMeter()
-        time_pred_meter = AverageMeter()
+        time_target_prep_meter = AverageMeter()
+        time_enc_fwd_meter = AverageMeter()
+        time_pred_fwd_meter = AverageMeter()
+        time_loss_meter = AverageMeter()
         time_backward_meter = AverageMeter()
         time_optimizer_meter = AverageMeter()
+        time_teacher_ema_meter = AverageMeter()
 
         # Use training mode for trainable modules; use eval mode for target_encoder
         target_encoder.eval()
@@ -553,13 +555,11 @@ def main(args, resume_preempt=False, timeout=None):
 
         for itr, (udata, masks_enc, masks_pred) in enumerate(unsupervised_loader):
 
-            def load_imgs():
-                # -- unsupervised imgs
-                imgs = udata[0].to(device, non_blocking=True)
-                masks_1 = [u.to(device, non_blocking=True) for u in masks_enc]
-                masks_2 = [u.to(device, non_blocking=True) for u in masks_pred]
-                return (imgs, masks_1, masks_2)
-            imgs, masks_enc, masks_pred = load_imgs()
+            # -- unsupervised imgs
+            imgs = udata[0].to(device, non_blocking=True)
+            masks_enc = [u.to(device, non_blocking=True) for u in masks_enc]
+            masks_pred = [u.to(device, non_blocking=True) for u in masks_pred]
+
             maskA_meter.update(len(masks_enc[0][0]))
             maskB_meter.update(len(masks_pred[0][0]))
 
@@ -568,119 +568,133 @@ def main(args, resume_preempt=False, timeout=None):
 
             # Measure time taken to load the batch
             etime_data = time.time() - t_end_batch
-            time_data.update(etime_data)
+            time_data_meter.update(etime_data)
 
-            def train_step():
-                _new_lr = scheduler.step()
-                _new_wd = wd_scheduler.step()
-                # --
+            # --
+            _new_lr = scheduler.step()
+            _new_wd = wd_scheduler.step()
+            # --
 
-                def forward_target():
-                    with torch.no_grad():
-                        if log_timings:
-                            start = torch.cuda.Event(enable_timing=True)
-                            end = torch.cuda.Event(enable_timing=True)
-                            start.record()
-                        else:
-                            etime_target_fwd = -1.
-                        hs = target_encoder(imgs, target_names=target_names, remove_reg_tokens=not target_reg_tokens)
-                        if log_timings:
-                            end.record()
-                            torch.cuda.synchronize()
-                            etime_target_fwd = start.elapsed_time(end)
-                        h = prepare_targets(hs, masks_enc, masks_pred)
-                        if itr == 0:
-                            logger.info(f"target encoder reshaped....: {h.shape}")
-                        return h, etime_target_fwd
+            if log_timings:
+                event_start_forward = torch.cuda.Event(enable_timing=True)
+                event_end_target_fwd = torch.cuda.Event(enable_timing=True)
+                event_end_target_prep = torch.cuda.Event(enable_timing=True)
+                event_end_enc_fwd = torch.cuda.Event(enable_timing=True)
+                event_end_pred_fwd = torch.cuda.Event(enable_timing=True)
+                event_end_loss = torch.cuda.Event(enable_timing=True)
+                event_end_backward = torch.cuda.Event(enable_timing=True)
+                event_end_optimizer = torch.cuda.Event(enable_timing=True)
+                event_end_teacher_ema = torch.cuda.Event(enable_timing=True)
+                event_start_forward.record()
 
-                def forward_context():
-                    if log_timings:
-                        start = torch.cuda.Event(enable_timing=True)
-                        mid = torch.cuda.Event(enable_timing=True)
-                        end = torch.cuda.Event(enable_timing=True)
-                        start.record()
-                    else:
-                        etime_enc = etime_pred = -1.
-                    z = encoder(imgs, masks_enc)
-                    if itr == 0:
-                        logger.info(f"encoder output shape.......: {z.shape}")
-                    if log_timings:
-                        mid.record()
-                    z = predictor(z, masks_enc, masks_pred)
-                    if itr == 0:
-                        logger.info(f"predictor output shape.....: {z.shape}")
-                    if log_timings:
-                        end.record()
-                        torch.cuda.synchronize()
-                        etime_enc = start.elapsed_time(mid)
-                        etime_pred = mid.elapsed_time(end)
-                    return z, etime_enc, etime_pred
-
-                # Step 1. Forward
-                with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bfloat16):
-                    (h, etime_target_fwd), etime_target = gpu_timer(forward_target, log_timings=log_timings)
-                    (z, etime_enc, etime_pred), etime_context = gpu_timer(forward_context, log_timings=log_timings)
-                    loss, loss_components = loss_fn(z, h)
-
-                #  Step 2. Backward & step
-                if log_timings:
-                    start = torch.cuda.Event(enable_timing=True)
-                    mid = torch.cuda.Event(enable_timing=True)
-                    end = torch.cuda.Event(enable_timing=True)
-                    start.record()
-                else:
-                    etime_backward = -1.
-                    etime_optimizer = -1.
-                if use_bfloat16:
-                    scaler.scale(loss).backward()
-                    if log_timings:
-                        mid.record()
-                    scaler.step(optimizer)
-                    scaler.update()
-                else:
-                    loss.backward()
-                    if log_timings:
-                        mid.record()
-                    optimizer.step()
-                if log_timings:
-                    end.record()
-                    torch.cuda.synchronize()
-                    etime_backward = start.elapsed_time(mid)
-                    etime_optimizer = mid.elapsed_time(end)
-                grad_stats = grad_logger(encoder.named_parameters())
-                optimizer.zero_grad()
-
-                # Step 3. momentum update of target encoder
+            # Step 1. Forward
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bfloat16):
+                # -- Forward pass of teacher encoder to get prediction targets
                 with torch.no_grad():
-                    m = next(momentum_scheduler)
-                    nonlocal ema_bias
-                    ema_bias_new = ema_bias * m
-                    a = m
-                    b = 1.0 - m
-                    if debias_ema:
-                        a *= (1.0 - ema_bias) / (1.0 - ema_bias_new)
-                        b /= (1.0 - ema_bias_new)
-                    for param_q, param_k in zip(encoder.parameters(), target_encoder.parameters()):
-                        param_k.data.mul_(a).add_(b * param_q.detach().data)
-                    ema_bias = ema_bias_new
+                    # -- Step 1.1. Forward pass of teacher encoder
+                    hs = target_encoder(imgs, target_names=target_names, remove_reg_tokens=not target_reg_tokens)
+                    if log_timings:
+                        event_end_target_fwd.record()
+                    # -- Step 1.2. Prepare targets
+                    targets = prepare_targets(hs, masks_enc, masks_pred)
+                    if itr == 0:
+                        logger.info(f"target encoder reshaped....: {targets.shape}")
+                    if log_timings:
+                        event_end_target_prep.record()
 
-                return (float(loss), loss_components, _new_lr, _new_wd, grad_stats, etime_target_fwd, etime_target, etime_enc, etime_pred, etime_backward, etime_optimizer)
+                # -- Step 1.3. Forward pass of context encoder
+                context = encoder(imgs, masks_enc)
+                if itr == 0:
+                    logger.info(f"encoder output shape.......: {context.shape}")
+                if log_timings:
+                    event_end_enc_fwd.record()
+                # -- Step 1.4. Forward pass of predictor
+                pred = predictor(context, masks_enc, masks_pred)
+                if itr == 0:
+                    logger.info(f"predictor output shape.....: {pred.shape}")
+                if log_timings:
+                    event_end_pred_fwd.record()
 
-            (loss, loss_components, _new_lr, _new_wd, grad_stats, etime_target_fwd, etime_target, etime_enc, etime_pred, etime_backward, etime_optimizer), etime = gpu_timer(train_step)
+                # -- Step 1.5. Loss calculation
+                loss, loss_components = loss_fn(pred, targets)
+                if log_timings:
+                    event_end_loss.record()
+
+            # Step 2. Backward pass & optimizer step
+            # -- Step 2.1 Backward pass
+            if use_bfloat16:
+                scaler.scale(loss).backward()
+            else:
+                loss.backward()
+            if log_timings:
+                event_end_backward.record()
+            # -- Step 2.2 Optimizer step
+            if use_bfloat16:
+                scaler.step(optimizer)
+                scaler.update()
+            else:
+                optimizer.step()
+            if log_timings:
+                event_end_optimizer.record()
+            # -- Step 2.3 Log gradient stats
+            grad_stats = grad_logger(encoder.named_parameters())
+            # -- Step 2.4 Clear gradients
+            optimizer.zero_grad()
+
+            # Step 3. momentum update of target encoder
+            with torch.no_grad():
+                m = next(momentum_scheduler)
+                ema_bias_new = ema_bias * m
+                a = m
+                b = 1.0 - m
+                if debias_ema:
+                    a *= (1.0 - ema_bias) / (1.0 - ema_bias_new)
+                    b /= (1.0 - ema_bias_new)
+                for param_q, param_k in zip(encoder.parameters(), target_encoder.parameters()):
+                    param_k.data.mul_(a).add_(b * param_q.detach().data)
+                ema_bias = ema_bias_new
+                if log_timings:
+                    event_end_teacher_ema.record()
+
+            if log_timings:
+                torch.cuda.synchronize()
+                etime_target_fwd = event_start_forward.elapsed_time(event_end_target_fwd)
+                etime_target_prep = event_end_target_fwd.elapsed_time(event_end_target_prep)
+                etime_enc_fwd = event_end_target_prep.elapsed_time(event_end_enc_fwd)
+                etime_pred_fwd = event_end_enc_fwd.elapsed_time(event_end_pred_fwd)
+                etime_loss = event_end_pred_fwd.elapsed_time(event_end_loss)
+                etime_backward = event_end_loss.elapsed_time(event_end_backward)
+                etime_optimizer = event_end_backward.elapsed_time(event_end_optimizer)
+                etime_teacher_ema = event_end_optimizer.elapsed_time(event_end_teacher_ema)
+                etime_model = event_start_forward.elapsed_time(event_end_teacher_ema)
+            else:
+                etime_target_fwd = -1.0
+                etime_target_prep = -1.0
+                etime_enc_fwd = -1.0
+                etime_pred_fwd = -1.0
+                etime_loss = -1.0
+                etime_backward = -1.0
+                etime_optimizer = -1.0
+                etime_teacher_ema = -1.0
+                etime_model = -1.0
+
+            loss = float(loss)
             loss_meter.update(loss)
-            time_meter.update(etime)
+            time_model_meter.update(etime_model)
             time_target_fwd_meter.update(etime_target_fwd)
-            time_target_meter.update(etime_target)
-            time_enc_meter.update(etime_enc)
-            time_pred_meter.update(etime_pred)
+            time_target_prep_meter.update(etime_target_prep)
+            time_enc_fwd_meter.update(etime_enc_fwd)
+            time_pred_fwd_meter.update(etime_pred_fwd)
+            time_loss_meter.update(etime_loss)
             time_backward_meter.update(etime_backward)
             time_optimizer_meter.update(etime_optimizer)
+            time_teacher_ema_meter.update(etime_teacher_ema)
             for k, v in zip(target_names, loss_components):
                 loss_component_meters[k].update(v)
 
             # -- Logging
             def log_stats(force=False):
-                csv_logger.log(epoch + 1, itr, loss, maskA_meter.val, maskB_meter.val, etime)
+                csv_logger.log(epoch + 1, itr, loss, maskA_meter.val, maskB_meter.val, etime_model)
                 if force or (itr % log_freq == 0) or np.isnan(loss) or np.isinf(loss):
                     logger.info('[%d/%d, %5d/%5d] loss: %.3f '
                                 'masks: %.1f %.1f '
@@ -694,7 +708,7 @@ def main(args, resume_preempt=False, timeout=None):
                                    _new_wd,
                                    _new_lr,
                                    torch.cuda.max_memory_allocated() / 1024.**2,
-                                   time_meter.avg))
+                                   time_model_meter.avg))
 
                     if grad_stats is not None:
                         logger.info('[%d/%d, %5d/%5d] grad_stats: [%.2e %.2e] (%.2e, %.2e)'
@@ -724,14 +738,17 @@ def main(args, resume_preempt=False, timeout=None):
                             "Pretraining/stepwise/mask_enc_len": maskA_meter.val,
                             "Pretraining/stepwise/mask_pred_len": maskB_meter.val,
                             "Pretraining/stepwise/duration/dataloader": etime_data,
-                            "Pretraining/stepwise/duration/model": etime / 1000,
+                            "Pretraining/stepwise/duration/model": etime_model / 1000,
                             "Pretraining/stepwise/duration/target_fwd": etime_target_fwd / 1000,
-                            "Pretraining/stepwise/duration/target": etime_target / 1000,
-                            "Pretraining/stepwise/duration/encoder": etime_enc / 1000,
-                            "Pretraining/stepwise/duration/predictor": etime_pred / 1000,
-                            "Pretraining/stepwise/duration/backward": (etime_backward + etime_optimizer) / 1000,
+                            "Pretraining/stepwise/duration/target_prep": etime_target_prep / 1000,
+                            "Pretraining/stepwise/duration/target": (etime_target_fwd + etime_target_prep) / 1000,
+                            "Pretraining/stepwise/duration/encoder": etime_enc_fwd / 1000,
+                            "Pretraining/stepwise/duration/predictor": etime_pred_fwd / 1000,
+                            "Pretraining/stepwise/duration/loss": etime_loss / 1000,
                             "Pretraining/stepwise/duration/backonly": etime_backward / 1000,
                             "Pretraining/stepwise/duration/optimizer": etime_optimizer / 1000,
+                            "Pretraining/stepwise/duration/backward": (etime_backward + etime_optimizer) / 1000,
+                            "Pretraining/stepwise/duration/teacher_ema": etime_teacher_ema / 1000,
                             "Pretraining/stepwise/duration/overall": time.time() - t_end_batch,
                         }
                         if grad_stats is not None:
@@ -775,15 +792,18 @@ def main(args, resume_preempt=False, timeout=None):
                 "Pretraining/epochwise/loss": loss_meter.avg,
                 "Pretraining/epochwise/mask_enc_len": maskA_meter.avg,
                 "Pretraining/epochwise/mask_pred_len": maskB_meter.avg,
-                "Pretraining/epochwise/duration/dataloader": time_data.sum,
-                "Pretraining/epochwise/duration/model": time_meter.sum / 1000,
+                "Pretraining/epochwise/duration/dataloader": time_data_meter.sum,
+                "Pretraining/epochwise/duration/model": time_model_meter.sum / 1000,
                 "Pretraining/epochwise/duration/target_fwd": time_target_fwd_meter.sum / 1000,
-                "Pretraining/epochwise/duration/target": time_target_meter.sum / 1000,
-                "Pretraining/epochwise/duration/encoder": time_enc_meter.sum / 1000,
-                "Pretraining/epochwise/duration/predictor": time_pred_meter.sum / 1000,
-                "Pretraining/epochwise/duration/backward": (time_backward_meter.sum + time_optimizer_meter.sum) / 1000,
+                "Pretraining/epochwise/duration/target_prep": time_target_prep_meter.sum / 1000,
+                "Pretraining/epochwise/duration/target": (time_target_fwd_meter.sum + time_target_prep_meter.sum) / 1000,
+                "Pretraining/epochwise/duration/encoder": time_enc_fwd_meter.sum / 1000,
+                "Pretraining/epochwise/duration/predictor": time_pred_fwd_meter.sum / 1000,
+                "Pretraining/epochwise/duration/loss": time_loss_meter.sum / 1000,
                 "Pretraining/epochwise/duration/backonly": time_backward_meter.sum / 1000,
                 "Pretraining/epochwise/duration/optimizer": time_optimizer_meter.sum / 1000,
+                "Pretraining/epochwise/duration/backward": (time_backward_meter.sum + time_optimizer_meter.sum) / 1000,
+                "Pretraining/epochwise/duration/teacher_ema": time_teacher_ema_meter.sum / 1000,
                 "Pretraining/epochwise/duration/overall": time.time() - t_start_epoch,
             }
             for k in target_names:
