@@ -541,6 +541,7 @@ def main(args, resume_preempt=False, timeout=None):
         time_enc_meter = AverageMeter()
         time_pred_meter = AverageMeter()
         time_backward_meter = AverageMeter()
+        time_optimizer_meter = AverageMeter()
 
         # Use training mode for trainable modules; use eval mode for target_encoder
         target_encoder.eval()
@@ -624,21 +625,28 @@ def main(args, resume_preempt=False, timeout=None):
                 #  Step 2. Backward & step
                 if log_timings:
                     start = torch.cuda.Event(enable_timing=True)
+                    mid = torch.cuda.Event(enable_timing=True)
                     end = torch.cuda.Event(enable_timing=True)
                     start.record()
                 else:
                     etime_backward = -1.
+                    etime_optimizer = -1.
                 if use_bfloat16:
                     scaler.scale(loss).backward()
+                    if log_timings:
+                        mid.record()
                     scaler.step(optimizer)
                     scaler.update()
                 else:
                     loss.backward()
+                    if log_timings:
+                        mid.record()
                     optimizer.step()
                 if log_timings:
                     end.record()
                     torch.cuda.synchronize()
-                    etime_backward = start.elapsed_time(end)
+                    etime_backward = start.elapsed_time(mid)
+                    etime_optimizer = mid.elapsed_time(end)
                 grad_stats = grad_logger(encoder.named_parameters())
                 optimizer.zero_grad()
 
@@ -656,9 +664,9 @@ def main(args, resume_preempt=False, timeout=None):
                         param_k.data.mul_(a).add_(b * param_q.detach().data)
                     ema_bias = ema_bias_new
 
-                return (float(loss), loss_components, _new_lr, _new_wd, grad_stats, etime_target_fwd, etime_target, etime_enc, etime_pred, etime_backward)
+                return (float(loss), loss_components, _new_lr, _new_wd, grad_stats, etime_target_fwd, etime_target, etime_enc, etime_pred, etime_backward, etime_optimizer)
 
-            (loss, loss_components, _new_lr, _new_wd, grad_stats, etime_target_fwd, etime_target, etime_enc, etime_pred, etime_backward), etime = gpu_timer(train_step)
+            (loss, loss_components, _new_lr, _new_wd, grad_stats, etime_target_fwd, etime_target, etime_enc, etime_pred, etime_backward, etime_optimizer), etime = gpu_timer(train_step)
             loss_meter.update(loss)
             time_meter.update(etime)
             time_target_fwd_meter.update(etime_target_fwd)
@@ -666,6 +674,7 @@ def main(args, resume_preempt=False, timeout=None):
             time_enc_meter.update(etime_enc)
             time_pred_meter.update(etime_pred)
             time_backward_meter.update(etime_backward)
+            time_optimizer_meter.update(etime_optimizer)
             for k, v in zip(target_names, loss_components):
                 loss_component_meters[k].update(v)
 
@@ -720,7 +729,9 @@ def main(args, resume_preempt=False, timeout=None):
                             "Pretraining/stepwise/duration/target": etime_target / 1000,
                             "Pretraining/stepwise/duration/encoder": etime_enc / 1000,
                             "Pretraining/stepwise/duration/predictor": etime_pred / 1000,
-                            "Pretraining/stepwise/duration/backward": etime_backward / 1000,
+                            "Pretraining/stepwise/duration/backward": (etime_backward + etime_optimizer) / 1000,
+                            "Pretraining/stepwise/duration/backonly": etime_backward / 1000,
+                            "Pretraining/stepwise/duration/optimizer": etime_optimizer / 1000,
                             "Pretraining/stepwise/duration/overall": time.time() - t_end_batch,
                         }
                         if grad_stats is not None:
@@ -770,7 +781,9 @@ def main(args, resume_preempt=False, timeout=None):
                 "Pretraining/epochwise/duration/target": time_target_meter.sum / 1000,
                 "Pretraining/epochwise/duration/encoder": time_enc_meter.sum / 1000,
                 "Pretraining/epochwise/duration/predictor": time_pred_meter.sum / 1000,
-                "Pretraining/epochwise/duration/backward": time_backward_meter.sum / 1000,
+                "Pretraining/epochwise/duration/backward": (time_backward_meter.sum + time_optimizer_meter.sum) / 1000,
+                "Pretraining/epochwise/duration/backonly": time_backward_meter.sum / 1000,
+                "Pretraining/epochwise/duration/optimizer": time_optimizer_meter.sum / 1000,
                 "Pretraining/epochwise/duration/overall": time.time() - t_start_epoch,
             }
             for k in target_names:
