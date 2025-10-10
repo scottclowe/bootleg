@@ -347,6 +347,10 @@ class VisionTransformerPredictorCrossAttention(nn.Module):
         self.num_prefix_tokens = prefix_tokens
         assert (reg_tokens == 0) or (self_attn != "none"), "Cannot use register tokens without self-attention"
         self.num_reg_tokens = reg_tokens
+        if reg_tokens:
+            self.reg_tokens = nn.Parameter(torch.zeros(1, reg_tokens, predictor_embed_dim))
+        else:
+            self.reg_tokens = None
         # ------ initialize weights
         if self.encoder_pos_embed is not None:
             self._init_pos_embed(self.encoder_pos_embed.data)  # sincos pos-embed
@@ -397,6 +401,8 @@ class VisionTransformerPredictorCrossAttention(nn.Module):
             trunc_normal_(m.weight, std=self.init_std)
             if m.bias is not None:
                 nn.init.constant_(m.bias, 0)
+        if self.reg_tokens is not None:
+            nn.init.normal_(self.reg_tokens, std=1e-6)
 
     def forward(self, x, masks_x, masks_y, num_prefix_tokens=None):
         assert (masks_y is not None) and (masks_x is not None), 'Cannot run predictor without mask indices'
