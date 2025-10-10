@@ -483,7 +483,7 @@ class VisionTransformerPredictorCrossAttention(nn.Module):
             to_cat.append(self.mask_tokens_global.unsqueeze(0).expand(y.shape[0], y.shape[1], -1, -1))
         if len(to_cat) > 0:
             to_cat.append(y)
-            y = torch.cat(to_cat, dim=1)  # (B, pred_reg + global_tgt + N_tgt, D)
+            y = torch.cat(to_cat, dim=-2)  # (nP, B*nE, pred_reg + global_tgt + Ny, D)
 
         # -- fwd prop
         for blk in self.predictor_blocks:
