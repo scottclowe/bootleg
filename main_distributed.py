@@ -10,11 +10,13 @@ import logging
 import os
 import pprint
 import sys
+import time
 import yaml
 
 import submitit
 
 from src.train import main as app_main
+from src.slurm_node_tracker import NodeFailureTracker, is_recoverable_error
 
 logging.basicConfig(stream=sys.stdout, level=logging.INFO)
 logger = logging.getLogger()
@@ -71,18 +73,36 @@ parser.add_argument(
     help='path to checkpoint to resume from')
 
 
+
 class Trainer:
 
-    def __init__(self, fname='configs.yaml', load_model=None, cpus_per_task=8, timeout=None):
+    def __init__(
+        self,
+        fname='configs.yaml',
+        load_model=None,
+        cpus_per_task=8,
+        timeout=None,
+    ):
         self.fname = fname
         self.load_model = load_model
         self.cpus_per_task = cpus_per_task
         self.timeout = timeout
 
+        # Initialize node tracker
+        self.node_tracker = NodeFailureTracker()
+
     def __call__(self):
         fname = self.fname
         load_model = self.load_model
         logger.info(f'called-params {fname}')
+
+        # Log current node info
+        current_nodes = self.node_tracker.get_current_nodes()
+        logger.info(f"Running on nodes: {current_nodes}")
+
+        # Show exclusion statistics
+        stats = self.node_tracker.get_statistics()
+        logger.info(f"Node failure statistics: {stats}")
 
         # -- load script params
         params = None
@@ -99,14 +119,74 @@ class Trainer:
         params['config_file'] = fname
 
         resume_preempt = False if load_model is None else load_model
-        app_main(args=params, resume_preempt=resume_preempt, timeout=self.timeout)
+
+        try:
+            # Run training
+            app_main(args=params, resume_preempt=resume_preempt, timeout=self.timeout)
+
+            # Success! Clear failure records
+            logger.info("Training completed successfully!")
+            self.node_tracker.record_success()
+
+        except Exception as e:
+            error_type = type(e).__name__
+
+            # Clean up old data
+            self.node_tracker.cleanup_old_data()
+
+            if is_recoverable_error(e):
+                logger.error(f"Recoverable error detected ({error_type}): {e}")
+
+                # Record failure for current nodes
+                self.node_tracker.record_failure()
+
+                # Show updated statistics
+                stats = self.node_tracker.get_statistics()
+                logger.info(f"Updated failure statistics: {stats}")
+
+                # Trigger requeue
+                SLURM_JOB_ID = os.environ["SLURM_JOB_ID"]
+                logger.info(f"Requeuing job {SLURM_JOB_ID}...")
+                import subprocess
+                subprocess.run(["scontrol", "requeue", SLURM_JOB_ID], check=True)
+                logger.info(f"Waiting for job to be requeued.")
+                time.sleep(300)  # wait for the job to be requeued
+                raise submitit.core.utils.UncompletedJobError(f"Job failed with {error_type}, requeuing") from e
+            else:
+                # Unrecoverable error
+                logger.error(f"Unrecoverable error ({error_type}): {e}")
+
+                logger.error("Job will not be requeued")
+                raise
 
     def checkpoint(self):
-        fb_trainer = Trainer(self.fname, True, timeout=self.timeout)
+        # Get nodes to exclude for next attempt
+        exclude_param = self.node_tracker.get_exclude_param()
+        if exclude_param:
+            logger.info(f"Will exclude nodes on requeue: {exclude_param}")
+            os.environ['REQUEUE_EXCLUDE_NODES'] = exclude_param
+
+        # Create new trainer with same settings
+        fb_trainer = Trainer(
+            self.fname,
+            True,
+            cpus_per_task=self.cpus_per_task,
+            timeout=self.timeout,
+        )
         return submitit.helpers.DelayedSubmission(fb_trainer,)
 
 
 def launch():
+    # Check for nodes to exclude from previous failures (set in checkpoint())
+    exclude_from_requeue = os.environ.get('REQUEUE_EXCLUDE_NODES', '')
+
+    if exclude_from_requeue:
+        logger.info(f"Excluding nodes from previous failures: {exclude_from_requeue}")
+        if args.exclude:
+            args.exclude = f"{args.exclude},{exclude_from_requeue}"
+        else:
+            args.exclude = exclude_from_requeue
+
     executor = submitit.AutoExecutor(
         folder=os.path.join(args.folder, 'job_%j'),
         slurm_max_num_timeout=200,
@@ -135,7 +215,12 @@ def launch():
     jobs, trainers = [], []
     with executor.batch():
         for cf in config_fnames:
-            fb_trainer = Trainer(cf, args.resume_from, cpus_per_task=args.cpus_per_task, timeout=args.time)
+            fb_trainer = Trainer(
+                cf,
+                args.resume_from,
+                cpus_per_task=args.cpus_per_task,
+                timeout=args.time,
+            )
             job = executor.submit(fb_trainer,)
             trainers.append(fb_trainer)
             jobs.append(job)

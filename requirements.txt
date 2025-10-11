@@ -1,3 +1,4 @@
+filelock
 numpy
 opencv-python
 pyyaml

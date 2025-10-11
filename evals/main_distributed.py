@@ -16,6 +16,8 @@ from inspect import getsourcefile
 
 import submitit
 
+from src.slurm_node_tracker import NodeFailureTracker, is_recoverable_error
+
 DIRNAME = os.path.dirname(os.path.dirname(os.path.abspath(getsourcefile(lambda: 0))))
 sys.path.insert(0, DIRNAME)
 from evals.scaffold import main as eval_main
@@ -81,7 +83,14 @@ parser.add_argument(
 
 class Trainer:
 
-    def __init__(self, args_eval=None, resume_preempt=None, cpus_per_task=8, timeout=None, pretrained_checkpoint=None):
+    def __init__(
+        self,
+        args_eval=None,
+        resume_preempt=None,
+        cpus_per_task=8,
+        timeout=None,
+        pretrained_checkpoint=None,
+    ):
         self.eval_name = args_eval['eval_name']
         self.args_eval = args_eval
         self.resume_preempt = resume_preempt
@@ -89,10 +98,21 @@ class Trainer:
         self.timeout = timeout
         self.pretrained_checkpoint = pretrained_checkpoint
 
+        # Initialize node tracker
+        self.node_tracker = NodeFailureTracker()
+
     def __call__(self):
         eval_name = self.eval_name
         args_eval = self.args_eval
         resume_preempt = self.resume_preempt
+
+        # Log current node info
+        current_nodes = self.node_tracker.get_current_nodes()
+        logger.info(f"Running on nodes: {current_nodes}")
+
+        # Show exclusion statistics
+        stats = self.node_tracker.get_statistics()
+        logger.info(f"Node failure statistics: {stats}")
 
         logger.info('loaded eval params...')
         pp = pprint.PrettyPrinter(indent=4)
@@ -101,18 +121,66 @@ class Trainer:
         # -- overwrite number of data workers
         args_eval['data']['num_workers'] = min(args_eval['data']['num_workers'], self.cpus_per_task)
 
-        eval_main(
-            eval_name,
-            args_eval=args_eval,
-            resume_preempt=resume_preempt,
+        try:
+            # Run training
+            eval_main(
+                eval_name,
+                args_eval=args_eval,
+                resume_preempt=resume_preempt,
+                timeout=self.timeout,
+                pretrained_checkpoint=self.pretrained_checkpoint,
+            )
+
+            # Success! Clear failure records
+            logger.info("Training completed successfully!")
+            self.node_tracker.record_success()
+
+        except Exception as e:
+            error_type = type(e).__name__
+
+            # Clean up old data
+            self.node_tracker.cleanup_old_data()
+
+            if is_recoverable_error(e):
+                logger.error(f"Recoverable error detected ({error_type}): {e}")
+
+                # Record failure for current nodes
+                self.node_tracker.record_failure()
+
+                # Show updated statistics
+                stats = self.node_tracker.get_statistics()
+                logger.info(f"Updated failure statistics: {stats}")
+
+                # Trigger requeue
+                SLURM_JOB_ID = os.environ["SLURM_JOB_ID"]
+                logger.info(f"Requeuing job {SLURM_JOB_ID}...")
+                import subprocess
+                subprocess.run(["scontrol", "requeue", SLURM_JOB_ID], check=True)
+                logger.info(f"Waiting for job to be requeued.")
+                time.sleep(300)  # wait for the job to be requeued
+                raise submitit.core.utils.UncompletedJobError(f"Job failed with {error_type}, requeuing") from e
+            else:
+                # Unrecoverable error
+                logger.error(f"Unrecoverable error ({error_type}): {e}")
+
+                logger.error("Job will not be requeued")
+                raise
+
+    def checkpoint(self):
+        # Get nodes to exclude for next attempt
+        exclude_param = self.node_tracker.get_exclude_param()
+        if exclude_param:
+            logger.info(f"Will exclude nodes on requeue: {exclude_param}")
+            os.environ['REQUEUE_EXCLUDE_NODES'] = exclude_param
+
+        # Create new trainer with same settings
+        fb_trainer = Trainer(
+            self.args_eval,
+            True,
             timeout=self.timeout,
             pretrained_checkpoint=self.pretrained_checkpoint,
         )
-
-    def checkpoint(self):
-        fb_trainer = Trainer(self.args_eval, True, timeout=self.timeout, pretrained_checkpoint=self.pretrained_checkpoint)
         return submitit.helpers.DelayedSubmission(fb_trainer,)
-
 
 def launch_evals_with_parsed_args(
     args_for_evals,
