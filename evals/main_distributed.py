@@ -149,8 +149,8 @@ def launch_evals_with_parsed_args(
         for ae in args_for_evals:
             fb_trainer = Trainer(
                 ae,
-                cpus_per_task=args.cpus_per_task,
-                timeout=args.time,
+                cpus_per_task=kwargs["cpus_per_task"],
+                timeout=timeout,
                 pretrained_checkpoint=pretrained_checkpoint,
             )
             job = executor.submit(fb_trainer,)
