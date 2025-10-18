@@ -488,7 +488,7 @@ def main(args, resume_preempt=False, timeout=None):
         n_hidden_targets = len(target_names)
         if target_names[0].startswith("image"):
             n_hidden_targets -= 1
-            z_component_img = z[:input_dim].mean(keepdim=True)
+            z_component_img = z[:input_dim].mean(dim=-1, keepdim=True)
             z = z[input_dim:]
         z_components = z.reshape(n_hidden_targets, -1).mean(dim=-1)
         if target_names[0].startswith("image"):
