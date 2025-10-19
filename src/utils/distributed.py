@@ -6,11 +6,10 @@
 #
 
 import os
+from logging import getLogger
 
 import torch
 import torch.distributed as dist
-
-from logging import getLogger
 
 logger = getLogger()
 
@@ -19,11 +18,11 @@ def init_distributed(port=None, rank_and_world_size=(None, None)):
 
     if port is not None:
         pass
-    elif 'MASTER_PORT' in os.environ:
-        port = int(os.environ.get('MASTER_PORT'))
-    elif 'SLURM_JOB_ID' in os.environ:
+    elif "MASTER_PORT" in os.environ:
+        port = int(os.environ.get("MASTER_PORT"))
+    elif "SLURM_JOB_ID" in os.environ:
         # Use SLURM_JOB_ID to create a unique port number
-        port = 49152 + (int(os.environ['SLURM_JOB_ID']) % 16384)
+        port = 49152 + (int(os.environ["SLURM_JOB_ID"]) % 16384)
     else:
         port = 40113
 
@@ -31,27 +30,24 @@ def init_distributed(port=None, rank_and_world_size=(None, None)):
         return dist.get_world_size(), dist.get_rank()
 
     rank, world_size = rank_and_world_size
-    os.environ['MASTER_ADDR'] = 'localhost'
+    os.environ["MASTER_ADDR"] = "localhost"
 
     if (rank is None) or (world_size is None):
         try:
-            world_size = int(os.environ['SLURM_NTASKS'])
-            rank = int(os.environ['SLURM_PROCID'])
-            os.environ['MASTER_ADDR'] = os.environ['HOSTNAME']
+            world_size = int(os.environ["SLURM_NTASKS"])
+            rank = int(os.environ["SLURM_PROCID"])
+            os.environ["MASTER_ADDR"] = os.environ["HOSTNAME"]
         except Exception:
-            logger.info('SLURM vars not set (distributed training not available)')
+            logger.info("SLURM vars not set (distributed training not available)")
             world_size, rank = 1, 0
             return world_size, rank
 
     try:
-        os.environ['MASTER_PORT'] = str(port)
-        torch.distributed.init_process_group(
-            backend='nccl',
-            world_size=world_size,
-            rank=rank)
+        os.environ["MASTER_PORT"] = str(port)
+        torch.distributed.init_process_group(backend="nccl", world_size=world_size, rank=rank)
     except Exception as e:
         world_size, rank = 1, 0
-        logger.info(f'distributed training not available {e}')
+        logger.info(f"distributed training not available {e}")
 
     return world_size, rank
 
@@ -60,11 +56,7 @@ class AllGather(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, x):
-        if (
-            dist.is_available()
-            and dist.is_initialized()
-            and (dist.get_world_size() > 1)
-        ):
+        if dist.is_available() and dist.is_initialized() and (dist.get_world_size() > 1):
             x = x.contiguous()
             outputs = [torch.zeros_like(x) for _ in range(dist.get_world_size())]
             dist.all_gather(outputs, x)
@@ -73,11 +65,7 @@ class AllGather(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grads):
-        if (
-            dist.is_available()
-            and dist.is_initialized()
-            and (dist.get_world_size() > 1)
-        ):
+        if dist.is_available() and dist.is_initialized() and (dist.get_world_size() > 1):
             s = (grads.shape[0] // dist.get_world_size()) * dist.get_rank()
             e = (grads.shape[0] // dist.get_world_size()) * (dist.get_rank() + 1)
             grads = grads.contiguous()
@@ -90,11 +78,7 @@ class AllReduceSum(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, x):
-        if (
-            dist.is_available()
-            and dist.is_initialized()
-            and (dist.get_world_size() > 1)
-        ):
+        if dist.is_available() and dist.is_initialized() and (dist.get_world_size() > 1):
             x = x.contiguous()
             dist.all_reduce(x)
         return x
@@ -108,11 +92,7 @@ class AllReduce(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, x):
-        if (
-            dist.is_available()
-            and dist.is_initialized()
-            and (dist.get_world_size() > 1)
-        ):
+        if dist.is_available() and dist.is_initialized() and (dist.get_world_size() > 1):
             x = x.contiguous() / dist.get_world_size()
             dist.all_reduce(x)
         return x

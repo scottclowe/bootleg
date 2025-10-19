@@ -20,43 +20,31 @@ try:
     # --          SURE TO UPDATE THIS TO GET LOCAL-RANK ON NODE, OR ENSURE
     # --          THAT YOUR JOBS ARE LAUNCHED WITH ONLY 1 DEVICE VISIBLE
     # --          TO EACH PROCESS
-    os.environ['CUDA_VISIBLE_DEVICES'] = os.environ['SLURM_LOCALID']
+    os.environ["CUDA_VISIBLE_DEVICES"] = os.environ["SLURM_LOCALID"]
 except Exception:
     pass
 
 import copy
 import logging
 import sys
-import yaml
 
 import numpy as np
-
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 import torch.nn.functional as F
+import yaml
 from torch.nn.parallel import DistributedDataParallel
 
+from src.datasets.imagenet1k import make_imagenet1k
+from src.helper import init_model, init_opt, load_checkpoint
 from src.masks.multiblock import MaskCollator as MBMaskCollator
 from src.masks.random import MaskCollator as RandomMaskCollator
 from src.masks.utils import apply_masks
-from src.utils.distributed import (
-    init_distributed,
-    AllReduce
-)
-from src.utils.logging import (
-    CSVLogger,
-    gpu_timer,
-    grad_logger,
-    AverageMeter)
-from src.utils.tensors import repeat_interleave_batch
-from src.datasets.imagenet1k import make_imagenet1k
-
-from src.helper import (
-    load_checkpoint,
-    init_model,
-    init_opt)
 from src.transforms import make_transforms
+from src.utils.distributed import AllReduce, init_distributed
+from src.utils.logging import AverageMeter, CSVLogger, gpu_timer, grad_logger
+from src.utils.tensors import repeat_interleave_batch
 
 # --
 log_timings = True
@@ -76,34 +64,42 @@ def main(args, resume_preempt=False, timeout=None):
     # ----------------------------------------------------------------------- #
 
     # -- META
-    use_bfloat16 = args['meta']['use_bfloat16'] = args['meta'].get('use_bfloat16', True)
-    use_sdpa = args['meta']['use_sdpa'] = args['meta'].get('use_sdpa', True)  # whether to use PyTorch's scaled dot-product attention (flash attention)
-    model_name = args['meta']['model_name']
-    load_model = args['meta']['load_checkpoint'] or resume_preempt
-    r_file = args['meta']['read_checkpoint']
-    copy_data = args['meta']['copy_data']
-    pred_depth = args['meta']['pred_depth']
-    pred_emb_dim = args['meta']['pred_emb_dim']
-    pred_attn_heads = args['meta'].get('pred_attn_heads', None)
-    pred_cross_attention = args['meta']['pred_cross_attention'] = args['meta'].get('pred_cross_attention', False)
-    pred_self_attn = args['meta']['pred_self_attn'] = args['meta'].get('pred_self_attn', 'none')
-    zero_init_mask_tokens = args['meta']['zero_init_mask_tokens'] = args['meta'].get('zero_init_mask_tokens', False)
-    zero_init_teacher = args['meta']['zero_init_teacher'] = args['meta'].get('zero_init_teacher', False)
-    use_rope = args['meta']['use_rope'] = args['meta'].get('use_rope', False)
-    learnable_pos_emb = args['meta']['learnable_pos_emb'] = args['meta'].get('learnable_pos_emb', False)
-    use_layer_scale = args['meta']['use_layer_scale'] = args['meta'].get('use_layer_scale', False)
-    layer_scale_init_values = args['meta']['layer_scale_init_values'] = args['meta'].get('layer_scale_init_values', 1e-5)
-    cls_tokens = args['meta']['cls_tokens'] = args['meta'].get('cls_tokens', 0)
-    reg_tokens = args['meta']['reg_tokens'] = args['meta'].get('reg_tokens', 0)
-    pred_reg_tokens = args['meta']['pred_reg_tokens'] = args['meta'].get('pred_reg_tokens', 0)
-    target_names = args['meta']['targets'] = args['meta'].get('targets', ['final'])
-    target_reg_tokens = args['meta']['target_reg_tokens'] = args['meta'].get('target_reg_tokens', False)
-    target_standardization = args['meta']['target_standardization'] = args['meta'].get('target_standardization', 'layer_norm')
-    multitarget_standardization = args['meta']['multitarget_standardization'] = args['meta'].get('multitarget_standardization', True)
+    use_bfloat16 = args["meta"]["use_bfloat16"] = args["meta"].get("use_bfloat16", True)
+    use_sdpa = args["meta"]["use_sdpa"] = args["meta"].get(
+        "use_sdpa", True
+    )  # whether to use PyTorch's scaled dot-product attention (flash attention)
+    model_name = args["meta"]["model_name"]
+    load_model = args["meta"]["load_checkpoint"] or resume_preempt
+    r_file = args["meta"]["read_checkpoint"]
+    copy_data = args["meta"]["copy_data"]
+    pred_depth = args["meta"]["pred_depth"]
+    pred_emb_dim = args["meta"]["pred_emb_dim"]
+    pred_attn_heads = args["meta"].get("pred_attn_heads", None)
+    pred_cross_attention = args["meta"]["pred_cross_attention"] = args["meta"].get("pred_cross_attention", False)
+    pred_self_attn = args["meta"]["pred_self_attn"] = args["meta"].get("pred_self_attn", "none")
+    zero_init_mask_tokens = args["meta"]["zero_init_mask_tokens"] = args["meta"].get("zero_init_mask_tokens", False)
+    zero_init_teacher = args["meta"]["zero_init_teacher"] = args["meta"].get("zero_init_teacher", False)
+    use_rope = args["meta"]["use_rope"] = args["meta"].get("use_rope", False)
+    learnable_pos_emb = args["meta"]["learnable_pos_emb"] = args["meta"].get("learnable_pos_emb", False)
+    use_layer_scale = args["meta"]["use_layer_scale"] = args["meta"].get("use_layer_scale", False)
+    layer_scale_init_values = args["meta"]["layer_scale_init_values"] = args["meta"].get(
+        "layer_scale_init_values", 1e-5
+    )
+    cls_tokens = args["meta"]["cls_tokens"] = args["meta"].get("cls_tokens", 0)
+    reg_tokens = args["meta"]["reg_tokens"] = args["meta"].get("reg_tokens", 0)
+    pred_reg_tokens = args["meta"]["pred_reg_tokens"] = args["meta"].get("pred_reg_tokens", 0)
+    target_names = args["meta"]["targets"] = args["meta"].get("targets", ["final"])
+    target_reg_tokens = args["meta"]["target_reg_tokens"] = args["meta"].get("target_reg_tokens", False)
+    target_standardization = args["meta"]["target_standardization"] = args["meta"].get(
+        "target_standardization", "layer_norm"
+    )
+    multitarget_standardization = args["meta"]["multitarget_standardization"] = args["meta"].get(
+        "multitarget_standardization", True
+    )
     if not torch.cuda.is_available():
-        device = torch.device('cpu')
+        device = torch.device("cpu")
     else:
-        device = torch.device('cuda:0')
+        device = torch.device("cuda:0")
         torch.cuda.set_device(device)
     global_seed = args["meta"]["seed"] = args["meta"].get("seed", 0)
     seeding_decorrelated = args["meta"]["seeding_decorrelated"] = args["meta"].get("seeding_decorrelated", True)
@@ -114,122 +110,142 @@ def main(args, resume_preempt=False, timeout=None):
     torch.backends.cudnn.benchmark = True
 
     # -- DATA
-    use_gaussian_blur = args['data']['use_gaussian_blur']
-    use_horizontal_flip = args['data']['use_horizontal_flip']
-    use_color_distortion = args['data']['use_color_distortion']
-    color_jitter = args['data']['color_jitter_strength']
-    interpolation = args['data']['interpolation'] = args['data'].get('interpolation', 'bilinear')
+    use_gaussian_blur = args["data"]["use_gaussian_blur"]
+    use_horizontal_flip = args["data"]["use_horizontal_flip"]
+    use_color_distortion = args["data"]["use_color_distortion"]
+    color_jitter = args["data"]["color_jitter_strength"]
+    interpolation = args["data"]["interpolation"] = args["data"].get("interpolation", "bilinear")
     # --
-    total_batch_size = args['data']['batch_size']
-    pin_mem = args['data']['pin_mem']
-    num_workers = args['data']['num_workers']
-    root_path = args['data']['root_path']
-    image_folder = args['data']['image_folder']
-    crop_size = args['data']['crop_size']
-    crop_scale = args['data']['crop_scale']
-    use_multi_epochs_loader = args['data']['use_multi_epochs_loader'] = args['data'].get('use_multi_epochs_loader', True)
+    total_batch_size = args["data"]["batch_size"]
+    pin_mem = args["data"]["pin_mem"]
+    num_workers = args["data"]["num_workers"]
+    root_path = args["data"]["root_path"]
+    image_folder = args["data"]["image_folder"]
+    crop_size = args["data"]["crop_size"]
+    crop_scale = args["data"]["crop_scale"]
+    use_multi_epochs_loader = args["data"]["use_multi_epochs_loader"] = args["data"].get(
+        "use_multi_epochs_loader", True
+    )
     # --
 
     # -- MASK
-    mask_strategy = args['mask']['strategy'] = args['mask'].get('strategy', 'multiblock')  # masking strategy, e.g. "multiblock", "random"
-    patch_size = args['mask']['patch_size']  # patch-size for model training
+    mask_strategy = args["mask"]["strategy"] = args["mask"].get(
+        "strategy", "multiblock"
+    )  # masking strategy, e.g. "multiblock", "random"
+    patch_size = args["mask"]["patch_size"]  # patch-size for model training
     if mask_strategy == "multiblock":
-        allow_overlap = args['mask']['allow_overlap']  # whether to allow overlap b/w context and target blocks
-        num_enc_masks = args['mask']['num_enc_masks']  # number of context blocks
-        min_keep = args['mask']['min_keep']  # min number of patches in context block
-        enc_mask_scale = args['mask']['enc_mask_scale']  # scale of context blocks
-        num_pred_masks = args['mask']['num_pred_masks']  # number of target blocks
-        pred_mask_scale = args['mask']['pred_mask_scale']  # scale of target blocks
-        aspect_ratio = args['mask']['aspect_ratio']  # aspect ratio of target blocks
-        fix_size_bug = args['mask']['fix_size_bug'] = args['mask'].get('fix_size_bug', True)  # correct bug where encoder masks can't be the full image
-        fix_place_bug = args['mask']['fix_place_bug'] = args['mask'].get('fix_place_bug', True)  # correct bug where masks can't be placed on bottom row or right column
-        alternating_orientation = args['mask']['alternating_orientation'] = args['mask'].get('alternating_orientation', False)  # whether to alternate orientation of target blocks
-        log_uniform_aspect_ratio = args['mask']['log_uniform_aspect_ratio'] = args['mask'].get('log_uniform_aspect_ratio', False)  # whether to sample aspect ratio from log-uniform distribution
-        truncation_method = args['mask']['truncation_method'] = args['mask'].get('truncation_method', 'last')  # method for truncating masks
+        allow_overlap = args["mask"]["allow_overlap"]  # whether to allow overlap b/w context and target blocks
+        num_enc_masks = args["mask"]["num_enc_masks"]  # number of context blocks
+        min_keep = args["mask"]["min_keep"]  # min number of patches in context block
+        enc_mask_scale = args["mask"]["enc_mask_scale"]  # scale of context blocks
+        num_pred_masks = args["mask"]["num_pred_masks"]  # number of target blocks
+        pred_mask_scale = args["mask"]["pred_mask_scale"]  # scale of target blocks
+        aspect_ratio = args["mask"]["aspect_ratio"]  # aspect ratio of target blocks
+        fix_size_bug = args["mask"]["fix_size_bug"] = args["mask"].get(
+            "fix_size_bug", True
+        )  # correct bug where encoder masks can't be the full image
+        fix_place_bug = args["mask"]["fix_place_bug"] = args["mask"].get(
+            "fix_place_bug", True
+        )  # correct bug where masks can't be placed on bottom row or right column
+        alternating_orientation = args["mask"]["alternating_orientation"] = args["mask"].get(
+            "alternating_orientation", False
+        )  # whether to alternate orientation of target blocks
+        log_uniform_aspect_ratio = args["mask"]["log_uniform_aspect_ratio"] = args["mask"].get(
+            "log_uniform_aspect_ratio", False
+        )  # whether to sample aspect ratio from log-uniform distribution
+        truncation_method = args["mask"]["truncation_method"] = args["mask"].get(
+            "truncation_method", "last"
+        )  # method for truncating masks
         decorrelate_rng = args["mask"]["decorrelate_rng"] = args["mask"].get("decorrelate_rng", True)
         conditional_hw = args["mask"]["conditional_hw"] = args["mask"].get("conditional_hw", False)
     else:
-        mask_ratio = args['mask']['mask_out_ratio']  # ratio of patches to mask out in random masking
+        mask_ratio = args["mask"]["mask_out_ratio"]  # ratio of patches to mask out in random masking
     # --
 
     # -- OPTIMIZATION
-    loss_name = args['optimization']['loss'] = args['optimization'].get('loss', 'smooth_l1_loss')  # loss function name in torch.nn.functional
-    ema = args['optimization']['ema']
-    debias_ema = args['optimization']['debias_ema'] = args['optimization'].get('debias_ema', False)  # whether to debias the EMA for target_encoder
-    opt_name = args['optimization']['optimizer'] = args['optimization'].get('optimizer', 'AdamW')
-    opt_betas = args['optimization']['optimizer_betas'] = args['optimization'].get('optimizer_betas', (0.9, 0.999))
-    ipe_scale = args['optimization']['ipe_scale']  # scheduler scale factor (def: 1.0)
-    wd = float(args['optimization']['weight_decay'])
-    final_wd = float(args['optimization']['final_weight_decay'])
-    num_epochs = args['optimization']['epochs']
-    warmup = args['optimization']['warmup']
-    start_lr = args['optimization']['start_lr']
-    lr = args['optimization']['lr']
-    final_lr = args['optimization']['final_lr']
+    loss_name = args["optimization"]["loss"] = args["optimization"].get(
+        "loss", "smooth_l1_loss"
+    )  # loss function name in torch.nn.functional
+    ema = args["optimization"]["ema"]
+    debias_ema = args["optimization"]["debias_ema"] = args["optimization"].get(
+        "debias_ema", False
+    )  # whether to debias the EMA for target_encoder
+    opt_name = args["optimization"]["optimizer"] = args["optimization"].get("optimizer", "AdamW")
+    opt_betas = args["optimization"]["optimizer_betas"] = args["optimization"].get("optimizer_betas", (0.9, 0.999))
+    ipe_scale = args["optimization"]["ipe_scale"]  # scheduler scale factor (def: 1.0)
+    wd = float(args["optimization"]["weight_decay"])
+    final_wd = float(args["optimization"]["final_weight_decay"])
+    num_epochs = args["optimization"]["epochs"]
+    warmup = args["optimization"]["warmup"]
+    start_lr = args["optimization"]["start_lr"]
+    lr = args["optimization"]["lr"]
+    final_lr = args["optimization"]["final_lr"]
 
     # -- LOGGING
-    folder = args['logging']['folder']
-    tag = args['logging']['write_tag']
-    use_wandb = args['logging']['use_wandb'] = args['logging'].get('use_wandb', False)
+    folder = args["logging"]["folder"]
+    tag = args["logging"]["write_tag"]
+    use_wandb = args["logging"]["use_wandb"] = args["logging"].get("use_wandb", False)
 
     # -- if folder has no subdir, use the config file name to add one
-    if folder and (os.path.sep not in folder.strip(os.path.sep)) and args.get('config_file', False):
-        config_filename = os.path.splitext(os.path.basename(args['config_file']))[0]
-        folder = args['logging']['folder'] = os.path.join(folder, config_filename)
+    if folder and (os.path.sep not in folder.strip(os.path.sep)) and args.get("config_file", False):
+        config_filename = os.path.splitext(os.path.basename(args["config_file"]))[0]
+        folder = args["logging"]["folder"] = os.path.join(folder, config_filename)
 
     os.makedirs(folder, exist_ok=True)
     dump = os.path.join(folder, "params-pretrain.yaml")
-    with open(dump, 'w') as f:
+    with open(dump, "w") as f:
         yaml.dump(args, f)
     # ----------------------------------------------------------------------- #
 
     try:
-        mp.set_start_method('spawn')
+        mp.set_start_method("spawn")
     except Exception:
         pass
 
     # -- init torch distributed backend
     world_size, rank = init_distributed()
     if total_batch_size % world_size != 0:
-        raise ValueError(f'Total batch size {total_batch_size} must be divisible by world size {world_size}')
+        raise ValueError(f"Total batch size {total_batch_size} must be divisible by world size {world_size}")
     batch_size = total_batch_size // world_size
-    args['data']['world_size'] = world_size
-    logger.info(f'Initialized (rank/world-size) {rank}/{world_size}')
+    args["data"]["world_size"] = world_size
+    logger.info(f"Initialized (rank/world-size) {rank}/{world_size}")
     if rank > 0:
         logger.setLevel(logging.ERROR)
         use_wandb = False
 
     # -- log/checkpointing paths
-    log_file = os.path.join(folder, f'{tag}_r{rank}.csv')
-    save_path = os.path.join(folder, f'{tag}' + '-ep{epoch}.pth.tar')
-    latest_path = os.path.join(folder, f'{tag}-latest.pth.tar')
+    log_file = os.path.join(folder, f"{tag}_r{rank}.csv")
+    save_path = os.path.join(folder, f"{tag}" + "-ep{epoch}.pth.tar")
+    latest_path = os.path.join(folder, f"{tag}-latest.pth.tar")
     load_path = None
     if load_model:
         load_path = os.path.join(folder, r_file) if r_file is not None else latest_path
         if os.path.exists(load_path):
             if r_file is not None:
-                logger.info(f'Will load checkpoint from {load_path}')
+                logger.info(f"Will load checkpoint from {load_path}")
             else:
-                logger.info(f'Will load latest checkpoint from {load_path}')
+                logger.info(f"Will load latest checkpoint from {load_path}")
             pass
         elif os.path.exists(load_model) and str(load_model) != "True":
             load_path = load_model
-            logger.info(f'Loading initial checkpoint from {load_path}')
+            logger.info(f"Loading initial checkpoint from {load_path}")
         else:
-            logger.info(f'Checkpoint not found at {load_path}')
+            logger.info(f"Checkpoint not found at {load_path}")
             load_model = False
 
     # -- make csv_logger
-    csv_logger = CSVLogger(log_file,
-                           ('%d', 'epoch'),
-                           ('%d', 'itr'),
-                           ('%.5f', 'loss'),
-                           ('%.5f', 'mask-A'),
-                           ('%.5f', 'mask-B'),
-                           ('%d', 'time (ms)'))
+    csv_logger = CSVLogger(
+        log_file,
+        ("%d", "epoch"),
+        ("%d", "itr"),
+        ("%.5f", "loss"),
+        ("%.5f", "mask-A"),
+        ("%.5f", "mask-B"),
+        ("%d", "time (ms)"),
+    )
 
     # -- init model
-    input_dim = (patch_size ** 2) * 3
+    input_dim = (patch_size**2) * 3
     num_global_targets = reg_tokens if target_reg_tokens else 0
     stack_pred_masks = pred_cross_attention
     encoder, predictor = init_model(
@@ -313,20 +329,20 @@ def main(args, resume_preempt=False, timeout=None):
 
     # -- init data-loaders/samplers
     _, unsupervised_loader, unsupervised_sampler = make_imagenet1k(
-            transform=transform,
-            batch_size=batch_size,
-            collator=mask_collator,
-            pin_mem=pin_mem,
-            training=True,
-            num_workers=num_workers,
-            world_size=world_size,
-            rank=rank,
-            root_path=root_path,
-            image_folder=image_folder,
-            copy_data=copy_data,
-            drop_last=True,
-            use_multi_epochs_loader=use_multi_epochs_loader,
-        )
+        transform=transform,
+        batch_size=batch_size,
+        collator=mask_collator,
+        pin_mem=pin_mem,
+        training=True,
+        num_workers=num_workers,
+        world_size=world_size,
+        rank=rank,
+        root_path=root_path,
+        image_folder=image_folder,
+        copy_data=copy_data,
+        drop_last=True,
+        use_multi_epochs_loader=use_multi_epochs_loader,
+    )
     ipe = len(unsupervised_loader)
 
     # -- init optimizer and scheduler
@@ -354,8 +370,10 @@ def main(args, resume_preempt=False, timeout=None):
         p.requires_grad = False
 
     # -- momentum schedule
-    momentum_scheduler = (ema[0] + i*(ema[1]-ema[0])/(ipe*num_epochs*ipe_scale)
-                          for i in range(int(ipe*num_epochs*ipe_scale)+1))
+    momentum_scheduler = (
+        ema[0] + i * (ema[1] - ema[0]) / (ipe * num_epochs * ipe_scale)
+        for i in range(int(ipe * num_epochs * ipe_scale) + 1)
+    )
 
     start_epoch = 0
     wandb_run_id = None
@@ -369,8 +387,9 @@ def main(args, resume_preempt=False, timeout=None):
             predictor=predictor,
             target_encoder=target_encoder,
             opt=optimizer,
-            scaler=scaler)
-        for _ in range(start_epoch*ipe):
+            scaler=scaler,
+        )
+        for _ in range(start_epoch * ipe):
             scheduler.step()
             wd_scheduler.step()
             ema_bias *= next(momentum_scheduler)
@@ -413,23 +432,23 @@ def main(args, resume_preempt=False, timeout=None):
 
     def save_checkpoint(epoch):
         save_dict = {
-            'encoder': encoder.state_dict(),
-            'predictor': predictor.state_dict(),
-            'target_encoder': target_encoder.state_dict(),
-            'opt': optimizer.state_dict(),
-            'scaler': None if scaler is None else scaler.state_dict(),
-            'epoch': epoch,
-            'loss': loss_meter.avg,
-            'batch_size': batch_size,
-            'world_size': world_size,
-            'lr': lr,
-            'config': args,
-            'run_id': wandb_run_id,
+            "encoder": encoder.state_dict(),
+            "predictor": predictor.state_dict(),
+            "target_encoder": target_encoder.state_dict(),
+            "opt": optimizer.state_dict(),
+            "scaler": None if scaler is None else scaler.state_dict(),
+            "epoch": epoch,
+            "loss": loss_meter.avg,
+            "batch_size": batch_size,
+            "world_size": world_size,
+            "lr": lr,
+            "config": args,
+            "run_id": wandb_run_id,
         }
         if rank == 0:
             torch.save(save_dict, latest_path)
             if epoch % checkpoint_freq == 0:
-                torch.save(save_dict, save_path.format(epoch=f'{epoch}'))
+                torch.save(save_dict, save_path.format(epoch=f"{epoch}"))
 
     @torch.no_grad()
     def prepare_targets(
@@ -521,7 +540,7 @@ def main(args, resume_preempt=False, timeout=None):
         # Initialize epoch timer
         t_start_epoch = time.time()
 
-        logger.info('Epoch %d' % (epoch + 1))
+        logger.info("Epoch %d" % (epoch + 1))
 
         # -- update distributed-data-loader epoch
         unsupervised_sampler.set_epoch(epoch)
@@ -649,7 +668,7 @@ def main(args, resume_preempt=False, timeout=None):
                 b = 1.0 - m
                 if debias_ema:
                     a *= (1.0 - ema_bias) / (1.0 - ema_bias_new)
-                    b /= (1.0 - ema_bias_new)
+                    b /= 1.0 - ema_bias_new
                 for param_q, param_k in zip(encoder.parameters(), target_encoder.parameters()):
                     param_k.data.mul_(a).add_(b * param_q.detach().data)
                 ema_bias = ema_bias_new
@@ -696,27 +715,41 @@ def main(args, resume_preempt=False, timeout=None):
             def log_stats(force=False):
                 csv_logger.log(epoch + 1, itr, loss, maskA_meter.val, maskB_meter.val, etime_model)
                 if force or (itr % log_freq == 0) or np.isnan(loss) or np.isinf(loss):
-                    logger.info('[%d/%d, %5d/%5d] loss: %.3f '
-                                'masks: %.1f %.1f '
-                                '[wd: %.2e] [lr: %.2e] '
-                                '[mem: %.2e] '
-                                '(%.1f ms)'
-                                % (epoch + 1, num_epochs, itr, len(unsupervised_loader),
-                                   loss_meter.avg,
-                                   maskA_meter.avg,
-                                   maskB_meter.avg,
-                                   _new_wd,
-                                   _new_lr,
-                                   torch.cuda.max_memory_allocated() / 1024.**2,
-                                   time_model_meter.avg))
+                    logger.info(
+                        "[%d/%d, %5d/%5d] loss: %.3f "
+                        "masks: %.1f %.1f "
+                        "[wd: %.2e] [lr: %.2e] "
+                        "[mem: %.2e] "
+                        "(%.1f ms)"
+                        % (
+                            epoch + 1,
+                            num_epochs,
+                            itr,
+                            len(unsupervised_loader),
+                            loss_meter.avg,
+                            maskA_meter.avg,
+                            maskB_meter.avg,
+                            _new_wd,
+                            _new_lr,
+                            torch.cuda.max_memory_allocated() / 1024.0**2,
+                            time_model_meter.avg,
+                        )
+                    )
 
                     if grad_stats is not None:
-                        logger.info('[%d/%d, %5d/%5d] grad_stats: [%.2e %.2e] (%.2e, %.2e)'
-                                    % (epoch + 1, num_epochs, itr, len(unsupervised_loader),
-                                       grad_stats.first_layer,
-                                       grad_stats.last_layer,
-                                       grad_stats.min,
-                                       grad_stats.max))
+                        logger.info(
+                            "[%d/%d, %5d/%5d] grad_stats: [%.2e %.2e] (%.2e, %.2e)"
+                            % (
+                                epoch + 1,
+                                num_epochs,
+                                itr,
+                                len(unsupervised_loader),
+                                grad_stats.first_layer,
+                                grad_stats.last_layer,
+                                grad_stats.min,
+                                grad_stats.max,
+                            )
+                        )
 
                     if use_wandb:
                         # Epoch progress interpolates smoothly between epochs
@@ -764,14 +797,14 @@ def main(args, resume_preempt=False, timeout=None):
 
             log_stats()
 
-            assert not np.isnan(loss), 'loss is nan'
+            assert not np.isnan(loss), "loss is nan"
 
             # Record the time when we finished this batch
             t_end_batch = time.time()
 
         # -- Save Checkpoint after every epoch
-        logger.info('avg. loss %.3f' % loss_meter.avg)
-        save_checkpoint(epoch+1)
+        logger.info("avg. loss %.3f" % loss_meter.avg)
+        save_checkpoint(epoch + 1)
 
         # -- Log end-of-epoch stats
         log_stats(force=True)
@@ -798,7 +831,8 @@ def main(args, resume_preempt=False, timeout=None):
                 "Pretraining/epochwise/duration/model": time_model_meter.sum / 1000,
                 "Pretraining/epochwise/duration/target_fwd": time_target_fwd_meter.sum / 1000,
                 "Pretraining/epochwise/duration/target_prep": time_target_prep_meter.sum / 1000,
-                "Pretraining/epochwise/duration/target": (time_target_fwd_meter.sum + time_target_prep_meter.sum) / 1000,
+                "Pretraining/epochwise/duration/target": (time_target_fwd_meter.sum + time_target_prep_meter.sum)
+                / 1000,
                 "Pretraining/epochwise/duration/encoder": time_enc_fwd_meter.sum / 1000,
                 "Pretraining/epochwise/duration/predictor": time_pred_fwd_meter.sum / 1000,
                 "Pretraining/epochwise/duration/loss": time_loss_meter.sum / 1000,
@@ -819,7 +853,7 @@ def main(args, resume_preempt=False, timeout=None):
             # Time elapsed since the start of the epoch
             time_epoch = time.time() - t_start_epoch
             # Time elapsed since the job was launched
-            time_elapsed = time.time() -_GLOBAL_T0 + 5
+            time_elapsed = time.time() - _GLOBAL_T0 + 5
             # timeout is in minutes, so we have to convert it to seconds
             time_remaining = (timeout - 2) * 60 - time_elapsed
             if time_epoch * 1.05 > time_remaining:
@@ -835,9 +869,11 @@ def main(args, resume_preempt=False, timeout=None):
                     SLURM_JOB_ID = os.environ["SLURM_JOB_ID"]
                     logger.info(f"Requeuing job {SLURM_JOB_ID}...")
                     import subprocess
+
                     subprocess.run(["scontrol", "requeue", SLURM_JOB_ID], check=True)
                     logger.info(f"Waiting for job to be requeued.")
                 time.sleep(120)  # wait for the job to be requeued
+
 
 if __name__ == "__main__":
     main()

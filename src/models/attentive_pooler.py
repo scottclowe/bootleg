@@ -10,16 +10,13 @@ import math
 import torch
 import torch.nn as nn
 
-from src.models.utils.modules import (
-    Block,
-    CrossAttention,
-    CrossAttentionBlock
-)
+from src.models.utils.modules import Block, CrossAttention, CrossAttentionBlock
 from src.utils.tensors import trunc_normal_
 
 
 class AttentivePooler(nn.Module):
-    """ Attentive Pooler """
+    """Attentive Pooler"""
+
     def __init__(
         self,
         num_queries=1,
@@ -59,15 +56,19 @@ class AttentivePooler(nn.Module):
 
         self.blocks = None
         if depth > 1:
-            self.blocks = nn.ModuleList([
-                Block(
-                    dim=embed_dim,
-                    num_heads=num_heads,
-                    mlp_ratio=mlp_ratio,
-                    qkv_bias=qkv_bias,
-                    qk_scale=False,
-                    norm_layer=norm_layer)
-                for i in range(depth-1)])
+            self.blocks = nn.ModuleList(
+                [
+                    Block(
+                        dim=embed_dim,
+                        num_heads=num_heads,
+                        mlp_ratio=mlp_ratio,
+                        qkv_bias=qkv_bias,
+                        qk_scale=False,
+                        norm_layer=norm_layer,
+                    )
+                    for i in range(depth - 1)
+                ]
+            )
 
         self.init_std = init_std
         trunc_normal_(self.query_tokens, std=self.init_std)
@@ -112,7 +113,8 @@ class AttentivePooler(nn.Module):
 
 
 class AttentiveClassifier(nn.Module):
-    """ Attentive Classifier """
+    """Attentive Classifier"""
+
     def __init__(
         self,
         embed_dim=768,

@@ -5,9 +5,8 @@
 # LICENSE file in the root directory of this source tree.
 #
 
-from multiprocessing import Value
-
 from logging import getLogger
+from multiprocessing import Value
 
 import torch
 import torch.distributed as dist
@@ -28,7 +27,7 @@ class MaskCollator(object):
     ):
         super(MaskCollator, self).__init__()
         if not isinstance(input_size, tuple):
-            input_size = (input_size, ) * 2
+            input_size = (input_size,) * 2
         self.global_seed = seed
         self.patch_size = patch_size
         self.height, self.width = input_size[0] // patch_size, input_size[1] // patch_size
@@ -44,12 +43,10 @@ class MaskCollator(object):
                 raise RuntimeError("Requires distributed package to be available")
             rank = dist.get_rank()
         if rank >= world_size or rank < 0:
-            raise ValueError(
-                f"Invalid rank {rank}, rank should be in the interval [0, {world_size - 1}]"
-            )
+            raise ValueError(f"Invalid rank {rank}, rank should be in the interval [0, {world_size - 1}]")
         self.world_size = world_size
         self.rank = rank
-        self._itr_counter = Value('i', -1)  # collator is shared across worker processes
+        self._itr_counter = Value("i", -1)  # collator is shared across worker processes
 
     def step(self):
         i = self._itr_counter
@@ -59,14 +56,14 @@ class MaskCollator(object):
         return v
 
     def __call__(self, batch):
-        '''
+        """
         Create encoder and predictor masks when collating imgs into a batch
         # 1. sample enc block (size + location) using seed
         # 2. sample pred block (size) using seed
         # 3. sample several enc block locations for each image (w/o seed)
         # 4. sample several pred block locations for each image (w/o seed)
         # 5. return enc mask and pred mask
-        '''
+        """
         B = len(batch)
 
         collated_batch = torch.utils.data.default_collate(batch)
@@ -80,7 +77,7 @@ class MaskCollator(object):
         ratio = self.ratio
         ratio = ratio[0] + torch.rand(1, generator=g).item() * (ratio[1] - ratio[0])
         num_patches = self.height * self.width
-        num_keep = int(num_patches * (1. - ratio))
+        num_keep = int(num_patches * (1.0 - ratio))
 
         collated_masks_pred, collated_masks_enc = [], []
         for _ in range(B):

@@ -13,6 +13,7 @@ class PatchEmbed(nn.Module):
     """
     Image to Patch Embedding
     """
+
     def __init__(self, img_size=224, patch_size=16, in_chans=3, embed_dim=768):
         super().__init__()
         num_patches = (img_size // patch_size) * (img_size // patch_size)
@@ -68,17 +69,20 @@ class ConvEmbed(nn.Module):
         stem = []
         channels = [in_chans] + channels
         for i in range(len(channels) - 2):
-            stem += [nn.Conv2d(channels[i], channels[i+1], kernel_size=3,
-                               stride=strides[i], padding=1, bias=(not batch_norm))]
+            stem += [
+                nn.Conv2d(
+                    channels[i], channels[i + 1], kernel_size=3, stride=strides[i], padding=1, bias=(not batch_norm)
+                )
+            ]
             if batch_norm:
-                stem += [nn.BatchNorm2d(channels[i+1])]
+                stem += [nn.BatchNorm2d(channels[i + 1])]
             stem += [nn.ReLU(inplace=True)]
         stem += [nn.Conv2d(channels[-2], channels[-1], kernel_size=1, stride=strides[-1])]
         self.stem = nn.Sequential(*stem)
 
         # Comptute the number of patches
         stride_prod = int(np.prod(strides))
-        self.num_patches = (img_size[0] // stride_prod)**2
+        self.num_patches = (img_size[0] // stride_prod) ** 2
 
     def forward(self, x):
         p = self.stem(x)

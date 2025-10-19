@@ -7,10 +7,8 @@
 
 import functools
 import math
-
-from multiprocessing import Value
-
 from logging import getLogger
+from multiprocessing import Value
 
 import torch
 import torch.distributed as dist
@@ -181,8 +179,8 @@ def truncate_mask_from_side(
                     row = row.flip(0)
             elif token_selector == "furthest":
                 # -- Select furthest tokens first and work inwards
-                a = row[:(len(row) + 1) // 2]
-                b = row.flip(0)[:(len(row) + 1) // 2]
+                a = row[: (len(row) + 1) // 2]
+                b = row.flip(0)[: (len(row) + 1) // 2]
                 row = torch.stack((a, b), dim=-1)
                 if torch.rand((), generator=generator) > 0.5:
                     row = row.flip(-1)
@@ -225,7 +223,7 @@ def compute_pairwise_distances(shape):
     x_WW = torch.arange(W).reshape(W, 1) - torch.arange(W).reshape(1, W)
     y_HH = torch.arange(H).reshape(H, 1) - torch.arange(H).reshape(1, H)
     l2sq_HWHW = x_WW.reshape(1, W, 1, W) ** 2 + y_HH.reshape(H, 1, H, 1) ** 2
-    l2sq_NN = l2sq_HWHW.reshape(H*W, H*W)
+    l2sq_NN = l2sq_HWHW.reshape(H * W, H * W)
     return l2sq_NN
 
 
@@ -255,7 +253,7 @@ def truncate_mask_furthest(mask, target_len, shape=(14, 14), generator=None):
     # Compute pairwise L2 squared distances
     l2sq_NN = compute_pairwise_distances(shape)
     # Create complement mask
-    mask_c = torch.ones((len(l2sq_NN), ), dtype=bool)
+    mask_c = torch.ones((len(l2sq_NN),), dtype=bool)
     mask_c[mask] = False
     # Find minimum distance of each token in mask to any token in complement
     min_l2sq = l2sq_NN[mask_c][:, mask].min(dim=0).values
@@ -292,7 +290,7 @@ class MaskCollator(object):
     ):
         super(MaskCollator, self).__init__()
         if not isinstance(input_size, tuple):
-            input_size = (input_size, ) * 2
+            input_size = (input_size,) * 2
         self.global_seed = seed
         self.patch_size = patch_size
         self.height, self.width = input_size[0] // patch_size, input_size[1] // patch_size
@@ -315,12 +313,10 @@ class MaskCollator(object):
                 raise RuntimeError("Requires distributed package to be available")
             rank = dist.get_rank()
         if rank >= world_size or rank < 0:
-            raise ValueError(
-                f"Invalid rank {rank}, rank should be in the interval [0, {world_size - 1}]"
-            )
+            raise ValueError(f"Invalid rank {rank}, rank should be in the interval [0, {world_size - 1}]")
         self.world_size = world_size
         self.rank = rank
-        self._itr_counter = Value('i', -1)  # collator is shared across worker processes
+        self._itr_counter = Value("i", -1)  # collator is shared across worker processes
         self.fix_size_bug = fix_size_bug  # whether to correct the bug in block size sampling
         self.fix_place_bug = fix_place_bug  # whether to correct the bug in block placement sampling
         self.decorrelate_rng = decorrelate_rng  # whether to decorrelate rng b/w block size and placement sampling
@@ -381,10 +377,11 @@ class MaskCollator(object):
         h, w = b_size
 
         def constrain_mask(mask, tries=0):
-            """ Helper to restrict given mask to a set of acceptable regions """
-            N = max(int(len(acceptable_regions)-tries), 0)
+            """Helper to restrict given mask to a set of acceptable regions"""
+            N = max(int(len(acceptable_regions) - tries), 0)
             for k in range(N):
                 mask *= acceptable_regions[k]
+
         # --
         # -- Loop to sample masks until we find a valid one
         tries = 0
@@ -395,7 +392,7 @@ class MaskCollator(object):
             top = torch.randint(0, self.height - h + (1 if self.fix_place_bug else 0), (1,), generator=generator)
             left = torch.randint(0, self.width - w + (1 if self.fix_place_bug else 0), (1,), generator=generator)
             mask = torch.zeros((self.height, self.width), dtype=torch.int32)
-            mask[top:top+h, left:left+w] = 1
+            mask[top : top + h, left : left + w] = 1
             # -- Constrain mask to a set of acceptable regions
             if acceptable_regions is not None:
                 constrain_mask(mask, tries)
@@ -407,17 +404,19 @@ class MaskCollator(object):
                 if timeout == 0:
                     tries += 1
                     timeout = og_timeout
-                    logger.warning(f'Mask generator says: "Valid mask not found, decreasing acceptable-regions [{tries}]"')
+                    logger.warning(
+                        f'Mask generator says: "Valid mask not found, decreasing acceptable-regions [{tries}]"'
+                    )
         mask = mask.squeeze()
         # --
         mask_complement = torch.ones((self.height, self.width), dtype=torch.int32)
-        mask_complement[top:top+h, left:left+w] = 0
+        mask_complement[top : top + h, left : left + w] = 0
         # --
         return mask, mask_complement
 
-    def _subsample_mask_autoweighted(self, options, num_samples, mtype='enc', generator=None):
+    def _subsample_mask_autoweighted(self, options, num_samples, mtype="enc", generator=None):
         # -- Get occurrence rates to use for sampling weights
-        if mtype == 'enc':
+        if mtype == "enc":
             occurrence_rates = self.occurrence_rates_enc
         elif mtype == "pred":
             occurrence_rates = self.occurrence_rates_pred
@@ -428,10 +427,8 @@ class MaskCollator(object):
             # We would select everything, so no need to sample
             selected = options
         else:
-            weights = 1. / (occurrence_rates[options] + self.occurrence_rates_prior)
-            select_indices = torch.multinomial(
-                weights, num_samples=num_samples, replacement=False, generator=generator
-            )
+            weights = 1.0 / (occurrence_rates[options] + self.occurrence_rates_prior)
+            select_indices = torch.multinomial(weights, num_samples=num_samples, replacement=False, generator=generator)
             selected = options[select_indices]
         # -- Update occurrence rates
         occurrence_rates[selected] += 1
@@ -517,14 +514,14 @@ class MaskCollator(object):
         return mask_indices
 
     def __call__(self, batch):
-        '''
+        """
         Create encoder and predictor masks when collating imgs into a batch
         # 1. sample enc block (size + location) using seed
         # 2. sample pred block (size) using seed
         # 3. sample several enc block locations for each image (updated to use seed)
         # 4. sample several pred block locations for each image (updated to use seed)
         # 5. return enc mask and pred mask
-        '''
+        """
         B = len(batch)
 
         collated_batch = torch.utils.data.default_collate(batch)
@@ -535,14 +532,8 @@ class MaskCollator(object):
         seed = seed % 0x1_0000_0000_0000_0000  # Don't exceed maximum value of 2**64-1
         g = torch.Generator()
         g.manual_seed(seed)
-        p_size = self._sample_block_size(
-            generator=g,
-            scale=self.pred_mask_scale,
-            aspect_ratio_scale=self.aspect_ratio)
-        e_size = self._sample_block_size(
-            generator=g,
-            scale=self.enc_mask_scale,
-            aspect_ratio_scale=(1., 1.))
+        p_size = self._sample_block_size(generator=g, scale=self.pred_mask_scale, aspect_ratio_scale=self.aspect_ratio)
+        e_size = self._sample_block_size(generator=g, scale=self.enc_mask_scale, aspect_ratio_scale=(1.0, 1.0))
 
         collated_masks_pred, collated_masks_enc = [], []
         min_keep_pred = self.height * self.width
@@ -563,9 +554,9 @@ class MaskCollator(object):
             acceptable_regions = masks_C
             try:
                 if self.allow_overlap:
-                    acceptable_regions= None
+                    acceptable_regions = None
             except Exception as e:
-                logger.warning(f'Encountered exception in mask-generator {e}')
+                logger.warning(f"Encountered exception in mask-generator {e}")
 
             masks_e = []
             for _ in range(self.nenc):

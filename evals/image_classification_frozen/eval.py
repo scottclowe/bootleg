@@ -17,7 +17,7 @@ try:
     # --          SURE TO UPDATE THIS TO GET LOCAL-RANK ON NODE, OR ENSURE
     # --          THAT YOUR JOBS ARE LAUNCHED WITH ONLY 1 DEVICE VISIBLE
     # --          TO EACH PROCESS
-    os.environ['CUDA_VISIBLE_DEVICES'] = os.environ['SLURM_LOCALID']
+    os.environ["CUDA_VISIBLE_DEVICES"] = os.environ["SLURM_LOCALID"]
 except Exception:
     pass
 
@@ -26,26 +26,17 @@ import math
 import pprint
 
 import numpy as np
-
 import torch
 import torch.multiprocessing as mp
 import torchvision.transforms as transforms
-
-from torch.nn.parallel import DistributedDataParallel
-
 from timm.data import create_transform as timm_make_transforms
+from torch.nn.parallel import DistributedDataParallel
 
 import src.models.vision_transformer as vit
 from src.datasets.imagenet1k import make_imagenet1k
 from src.models.attentive_pooler import AttentiveClassifier
-from src.utils.distributed import (
-    init_distributed,
-    AllReduce
-)
-from src.utils.logging import (
-    AverageMeter,
-    CSVLogger
-)
+from src.utils.distributed import AllReduce, init_distributed
+from src.utils.logging import AverageMeter, CSVLogger
 
 logging.basicConfig()
 logger = logging.getLogger()
@@ -59,10 +50,10 @@ DEFAULT_NORMALIZATION = ((0.485, 0.456, 0.406), (0.229, 0.224, 0.225))
 def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=None):
 
     if pretrained_checkpoint is not None:
-        logger.info(f'Using pretrained checkpoint override: {pretrained_checkpoint}')
+        logger.info(f"Using pretrained checkpoint override: {pretrained_checkpoint}")
         pretrain_folder, ckp_fname = os.path.split(pretrained_checkpoint)
-        args_eval['pretrain']['folder'] = pretrain_folder
-        args_eval['pretrain']['checkpoint'] = ckp_fname
+        args_eval["pretrain"]["folder"] = pretrain_folder
+        args_eval["pretrain"]["checkpoint"] = ckp_fname
 
     # ----------------------------------------------------------------------- #
     #  PASSED IN PARAMS FROM CONFIG FILE
@@ -71,9 +62,9 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
     # -- PRETRAIN
     args_pretrain = args_eval["pretrain"]
     checkpoint_key = args_pretrain["checkpoint_key"] = args_pretrain.get("checkpoint_key", "target_encoder")
-    model_name = args_pretrain.get('model_name', None)
-    patch_size = args_pretrain.get('patch_size', None)
-    cls_tokens = args_pretrain.get('cls_tokens', None)
+    model_name = args_pretrain.get("model_name", None)
+    patch_size = args_pretrain.get("patch_size", None)
+    cls_tokens = args_pretrain.get("cls_tokens", None)
     reg_tokens = args_pretrain.get("reg_tokens", None)
     pretrain_folder = args_pretrain["folder"]
     ckp_fname = args_pretrain["checkpoint"]
@@ -92,7 +83,7 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
     dataset_name = args_data["dataset_name"]
     num_classes = args_data["num_classes"]
     root_path = args_data["root_path"]
-    image_folder = args_data.get('image_folder', None)
+    image_folder = args_data.get("image_folder", None)
     crop_size = resolution = args_data["resolution"] = args_data.get("resolution", args_data.get("crop_size", 224))
     crop_scale = args_data["crop_scale"] = args_data.get("crop_scale", (0.08, 1.0))
     auto_augment = args_data["auto_augment"] = args_data.get("auto_augment", False)
@@ -115,8 +106,8 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
     torch.backends.cudnn.benchmark = True
 
     # -- EXPERIMENT-ID/TAG (optional)
-    load_model = resume_checkpoint = args_eval.get('resume_checkpoint', False) or resume_preempt
-    r_file = args_eval.get('read_checkpoint', None)
+    load_model = resume_checkpoint = args_eval.get("resume_checkpoint", False) or resume_preempt
+    r_file = args_eval.get("read_checkpoint", None)
 
     # -- LOGGING
     args_logging = args_eval["logging"]
@@ -133,22 +124,22 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
     # ----------------------------------------------------------------------- #
 
     try:
-        mp.set_start_method('spawn')
+        mp.set_start_method("spawn")
     except Exception:
         pass
 
     if not torch.cuda.is_available():
-        device = torch.device('cpu')
+        device = torch.device("cpu")
     else:
-        device = torch.device('cuda:0')
+        device = torch.device("cuda:0")
         torch.cuda.set_device(device)
 
     world_size, rank = init_distributed()
     if total_batch_size % world_size != 0:
-        raise ValueError(f'Total batch size {total_batch_size} must be divisible by world size {world_size}')
+        raise ValueError(f"Total batch size {total_batch_size} must be divisible by world size {world_size}")
     batch_size = total_batch_size // world_size
-    args_eval['data']['world_size'] = world_size
-    logger.info(f'Initialized (rank/world-size) {rank}/{world_size}')
+    args_eval["data"]["world_size"] = world_size
+    logger.info(f"Initialized (rank/world-size) {rank}/{world_size}")
     if rank > 0:
         logger.setLevel(logging.ERROR)
         use_wandb = False
@@ -230,13 +221,14 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
             classifier_code = f"{ckwargs['classifier_type_sh']}(h{num_heads},b{ckwargs['num_probe_blocks']}{extra})"
 
         elif ckwargs["classifier_type"] == "linear":
+
             class AvgPoolDim1(torch.nn.Module):
                 def __init__(self, prefix_tokens=0):
                     super().__init__()
                     self.prefix_tokens = prefix_tokens
 
                 def forward(self, x):
-                    x = x[:, self.prefix_tokens:]  # Skip CLS and reg tokens, if any
+                    x = x[:, self.prefix_tokens :]  # Skip CLS and reg tokens, if any
                     return x.mean(dim=1)
 
             class TransformerBatchNorm(torch.nn.Module):
@@ -247,7 +239,7 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
                 def forward(self, x):
                     # x shape: (batch, seq_len, emb)
                     x = x.transpose(1, 2)  # -> (batch, emb, seq_len)
-                    x = self.bn(x)         # -> (batch, emb, seq_len)
+                    x = self.bn(x)  # -> (batch, emb, seq_len)
                     x = x.transpose(1, 2)  # -> (batch, seq_len, emb)
                     return x
 
@@ -286,28 +278,28 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
                     self.fc = torch.nn.Linear(embed_dim * cls_tokens, num_classes)
 
                 def forward(self, x):
-                    x = x[:, :self.cls_tokens]
+                    x = x[:, : self.cls_tokens]
                     x = x.flatten(1)
                     return self.fc(x)
 
             classifier = CLSClassifier(encoder.embed_dim, num_classes, cls_tokens=prefix_tokens_use)
 
         else:
-            raise ValueError(f'Unknown classifier type: {ckwargs['classifier_type']}')
+            raise ValueError(f"Unknown classifier type: {ckwargs['classifier_type']}")
 
         classifier = classifier.to(device)
         classifier = DistributedDataParallel(classifier, static_graph=True)
         classifiers.append(classifier)
 
         lr_code = f"{ckwargs['lr_ref']}"
-        if ckwargs.get("lr_start") is not None and ckwargs["lr_start"] != ckwargs['lr_ref']:
+        if ckwargs.get("lr_start") is not None and ckwargs["lr_start"] != ckwargs["lr_ref"]:
             lr_code = f"{ckwargs['lr_start']},{lr_code}"
-        if ckwargs.get("lr_final") is not None and ckwargs["lr_final"] != ckwargs['lr_ref']:
+        if ckwargs.get("lr_final") is not None and ckwargs["lr_final"] != ckwargs["lr_ref"]:
             lr_code = f"{lr_code},{ckwargs['lr_final']}"
         wd_code = f"{ckwargs['wd_ref']}"
-        if ckwargs.get("start_wd") is not None and ckwargs["start_wd"] != ckwargs['wd_ref']:
+        if ckwargs.get("start_wd") is not None and ckwargs["start_wd"] != ckwargs["wd_ref"]:
             wd_code = f"{ckwargs['start_wd']},{wd_code}"
-        if ckwargs.get("wd_final") is not None and ckwargs["wd_final"] != ckwargs['wd_ref']:
+        if ckwargs.get("wd_final") is not None and ckwargs["wd_final"] != ckwargs["wd_ref"]:
             wd_code = f"{wd_code},{ckwargs['wd_final']}"
         classifier_code = f"{classifier_code}_lr{lr_code}_wd{wd_code}_wu{ckwargs['warmup']}"
 
@@ -327,7 +319,7 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
 
     classifiers_kwargs = classifiers_kwargs_use
 
-    print(f'Using {len(classifiers)} classifiers with the following types:')
+    print(f"Using {len(classifiers)} classifiers with the following types:")
     print(classifiers)
 
     # -- seed each GPU worker with a different seed, to remove correlated randomness
@@ -366,7 +358,7 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
         use_multi_epochs_loader=use_multi_epochs_loader,
     )
     ipe = len(train_loader)
-    logger.info(f'Dataloader created... iterations per epoch: {ipe}')
+    logger.info(f"Dataloader created... iterations per epoch: {ipe}")
 
     # -- optimizer and scheduler
     optimizer, scaler, scheduler, wd_scheduler = init_opt(
@@ -378,35 +370,32 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
     )
 
     # -- log/checkpointing paths
-    folder = os.path.join(pretrain_folder, 'image_classification_frozen/')
+    folder = os.path.join(pretrain_folder, "image_classification_frozen/")
     if eval_tag is not None:
         folder = os.path.join(folder, eval_tag)
     if not os.path.exists(folder):
         os.makedirs(folder, exist_ok=True)
-    log_file = os.path.join(folder, f'{write_tag}_r{rank}.csv')
-    latest_path = os.path.join(folder, f'{write_tag}-latest.pth.tar')
+    log_file = os.path.join(folder, f"{write_tag}_r{rank}.csv")
+    latest_path = os.path.join(folder, f"{write_tag}-latest.pth.tar")
     load_path = None
     if resume_checkpoint:
         load_path = os.path.join(folder, r_file) if r_file is not None else latest_path
         if os.path.exists(load_path):
             if r_file is not None:
-                logger.info(f'Will load checkpoint from {load_path}')
+                logger.info(f"Will load checkpoint from {load_path}")
             else:
-                logger.info(f'Will load latest checkpoint from {load_path}')
+                logger.info(f"Will load latest checkpoint from {load_path}")
             pass
         elif os.path.exists(resume_checkpoint) and str(resume_checkpoint) != "True":
             load_path = resume_checkpoint
-            logger.info(f'Loading initial checkpoint from {load_path}')
+            logger.info(f"Loading initial checkpoint from {load_path}")
         else:
-            logger.info(f'Checkpoint not found at {load_path}')
+            logger.info(f"Checkpoint not found at {load_path}")
             resume_checkpoint = False
 
     # -- make csv_logger
     if rank == 0:
-        csv_logger = CSVLogger(log_file,
-                               ('%d', 'epoch'),
-                               ('%.5f', 'loss'),
-                               ('%.5f', 'acc'))
+        csv_logger = CSVLogger(log_file, ("%d", "epoch"), ("%.5f", "loss"), ("%.5f", "acc"))
 
     # -- load training checkpoint
     start_epoch = 0
@@ -468,14 +457,14 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
         all_opt_dicts = [o.state_dict() for o in optimizer]
 
         save_dict = {
-            'classifiers': all_classifier_dicts,
-            'opt': all_opt_dicts,
-            'scaler': None if scaler is None else [s.state_dict() for s in scaler],
-            'epoch': epoch,
-            'batch_size': batch_size,
-            'world_size': world_size,
-            'config': args_eval,
-            'run_id': wandb_run_id,
+            "classifiers": all_classifier_dicts,
+            "opt": all_opt_dicts,
+            "scaler": None if scaler is None else [s.state_dict() for s in scaler],
+            "epoch": epoch,
+            "batch_size": batch_size,
+            "world_size": world_size,
+            "config": args_eval,
+            "run_id": wandb_run_id,
         }
         if rank == 0:
             torch.save(save_dict, latest_path)
@@ -485,7 +474,7 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
         # Initialize epoch timer
         t_start_epoch = time.time()
 
-        logger.info('Epoch %d' % (epoch + 1))
+        logger.info("Epoch %d" % (epoch + 1))
         # -- update distributed-data-loader epoch
         if hasattr(train_loader.sampler, "set_epoch"):
             train_loader.sampler.set_epoch(epoch)
@@ -529,7 +518,7 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
             classifiers_kwargs=classifiers_kwargs,
         )
 
-        logger.info('[%5d] train: %.3f%% test: %.3f%%' % (epoch + 1, train_acc, val_acc))
+        logger.info("[%5d] train: %.3f%% test: %.3f%%" % (epoch + 1, train_acc, val_acc))
         if rank == 0:
             csv_logger.log(epoch + 1, train_acc, val_acc)
         save_checkpoint(epoch + 1)
@@ -540,7 +529,7 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
             # Time elapsed since the start of the epoch
             time_epoch = time.time() - t_start_epoch
             # Time elapsed since the job was launched
-            time_elapsed = time.time() -_GLOBAL_T0 + 5
+            time_elapsed = time.time() - _GLOBAL_T0 + 5
             # timeout is in minutes, so we have to convert it to seconds
             time_remaining = (timeout - 2) * 60 - time_elapsed
             if time_epoch * 1.05 > time_remaining:
@@ -556,9 +545,11 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
                     SLURM_JOB_ID = os.environ["SLURM_JOB_ID"]
                     logger.info(f"Requeuing job {SLURM_JOB_ID}...")
                     import subprocess
+
                     subprocess.run(["scontrol", "requeue", SLURM_JOB_ID], check=True)
                     logger.info(f"Waiting for job to be requeued.")
                 time.sleep(120)  # wait for the job to be requeued
+
 
 def run_one_epoch(
     device,
@@ -585,6 +576,7 @@ def run_one_epoch(
             raise ValueError("classifiers_kwargs must be provided when logging with wandb.")
 
         import wandb
+
         ipe = len(data_loader)
 
     for c in classifiers:
@@ -744,19 +736,19 @@ def run_one_epoch(
         for ckwargs, t1m, lm in zip(classifiers_kwargs, top1_meters, loss_meters):
             log_dict[f"{wandb_prefix}/epochwise/{partition}/{ckwargs['classifier_code']}/top1"] = t1m.avg
             log_dict[f"{wandb_prefix}/epochwise/{partition}/{ckwargs['classifier_code']}/loss"] = lm.avg
-            clf_type = ckwargs['classifier_type']
+            clf_type = ckwargs["classifier_type"]
             if clf_type not in top1_by_type:
                 top1_by_type[clf_type] = t1m.avg
-                name_top1_by_type[clf_type] = ckwargs['classifier_code']
+                name_top1_by_type[clf_type] = ckwargs["classifier_code"]
                 loss_by_type[clf_type] = lm.avg
-                name_loss_by_type[clf_type] = ckwargs['classifier_code']
+                name_loss_by_type[clf_type] = ckwargs["classifier_code"]
             else:
                 if t1m.avg > top1_by_type[clf_type]:
                     top1_by_type[clf_type] = t1m.avg
-                    name_top1_by_type[clf_type] = ckwargs['classifier_code']
+                    name_top1_by_type[clf_type] = ckwargs["classifier_code"]
                 if lm.avg < loss_by_type[clf_type]:
                     loss_by_type[clf_type] = lm.avg
-                    name_loss_by_type[clf_type] = ckwargs['classifier_code']
+                    name_loss_by_type[clf_type] = ckwargs["classifier_code"]
         for clf_type, top1 in top1_by_type.items():
             log_dict[f"{wandb_prefix}/epochwise/{partition}/best_{clf_type}/top1"] = top1
             log_dict[f"{wandb_prefix}/epochwise/{partition}/best_{clf_type}/top1_name"] = name_top1_by_type[clf_type]
@@ -788,7 +780,7 @@ def load_checkpoint(device, r_path, classifiers, opt, scaler, val_only=False):
         return classifiers, opt, scaler, 0
 
     epoch = checkpoint["epoch"]
-    run_id = checkpoint.get('run_id', None)
+    run_id = checkpoint.get("run_id", None)
     logger.info(f"loaded pretrained classifier from epoch {epoch} with msg: {msg}")
 
     # -- loading optimizer
@@ -801,14 +793,9 @@ def load_checkpoint(device, r_path, classifiers, opt, scaler, val_only=False):
     return classifiers, opt, scaler, epoch, run_id
 
 
-def load_pretrained(
-    pretrained,
-    encoder=None,
-    encoder_args=None,
-    checkpoint_key='target_encoder'
-):
-    logger.info(f'Loading pretrained model from {pretrained}')
-    checkpoint = torch.load(pretrained, map_location='cpu')
+def load_pretrained(pretrained, encoder=None, encoder_args=None, checkpoint_key="target_encoder"):
+    logger.info(f"Loading pretrained model from {pretrained}")
+    checkpoint = torch.load(pretrained, map_location="cpu")
     pretrained_dict = checkpoint[checkpoint_key]
 
     if encoder is None:
@@ -838,8 +825,8 @@ def load_pretrained(
         model_name = encoder_args.pop("model_name")
         encoder = vit.__dict__[model_name](**encoder_args)
 
-    pretrained_dict = {k.replace('module.', ''): v for k, v in pretrained_dict.items()}
-    pretrained_dict = {k.replace('backbone.', ''): v for k, v in pretrained_dict.items()}
+    pretrained_dict = {k.replace("module.", ""): v for k, v in pretrained_dict.items()}
+    pretrained_dict = {k.replace("backbone.", ""): v for k, v in pretrained_dict.items()}
     for k, v in encoder.state_dict().items():
         if k not in pretrained_dict:
             logger.info(f'key "{k}" could not be found in loaded state dict')
@@ -848,12 +835,12 @@ def load_pretrained(
             pretrained_dict[k] = v
     msg = encoder.load_state_dict(pretrained_dict, strict=True)
     print(encoder)
-    logger.info(f'loaded pretrained model with msg: {msg}')
+    logger.info(f"loaded pretrained model with msg: {msg}")
     logger.info(f'loaded pretrained encoder from epoch: {checkpoint["epoch"]}\n path: {pretrained}')
     pretraining_info = {
-        'epoch': checkpoint['epoch'],
-        'config': checkpoint.get('config', None),
-        'run_id': checkpoint.get('run_id', None),
+        "epoch": checkpoint["epoch"],
+        "config": checkpoint.get("config", None),
+        "run_id": checkpoint.get("run_id", None),
     }
     del checkpoint
     return encoder, pretraining_info
@@ -869,8 +856,8 @@ def make_dataloader(
     num_workers=8,
     resolution=224,
     crop_scale=(0.08, 1.0),
-    auto_augment='original',
-    interpolation='bicubic',
+    auto_augment="original",
+    interpolation="bicubic",
     re_prob=0.25,
     training=False,
     subset_file=None,
@@ -881,7 +868,7 @@ def make_dataloader(
         normalization = DEFAULT_NORMALIZATION
 
     if training:
-        logger.info('implementing auto-augment strategy')
+        logger.info("implementing auto-augment strategy")
         transform = timm_make_transforms(
             input_size=resolution,
             is_training=training,
@@ -889,16 +876,20 @@ def make_dataloader(
             auto_augment=auto_augment,
             interpolation=interpolation,
             re_prob=re_prob,
-            re_mode='pixel',
+            re_mode="pixel",
             re_count=1,
             mean=normalization[0],
-            std=normalization[1])
+            std=normalization[1],
+        )
     else:
-        transform = transforms.Compose([
-            transforms.Resize(size=int(np.round(resolution * 256/224))),
-            transforms.CenterCrop(size=resolution),
-            transforms.ToTensor(),
-            transforms.Normalize(normalization[0], normalization[1])])
+        transform = transforms.Compose(
+            [
+                transforms.Resize(size=int(np.round(resolution * 256 / 224))),
+                transforms.CenterCrop(size=resolution),
+                transforms.ToTensor(),
+                transforms.Normalize(normalization[0], normalization[1]),
+            ]
+        )
 
     _, data_loader, sampler = make_imagenet1k(
         transform=transform,
@@ -932,7 +923,7 @@ def init_model(
     use_SiLU=False,
     tight_SiLU=True,
     uniform_power=False,
-    checkpoint_key='target_encoder'
+    checkpoint_key="target_encoder",
 ):
     encoder_args = {
         "model_name": model_name,
@@ -947,13 +938,16 @@ def init_model(
         # "use_SiLU": use_SiLU,
         # "tight_SiLU": tight_SiLU,
     }
-    encoder, pretraining_info = load_pretrained(pretrained=pretrained, encoder_args=encoder_args, checkpoint_key=checkpoint_key)
+    encoder, pretraining_info = load_pretrained(
+        pretrained=pretrained, encoder_args=encoder_args, checkpoint_key=checkpoint_key
+    )
 
     if frames_per_clip > 1:
+
         def forward_prehook(module, input):
             input = input[0]  # [B, C, H, W]
             input = input.unsqueeze(2).repeat(1, 1, frames_per_clip, 1, 1)
-            return (input)
+            return input
 
         encoder.register_forward_pre_hook(forward_prehook)
 
@@ -978,7 +972,9 @@ def init_opt(classifiers, iterations_per_epoch, opt_kwargs, num_epochs, use_bflo
         ipe_scale = kwargs.get("ipe_scale", 1.0)
         logger.info("Using AdamW")
         optimizers.append(torch.optim.AdamW(param_groups))
-        schedulers.append(WarmupCosineLRSchedule(optimizers[-1], T_max=int(ipe_scale * num_epochs * iterations_per_epoch)))
+        schedulers.append(
+            WarmupCosineLRSchedule(optimizers[-1], T_max=int(ipe_scale * num_epochs * iterations_per_epoch))
+        )
         wd_schedulers.append(CosineWDSchedule(optimizers[-1], T_max=int(ipe_scale * num_epochs * iterations_per_epoch)))
         scalers.append(torch.amp.GradScaler("cuda") if use_bfloat16 else None)
     return optimizers, scalers, schedulers, wd_schedulers

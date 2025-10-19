@@ -5,16 +5,17 @@
 # LICENSE file in the root directory of this source tree.
 #
 
-from contextlib import nullcontext
 import math
 from collections import OrderedDict
+from contextlib import nullcontext
 from functools import partial
 
 import torch
 import torch.nn as nn
 
-from src.utils.tensors import trunc_normal_, repeat_interleave_batch
 from src.masks.utils import apply_masks
+from src.utils.tensors import repeat_interleave_batch, trunc_normal_
+
 from .utils.modules import Block, CrossAttentionBlock
 from .utils.patch_embed import PatchEmbed
 from .utils.pos_embs import get_2d_sincos_pos_embed, make_rope_embed
@@ -22,6 +23,7 @@ from .utils.pos_embs import get_2d_sincos_pos_embed, make_rope_embed
 
 class VisionTransformerPredictor(nn.Module):
     """Vision Transformer predictor module for masked prediction"""
+
     def __init__(
         self,
         grid_size,
@@ -82,13 +84,25 @@ class VisionTransformerPredictor(nn.Module):
         # --
         dpr = [x.item() for x in torch.linspace(0, drop_path_rate, depth)]  # stochastic depth decay rule
         self.use_layer_scale = use_layer_scale
-        self.predictor_blocks = nn.ModuleList([
-            Block(
-                dim=predictor_embed_dim, num_heads=num_heads, mlp_ratio=mlp_ratio, qkv_bias=qkv_bias, qk_scale=qk_scale,
-                drop=drop_rate, attn_drop=attn_drop_rate, drop_path=dpr[i], norm_layer=norm_layer, use_sdpa=use_sdpa,
-                use_layer_scale=use_layer_scale, layer_scale_init_values=layer_scale_init_values,
-            )
-            for i in range(depth)])
+        self.predictor_blocks = nn.ModuleList(
+            [
+                Block(
+                    dim=predictor_embed_dim,
+                    num_heads=num_heads,
+                    mlp_ratio=mlp_ratio,
+                    qkv_bias=qkv_bias,
+                    qk_scale=qk_scale,
+                    drop=drop_rate,
+                    attn_drop=attn_drop_rate,
+                    drop_path=dpr[i],
+                    norm_layer=norm_layer,
+                    use_sdpa=use_sdpa,
+                    use_layer_scale=use_layer_scale,
+                    layer_scale_init_values=layer_scale_init_values,
+                )
+                for i in range(depth)
+            ]
+        )
         self.predictor_norm = norm_layer(predictor_embed_dim)
         self.predictor_proj = nn.Linear(predictor_embed_dim, target_dim, bias=True)
         # --
@@ -154,7 +168,7 @@ class VisionTransformerPredictor(nn.Module):
             nn.init.normal_(self.reg_tokens, std=1e-6)
 
     def forward(self, x, masks_x, masks_y, num_prefix_tokens=None):
-        assert (masks_y is not None) and (masks_x is not None), 'Cannot run predictor without mask indices'
+        assert (masks_y is not None) and (masks_x is not None), "Cannot run predictor without mask indices"
         if num_prefix_tokens is None:
             num_prefix_tokens = self.num_prefix_tokens
 
@@ -214,9 +228,7 @@ class VisionTransformerPredictor(nn.Module):
                 masks = masks.reshape(1, masks.shape[0], 1, masks.shape[1], 1)
                 masks = masks.expand(2, -1, self.predictor_rope_embed.size(2), -1, self.predictor_rope_embed.size(-1))
                 rope_embed = torch.gather(
-                    self.predictor_rope_embed.expand(-1, xy.shape[0], -1, -1, -1),
-                    dim=-2,
-                    index=masks
+                    self.predictor_rope_embed.expand(-1, xy.shape[0], -1, -1, -1), dim=-2, index=masks
                 )
 
         # Prepend any special, global tokens
@@ -256,6 +268,7 @@ class VisionTransformerPredictorCrossAttention(nn.Module):
     """
     Vision Transformer predictor module for masked prediction with cross-attention blocks.
     """
+
     def __init__(
         self,
         grid_size,
@@ -405,7 +418,7 @@ class VisionTransformerPredictorCrossAttention(nn.Module):
             nn.init.normal_(self.reg_tokens, std=1e-6)
 
     def forward(self, x, masks_x, masks_y, num_prefix_tokens=None):
-        assert (masks_y is not None) and (masks_x is not None), 'Cannot run predictor without mask indices'
+        assert (masks_y is not None) and (masks_x is not None), "Cannot run predictor without mask indices"
         if num_prefix_tokens is None:
             num_prefix_tokens = self.num_prefix_tokens
 
@@ -491,7 +504,7 @@ class VisionTransformerPredictorCrossAttention(nn.Module):
 
         # -- remove register tokens
         if self.num_reg_tokens > 0:
-            y = y[..., self.num_reg_tokens:, :]
+            y = y[..., self.num_reg_tokens :, :]
 
         y = self.predictor_norm(y)
         y = self.predictor_proj(y)
@@ -501,6 +514,7 @@ class VisionTransformerPredictorCrossAttention(nn.Module):
 
 class VisionTransformer(nn.Module):
     """Vision Transformer"""
+
     def __init__(
         self,
         img_size=(224, 224),
@@ -536,10 +550,8 @@ class VisionTransformer(nn.Module):
         self.grid_size = (self.img_height // self.patch_size, self.img_width // self.patch_size)
 
         self.patch_embed = PatchEmbed(
-            img_size=img_size[0],
-            patch_size=patch_size,
-            in_chans=in_chans,
-            embed_dim=embed_dim)
+            img_size=img_size[0], patch_size=patch_size, in_chans=in_chans, embed_dim=embed_dim
+        )
         num_patches = self.patch_embed.num_patches
         # --
         # Position embedding
@@ -556,13 +568,25 @@ class VisionTransformer(nn.Module):
         # --
         dpr = [x.item() for x in torch.linspace(0, drop_path_rate, depth)]  # stochastic depth decay rule
         self.use_layer_scale = use_layer_scale
-        self.blocks = nn.ModuleList([
-            Block(
-                dim=embed_dim, num_heads=num_heads, mlp_ratio=mlp_ratio, qkv_bias=qkv_bias, qk_scale=qk_scale,
-                drop=drop_rate, attn_drop=attn_drop_rate, drop_path=dpr[i], norm_layer=norm_layer, use_sdpa=use_sdpa,
-                use_layer_scale=use_layer_scale, layer_scale_init_values=layer_scale_init_values,
-            )
-            for i in range(depth)])
+        self.blocks = nn.ModuleList(
+            [
+                Block(
+                    dim=embed_dim,
+                    num_heads=num_heads,
+                    mlp_ratio=mlp_ratio,
+                    qkv_bias=qkv_bias,
+                    qk_scale=qk_scale,
+                    drop=drop_rate,
+                    attn_drop=attn_drop_rate,
+                    drop_path=dpr[i],
+                    norm_layer=norm_layer,
+                    use_sdpa=use_sdpa,
+                    use_layer_scale=use_layer_scale,
+                    layer_scale_init_values=layer_scale_init_values,
+                )
+                for i in range(depth)
+            ]
+        )
         self.norm = norm_layer(embed_dim)
         # --
         # Add class tokens
@@ -640,7 +664,7 @@ class VisionTransformer(nn.Module):
 
         h = w = imgs.shape[2] // p
         x = imgs.reshape(shape=(imgs.shape[0], 3, h, p, w, p))
-        x = torch.einsum('nchpwq->nhwpqc', x)
+        x = torch.einsum("nchpwq->nhwpqc", x)
         x = x.reshape(shape=(imgs.shape[0], h * w, p**2 * 3))
         return x
 
@@ -650,11 +674,11 @@ class VisionTransformer(nn.Module):
         imgs: (N, 3, H, W)
         """
         p = patch_size or self.patch_embed.patch_size
-        h = w = int(x.shape[1]**.5)
+        h = w = int(x.shape[1] ** 0.5)
         assert h * w == x.shape[1]
 
         x = x.reshape(shape=(x.shape[0], h, w, p, p, 3))
-        x = torch.einsum('nhwpqc->nchpwq', x)
+        x = torch.einsum("nhwpqc->nchpwq", x)
         imgs = x.reshape(shape=(x.shape[0], 3, h * p, h * p))
         return imgs
 
@@ -683,8 +707,7 @@ class VisionTransformer(nn.Module):
                 # rope_embed is shaped (2, 1, h, num_patches, dim//2)
                 # masks is list of tensors shaped (B, N)
                 rope_masks = [
-                    m.reshape(1, m.size(0), 1, m.size(1)).expand(2, -1, rope_embed.size(2), -1)
-                    for m in masks
+                    m.reshape(1, m.size(0), 1, m.size(1)).expand(2, -1, rope_embed.size(2), -1) for m in masks
                 ]
                 rope_embed = rope_embed.expand(-1, B, -1, -1, -1)
                 # rope_embed is shaped (2, B, h, num_patches, dim//2)
@@ -742,9 +765,9 @@ class VisionTransformer(nn.Module):
         if self.num_prefix_tokens == 0:
             pass
         elif remove_cls_tokens and remove_reg_tokens:
-            x = x[:, self.num_prefix_tokens:]
+            x = x[:, self.num_prefix_tokens :]
         elif remove_cls_tokens and self.cls_tokens is not None:
-            x = x[:, self.num_cls_tokens:]
+            x = x[:, self.num_cls_tokens :]
         elif remove_reg_tokens and self.reg_tokens is not None:
             with torch.no_grad():
                 select = torch.ones(x.shape[1], dtype=torch.bool)
@@ -804,13 +827,11 @@ class VisionTransformer(nn.Module):
             # Here the pixels values are standardized *within each patch*, not across the whole image or dataset
             mean = im_target.mean(dim=-1, keepdim=True)
             var = im_target.var(dim=-1, keepdim=True)
-            npl_target = (im_target - mean) / (var + 1.e-6)**.5
+            npl_target = (im_target - mean) / (var + 1.0e-6) ** 0.5
             targets[image_npl_key] = npl_target
 
         # -- run the model, recording hidden layers, stopping early if possible
-        reps = self.forward_layers(
-            imgs, masks=masks, layers=target_names.difference(targets.keys())
-        )
+        reps = self.forward_layers(imgs, masks=masks, layers=target_names.difference(targets.keys()))
 
         # -- keep only the requested hidden layers
         for k, v in reps.items():
@@ -820,9 +841,9 @@ class VisionTransformer(nn.Module):
             if self.num_prefix_tokens == 0:
                 pass
             elif remove_cls_tokens and remove_reg_tokens:
-                v = v[:, self.num_prefix_tokens:]
+                v = v[:, self.num_prefix_tokens :]
             elif remove_cls_tokens and self.cls_tokens is not None:
-                v = v[:, self.num_cls_tokens:]
+                v = v[:, self.num_cls_tokens :]
             elif remove_reg_tokens and self.reg_tokens is not None:
                 with torch.no_grad():
                     select = torch.ones(v.shape[1], dtype=torch.bool)
@@ -844,16 +865,14 @@ class VisionTransformer(nn.Module):
         pos_embed = nn.functional.interpolate(
             pos_embed.reshape(1, int(math.sqrt(N)), int(math.sqrt(N)), dim).permute(0, 3, 1, 2),
             scale_factor=math.sqrt(npatch / N),
-            mode='bicubic',
+            mode="bicubic",
         )
         pos_embed = pos_embed.permute(0, 2, 3, 1).view(1, -1, dim)
         return torch.cat((class_emb.unsqueeze(0), pos_embed), dim=1)
 
 
 def vit_predictor(**kwargs):
-    model = VisionTransformerPredictor(
-        mlp_ratio=4, qkv_bias=True, norm_layer=partial(nn.LayerNorm, eps=1e-6),
-        **kwargs)
+    model = VisionTransformerPredictor(mlp_ratio=4, qkv_bias=True, norm_layer=partial(nn.LayerNorm, eps=1e-6), **kwargs)
     return model
 
 
@@ -866,67 +885,123 @@ def vit_predictor_cross_attention(**kwargs):
 
 def vit_pico(patch_size=16, **kwargs):
     model = VisionTransformer(
-        patch_size=patch_size, embed_dim=96, depth=12, num_heads=3, mlp_ratio=4,
-        qkv_bias=True, norm_layer=partial(nn.LayerNorm, eps=1e-6), **kwargs)
+        patch_size=patch_size,
+        embed_dim=96,
+        depth=12,
+        num_heads=3,
+        mlp_ratio=4,
+        qkv_bias=True,
+        norm_layer=partial(nn.LayerNorm, eps=1e-6),
+        **kwargs,
+    )
     return model
 
 
 def vit_nano(patch_size=16, **kwargs):
     model = VisionTransformer(
-        patch_size=patch_size, embed_dim=128, depth=12, num_heads=4, mlp_ratio=4,
-        qkv_bias=True, norm_layer=partial(nn.LayerNorm, eps=1e-6), **kwargs)
+        patch_size=patch_size,
+        embed_dim=128,
+        depth=12,
+        num_heads=4,
+        mlp_ratio=4,
+        qkv_bias=True,
+        norm_layer=partial(nn.LayerNorm, eps=1e-6),
+        **kwargs,
+    )
     return model
 
 
 def vit_tiny(patch_size=16, **kwargs):
     model = VisionTransformer(
-        patch_size=patch_size, embed_dim=192, depth=12, num_heads=3, mlp_ratio=4,
-        qkv_bias=True, norm_layer=partial(nn.LayerNorm, eps=1e-6), **kwargs)
+        patch_size=patch_size,
+        embed_dim=192,
+        depth=12,
+        num_heads=3,
+        mlp_ratio=4,
+        qkv_bias=True,
+        norm_layer=partial(nn.LayerNorm, eps=1e-6),
+        **kwargs,
+    )
     return model
 
 
 def vit_small(patch_size=16, **kwargs):
     model = VisionTransformer(
-        patch_size=patch_size, embed_dim=384, depth=12, num_heads=6, mlp_ratio=4,
-        qkv_bias=True, norm_layer=partial(nn.LayerNorm, eps=1e-6), **kwargs)
+        patch_size=patch_size,
+        embed_dim=384,
+        depth=12,
+        num_heads=6,
+        mlp_ratio=4,
+        qkv_bias=True,
+        norm_layer=partial(nn.LayerNorm, eps=1e-6),
+        **kwargs,
+    )
     return model
 
 
 def vit_base(patch_size=16, **kwargs):
     model = VisionTransformer(
-        patch_size=patch_size, embed_dim=768, depth=12, num_heads=12, mlp_ratio=4,
-        qkv_bias=True, norm_layer=partial(nn.LayerNorm, eps=1e-6), **kwargs)
+        patch_size=patch_size,
+        embed_dim=768,
+        depth=12,
+        num_heads=12,
+        mlp_ratio=4,
+        qkv_bias=True,
+        norm_layer=partial(nn.LayerNorm, eps=1e-6),
+        **kwargs,
+    )
     return model
 
 
 def vit_large(patch_size=16, **kwargs):
     model = VisionTransformer(
-        patch_size=patch_size, embed_dim=1024, depth=24, num_heads=16, mlp_ratio=4,
-        qkv_bias=True, norm_layer=partial(nn.LayerNorm, eps=1e-6), **kwargs)
+        patch_size=patch_size,
+        embed_dim=1024,
+        depth=24,
+        num_heads=16,
+        mlp_ratio=4,
+        qkv_bias=True,
+        norm_layer=partial(nn.LayerNorm, eps=1e-6),
+        **kwargs,
+    )
     return model
 
 
 def vit_huge(patch_size=16, **kwargs):
     model = VisionTransformer(
-        patch_size=patch_size, embed_dim=1280, depth=32, num_heads=16, mlp_ratio=4,
-        qkv_bias=True, norm_layer=partial(nn.LayerNorm, eps=1e-6), **kwargs)
+        patch_size=patch_size,
+        embed_dim=1280,
+        depth=32,
+        num_heads=16,
+        mlp_ratio=4,
+        qkv_bias=True,
+        norm_layer=partial(nn.LayerNorm, eps=1e-6),
+        **kwargs,
+    )
     return model
 
 
 def vit_giant(patch_size=16, **kwargs):
     model = VisionTransformer(
-        patch_size=patch_size, embed_dim=1408, depth=40, num_heads=16, mlp_ratio=48/11,
-        qkv_bias=True, norm_layer=partial(nn.LayerNorm, eps=1e-6), **kwargs)
+        patch_size=patch_size,
+        embed_dim=1408,
+        depth=40,
+        num_heads=16,
+        mlp_ratio=48 / 11,
+        qkv_bias=True,
+        norm_layer=partial(nn.LayerNorm, eps=1e-6),
+        **kwargs,
+    )
     return model
 
 
 VIT_EMBED_DIMS = {
-    'vit_pico': 96,
-    'vit_nano': 128,
-    'vit_tiny': 192,
-    'vit_small': 384,
-    'vit_base': 768,
-    'vit_large': 1024,
-    'vit_huge': 1280,
-    'vit_giant': 1408,
+    "vit_pico": 96,
+    "vit_nano": 128,
+    "vit_tiny": 192,
+    "vit_small": 384,
+    "vit_base": 768,
+    "vit_large": 1024,
+    "vit_huge": 1280,
+    "vit_giant": 1408,
 }

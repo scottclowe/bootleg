@@ -11,74 +11,47 @@ import os
 import pprint
 import sys
 import time
-import yaml
 
 import submitit
+import yaml
 
-from src.train import main as app_main
 from src.slurm_node_tracker import NodeFailureTracker, is_recoverable_error
+from src.train import main as app_main
 
 logging.basicConfig(stream=sys.stdout, level=logging.INFO)
 logger = logging.getLogger()
 
 
 parser = argparse.ArgumentParser()
+parser.add_argument("--folder", type=str, default="slogs", help="location to save submitit logs")
 parser.add_argument(
-    '--folder', type=str,
-    default='slogs',
-    help='location to save submitit logs')
+    "--batch-launch", action="store_true", help="whether fname points to a file to batch-lauch several config files"
+)
 parser.add_argument(
-    '--batch-launch', action='store_true',
-    help='whether fname points to a file to batch-lauch several config files')
-parser.add_argument(
-    '--fname', type=str,
-    help='yaml file containing config file names to launch',
-    default='configs.yaml')
-parser.add_argument(
-    '--partition', type=str,
-    help='cluster partition to submit jobs on')
-parser.add_argument(
-    '--nodes', type=int, default=1,
-    help='num. nodes to request for job')
-parser.add_argument(
-    '--tasks-per-node', type=int, default=1,
-    help='num. procs to per node')
-parser.add_argument(
-    '--time', type=int, default=4300,
-    help='time in minutes to run job')
+    "--fname", type=str, help="yaml file containing config file names to launch", default="configs.yaml"
+)
+parser.add_argument("--partition", type=str, help="cluster partition to submit jobs on")
+parser.add_argument("--nodes", type=int, default=1, help="num. nodes to request for job")
+parser.add_argument("--tasks-per-node", type=int, default=1, help="num. procs to per node")
+parser.add_argument("--time", type=int, default=4300, help="time in minutes to run job")
 group = parser.add_mutually_exclusive_group()
-group.add_argument(
-    '--mem', "--mem-per-node", type=str,
-    help='memory per node to request for job')
-group.add_argument(
-    '--mem-per-gpu', type=str,
-    help='memory per gpu to request for job')
+group.add_argument("--mem", "--mem-per-node", type=str, help="memory per node to request for job")
+group.add_argument("--mem-per-gpu", type=str, help="memory per gpu to request for job")
+parser.add_argument("--cpus-per-task", type=int, default=8, help="num. cpus to request for each task")
+parser.add_argument("--gres", type=str, help="generic resources to request for job, e.g. gpu:a40:2")
+parser.add_argument("--qos", type=str, help="quality of service to request for job")
+parser.add_argument("--account", type=str, help="account to use for job")
 parser.add_argument(
-    '--cpus-per-task', type=int, default=8,
-    help='num. cpus to request for each task')
-parser.add_argument(
-    '--gres', type=str,
-    help='generic resources to request for job, e.g. gpu:a40:2')
-parser.add_argument(
-    '--qos', type=str,
-    help='quality of service to request for job')
-parser.add_argument(
-    '--account', type=str,
-    help='account to use for job')
-parser.add_argument(
-    '--exclude', type=str,
-    help='Explicitly exclude certain nodes from the resources granted to the job.')
-parser.add_argument(
-    '--resume-from', type=str,
-    help='path to checkpoint to resume from')
-
+    "--exclude", type=str, help="Explicitly exclude certain nodes from the resources granted to the job."
+)
+parser.add_argument("--resume-from", type=str, help="path to checkpoint to resume from")
 
 
 class Trainer:
 
     def __init__(
         self,
-        fname='configs.yaml',
+        fname="configs.yaml",
         load_model=None,
         cpus_per_task=8,
         timeout=None,
@@ -94,7 +67,7 @@ class Trainer:
     def __call__(self):
         fname = self.fname
         load_model = self.load_model
-        logger.info(f'called-params {fname}')
+        logger.info(f"called-params {fname}")
 
         # Log current node info
         current_nodes = self.node_tracker.get_current_nodes()
@@ -106,17 +79,17 @@ class Trainer:
 
         # -- load script params
         params = None
-        with open(fname, 'r') as y_file:
+        with open(fname, "r") as y_file:
             self.params = params = yaml.load(y_file, Loader=yaml.FullLoader)
-            logger.info('loaded params...')
+            logger.info("loaded params...")
             pp = pprint.PrettyPrinter(indent=4)
             pp.pprint(params)
 
         # -- overwrite number of data workers
-        params['data']['num_workers'] = min(params['data']['num_workers'], self.cpus_per_task)
+        params["data"]["num_workers"] = min(params["data"]["num_workers"], self.cpus_per_task)
 
         # -- add config file name to params
-        params['config_file'] = fname
+        params["config_file"] = fname
 
         resume_preempt = False if load_model is None else load_model
 
@@ -148,6 +121,7 @@ class Trainer:
                 SLURM_JOB_ID = os.environ["SLURM_JOB_ID"]
                 logger.info(f"Requeuing job {SLURM_JOB_ID}...")
                 import subprocess
+
                 subprocess.run(["scontrol", "requeue", SLURM_JOB_ID], check=True)
                 logger.info(f"Waiting for job to be requeued.")
                 time.sleep(300)  # wait for the job to be requeued
@@ -164,7 +138,7 @@ class Trainer:
         exclude_param = self.node_tracker.get_exclude_param()
         if exclude_param:
             logger.info(f"Will exclude nodes on requeue: {exclude_param}")
-            os.environ['REQUEUE_EXCLUDE_NODES'] = exclude_param
+            os.environ["REQUEUE_EXCLUDE_NODES"] = exclude_param
 
         # Create new trainer with same settings
         fb_trainer = Trainer(
@@ -173,12 +147,14 @@ class Trainer:
             cpus_per_task=self.cpus_per_task,
             timeout=self.timeout,
         )
-        return submitit.helpers.DelayedSubmission(fb_trainer,)
+        return submitit.helpers.DelayedSubmission(
+            fb_trainer,
+        )
 
 
 def launch():
     # Check for nodes to exclude from previous failures (set in checkpoint())
-    exclude_from_requeue = os.environ.get('REQUEUE_EXCLUDE_NODES', '')
+    exclude_from_requeue = os.environ.get("REQUEUE_EXCLUDE_NODES", "")
 
     if exclude_from_requeue:
         logger.info(f"Excluding nodes from previous failures: {exclude_from_requeue}")
@@ -188,7 +164,7 @@ def launch():
             args.exclude = exclude_from_requeue
 
     executor = submitit.AutoExecutor(
-        folder=os.path.join(args.folder, 'job_%j'),
+        folder=os.path.join(args.folder, "job_%j"),
         slurm_max_num_timeout=200,
     )
     executor.update_parameters(
@@ -208,7 +184,7 @@ def launch():
     elif args.mem_per_gpu is not None:
         executor.update_parameters(slurm_mem_per_gpu=args.mem_per_gpu)
     else:
-        executor.update_parameters(slurm_mem_per_gpu='40G')
+        executor.update_parameters(slurm_mem_per_gpu="40G")
 
     config_fnames = [args.fname]
 
@@ -221,7 +197,9 @@ def launch():
                 cpus_per_task=args.cpus_per_task,
                 timeout=args.time,
             )
-            job = executor.submit(fb_trainer,)
+            job = executor.submit(
+                fb_trainer,
+            )
             trainers.append(fb_trainer)
             jobs.append(job)
 
@@ -229,6 +207,6 @@ def launch():
         print(job.job_id)
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     args = parser.parse_args()
     launch()

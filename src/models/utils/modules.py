@@ -5,9 +5,9 @@
 # LICENSE file in the root directory of this source tree.
 #
 
+import math
 from collections import OrderedDict
 from functools import partial
-import math
 
 import torch
 import torch.nn as nn
@@ -15,14 +15,7 @@ import torch.nn.functional as F
 
 
 class MLP(nn.Module):
-    def __init__(
-        self,
-        in_features,
-        hidden_features=None,
-        out_features=None,
-        act_layer=nn.GELU,
-        drop=0.
-    ):
+    def __init__(self, in_features, hidden_features=None, out_features=None, act_layer=nn.GELU, drop=0.0):
         super().__init__()
         out_features = out_features or in_features
         hidden_features = hidden_features or in_features
@@ -66,15 +59,15 @@ class Attention(nn.Module):
         num_heads=8,
         qkv_bias=False,
         qk_scale=None,
-        attn_drop=0.,
-        proj_drop=0.,
+        attn_drop=0.0,
+        proj_drop=0.0,
         use_sdpa=True,
         is_causal=False,
     ):
         super().__init__()
         self.num_heads = num_heads
         head_dim = dim // num_heads
-        self.scale = qk_scale or head_dim ** -0.5
+        self.scale = qk_scale or head_dim**-0.5
         self.qkv = nn.Linear(dim, dim * 3, bias=qkv_bias)
         self.attn_drop_prob = attn_drop
         self.attn_drop = nn.Dropout(attn_drop)
@@ -123,8 +116,8 @@ class Attention(nn.Module):
         return x
 
 
-def drop_path(x, drop_prob: float = 0., training: bool = False):
-    if drop_prob == 0. or not training:
+def drop_path(x, drop_prob: float = 0.0, training: bool = False):
+    if drop_prob == 0.0 or not training:
         return x
     keep_prob = 1 - drop_prob
     shape = (x.shape[0],) + (1,) * (x.ndim - 1)  # work with diff dim tensors, not just 2D ConvNets
@@ -135,8 +128,8 @@ def drop_path(x, drop_prob: float = 0., training: bool = False):
 
 
 class DropPath(nn.Module):
-    """Drop paths (Stochastic Depth) per sample  (when applied in main path of residual blocks).
-    """
+    """Drop paths (Stochastic Depth) per sample  (when applied in main path of residual blocks)."""
+
     def __init__(self, drop_prob=None):
         super(DropPath, self).__init__()
         self.drop_prob = drop_prob
@@ -189,7 +182,7 @@ class ScaleWithFullGrad(torch.autograd.Function):
     @torch.amp.custom_bwd(device_type="cuda")
     def backward(ctx, grad_output):
         if ctx.saved_tensors:
-            input, = ctx.saved_tensors
+            (input,) = ctx.saved_tensors
             return grad_output, grad_output * input
         else:
             return grad_output, None
@@ -313,12 +306,12 @@ class Block(nn.Module):
         self,
         dim,
         num_heads,
-        mlp_ratio=4.,
+        mlp_ratio=4.0,
         qkv_bias=False,
         qk_scale=None,
-        drop=0.,
-        attn_drop=0.,
-        drop_path=0.,
+        drop=0.0,
+        attn_drop=0.0,
+        drop_path=0.0,
         act_layer=nn.GELU,
         norm_layer=nn.LayerNorm,
         use_sdpa=False,
@@ -337,7 +330,7 @@ class Block(nn.Module):
             use_sdpa=use_sdpa,
         )
         self.ls1 = make_layer_scale(dim, use_layer_scale, init_values=layer_scale_init_values)
-        self.drop_path = DropPath(drop_path) if drop_path > 0. else nn.Identity()
+        self.drop_path = DropPath(drop_path) if drop_path > 0.0 else nn.Identity()
         self.norm2 = norm_layer(dim)
         mlp_hidden_dim = int(dim * mlp_ratio)
         self.mlp = MLP(
@@ -381,8 +374,8 @@ class CrossAttention(nn.Module):
         cross_dim=None,
         qkv_bias=False,
         qk_scale=None,
-        attn_drop=0.,
-        proj_drop=0.,
+        attn_drop=0.0,
+        proj_drop=0.0,
         use_proj=True,
         use_sdpa=True,
     ):
@@ -392,7 +385,7 @@ class CrossAttention(nn.Module):
         self.cross_dim = cross_dim
         self.num_heads = num_heads
         self.head_dim = head_dim = dim // num_heads
-        self.scale = qk_scale or head_dim ** -0.5
+        self.scale = qk_scale or head_dim**-0.5
         self.wq = nn.Linear(dim, dim, bias=qkv_bias)
         self.wkv = nn.Linear(cross_dim, dim * 2, bias=qkv_bias)
         self.attn_drop_prob = attn_drop
@@ -401,7 +394,7 @@ class CrossAttention(nn.Module):
         self.proj_drop = nn.Dropout(proj_drop)
         self.use_sdpa = use_sdpa
 
-    def forward( self, q, k, attn_mask=None, rope_emb_q=None, rope_emb_k=None):
+    def forward(self, q, k, attn_mask=None, rope_emb_q=None, rope_emb_k=None):
         q_shape = q.shape
         Nq = q_shape[-2]
         B, Nk, Ck = k.shape
@@ -438,7 +431,7 @@ class CrossAttention(nn.Module):
             xattn = (q @ k.transpose(-2, -1)) * self.scale  # [B, num_heads, D, D]
             xattn = xattn.softmax(dim=-1)  # (batch_size, num_heads, query_len, seq_len)
             xattn = self.attn_drop(xattn)
-            x = (xattn @ v)
+            x = xattn @ v
 
         x = x.transpose(-3, -2).reshape(q_shape)
         x = self.proj(x)
@@ -452,12 +445,12 @@ class CrossAttentionBlock(nn.Module):
         dim,
         num_heads,
         cross_dim=None,
-        mlp_ratio=4.,
+        mlp_ratio=4.0,
         qkv_bias=False,
         qk_scale=None,
-        drop=0.,
-        attn_drop=0.,
-        drop_path=0.,
+        drop=0.0,
+        attn_drop=0.0,
+        drop_path=0.0,
         act_layer=nn.GELU,
         norm_layer=nn.LayerNorm,
         use_layer_scale=False,
@@ -473,7 +466,14 @@ class CrossAttentionBlock(nn.Module):
         self.self_attn_mode = self_attn
         mlp_hidden_dim = int(dim * mlp_ratio)
         if self.self_attn_mode:
-            assert self.self_attn_mode in {"first", "second", "third", "firstmlp", "secondmlp", "none"}, "self_attn must be either 'first', 'second', 'third', 'firstmlp', 'secondmlp', or 'none'"
+            assert self.self_attn_mode in {
+                "first",
+                "second",
+                "third",
+                "firstmlp",
+                "secondmlp",
+                "none",
+            }, "self_attn must be either 'first', 'second', 'third', 'firstmlp', 'secondmlp', or 'none'"
         if self.self_attn_mode and self.self_attn_mode != "none":
             self.norm_sa = norm_layer(dim)
             self.self_attn = Attention(
@@ -512,7 +512,7 @@ class CrossAttentionBlock(nn.Module):
             self.ls1 = make_layer_scale(dim, use_layer_scale, init_values=layer_scale_init_values)
         else:
             self.ls1 = nn.Identity()
-        self.drop_path = DropPath(drop_path) if drop_path > 0. else nn.Identity()
+        self.drop_path = DropPath(drop_path) if drop_path > 0.0 else nn.Identity()
         self.norm2 = norm_layer(dim)
         self.mlp = MLP(
             in_features=dim,

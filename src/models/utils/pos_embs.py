@@ -11,13 +11,7 @@ import numpy as np
 import torch
 
 
-def get_3d_sincos_pos_embed(
-    embed_dim,
-    grid_size,
-    grid_depth,
-    cls_token=False,
-    uniform_power=False
-):
+def get_3d_sincos_pos_embed(embed_dim, grid_size, grid_depth, cls_token=False, uniform_power=False):
     """
     grid_size: int of the grid height and width
     grid_depth: int of the grid depth
@@ -28,14 +22,16 @@ def get_3d_sincos_pos_embed(
     grid_d = np.arange(grid_depth, dtype=float)
     grid_h = np.arange(grid_size, dtype=float)
     grid_w = np.arange(grid_size, dtype=float)
-    grid_h, grid_d, grid_w = np.meshgrid(grid_h, grid_d, grid_w)  # order of meshgrid is very important for indexing as [d,h,w]
+    grid_h, grid_d, grid_w = np.meshgrid(
+        grid_h, grid_d, grid_w
+    )  # order of meshgrid is very important for indexing as [d,h,w]
 
     if not uniform_power:
         h_embed_dim = embed_dim // 4
         w_embed_dim = embed_dim // 4
         d_embed_dim = embed_dim // 2
     else:
-        h_embed_dim = w_embed_dim = d_embed_dim = int(np.ceil(embed_dim/6)*2)
+        h_embed_dim = w_embed_dim = d_embed_dim = int(np.ceil(embed_dim / 6) * 2)
 
     emb_h = get_1d_sincos_pos_embed_from_grid(h_embed_dim, grid_h)  # (T*H*W, D1)
     emb_w = get_1d_sincos_pos_embed_from_grid(w_embed_dim, grid_w)  # (T*H*W, D2)
@@ -89,11 +85,11 @@ def get_1d_sincos_pos_embed_from_grid(embed_dim, pos):
     """
     assert embed_dim % 2 == 0
     omega = np.arange(embed_dim // 2, dtype=float)
-    omega /= embed_dim / 2.
-    omega = 1. / 10000**omega   # (D/2,)
+    omega /= embed_dim / 2.0
+    omega = 1.0 / 10000**omega  # (D/2,)
 
-    pos = pos.reshape(-1)   # (M,)
-    out = np.einsum('m,d->md', pos, omega)   # (M, D/2), outer product
+    pos = pos.reshape(-1)  # (M,)
+    out = np.einsum("m,d->md", pos, omega)  # (M, D/2), outer product
 
     emb_sin = np.sin(out)  # (M, D/2)
     emb_cos = np.cos(out)  # (M, D/2)
@@ -213,14 +209,7 @@ def make_golden_gate_rope_2d(
     return emb_sin, emb_cos
 
 
-def make_rope_embed(
-    dim: int,
-    num_heads: int,
-    method: str,
-    grid_size: tuple[int, int] = (14, 14),
-    T: int = 1,
-    **kwargs
-):
+def make_rope_embed(dim: int, num_heads: int, method: str, grid_size: tuple[int, int] = (14, 14), T: int = 1, **kwargs):
     assert dim % num_heads == 0
     head_dim = dim // num_heads
     method = method.lower()

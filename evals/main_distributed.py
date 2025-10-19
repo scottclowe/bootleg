@@ -11,10 +11,10 @@ import os
 import pprint
 import sys
 import time
-import yaml
 from inspect import getsourcefile
 
 import submitit
+import yaml
 
 from src.slurm_node_tracker import NodeFailureTracker, is_recoverable_error
 
@@ -26,57 +26,30 @@ logging.basicConfig(stream=sys.stdout, level=logging.INFO)
 logger = logging.getLogger()
 
 parser = argparse.ArgumentParser()
+parser.add_argument("--folder", type=str, help="location to save submitit logs", default="slogs_eval")
+parser.add_argument("--exclude", type=str, help="nodes to exclude from training", default=None)
 parser.add_argument(
-    '--folder', type=str,
-    help='location to save submitit logs',
-    default='slogs_eval')
+    "--batch-launch", action="store_true", help="whether fname points to a file to batch-lauch several config files"
+)
 parser.add_argument(
-    '--exclude', type=str,
-    help='nodes to exclude from training',
-    default=None)
-parser.add_argument(
-    '--batch-launch', action='store_true',
-    help='whether fname points to a file to batch-lauch several config files')
-parser.add_argument(
-    '--fname', type=str,
-    help='yaml file containing config file names to launch',
-    default='configs.yaml')
-parser.add_argument(
-    '--pretrained-checkpoint', type=str,
-    help='path to pretrained checkpoint')
-parser.add_argument(
-    '--partition', type=str,
-    help='cluster partition to submit jobs on')
-parser.add_argument(
-    '--time', type=int, default=4300,
-    help='time in minutes to run job')
-parser.add_argument(
-    '--nodes', type=int, default=1,
-    help='num. nodes to request for job')
-parser.add_argument(
-    '--tasks-per-node', type=int, default=1,
-    help='num. procs to per node')
+    "--fname", type=str, help="yaml file containing config file names to launch", default="configs.yaml"
+)
+parser.add_argument("--pretrained-checkpoint", type=str, help="path to pretrained checkpoint")
+parser.add_argument("--partition", type=str, help="cluster partition to submit jobs on")
+parser.add_argument("--time", type=int, default=4300, help="time in minutes to run job")
+parser.add_argument("--nodes", type=int, default=1, help="num. nodes to request for job")
+parser.add_argument("--tasks-per-node", type=int, default=1, help="num. procs to per node")
 group = parser.add_mutually_exclusive_group()
-group.add_argument(
-    '--mem', "--mem-per-node", type=str,
-    help='memory per node to request for job')
-group.add_argument(
-    '--mem-per-gpu', type=str, default='40G',
-    help='memory per gpu to request for job')
+group.add_argument("--mem", "--mem-per-node", type=str, help="memory per node to request for job")
+group.add_argument("--mem-per-gpu", type=str, default="40G", help="memory per gpu to request for job")
+parser.add_argument("--cpus-per-task", type=int, default=8, help="num. cpus to request for each task")
+parser.add_argument("--gres", type=str, help="generic resources to request for job, e.g. gpu:a40:2")
+parser.add_argument("--qos", type=str, help="quality of service to request for job")
+parser.add_argument("--account", type=str, help="account to use for job")
 parser.add_argument(
-    '--cpus-per-task', type=int, default=8,
-    help='num. cpus to request for each task')
-parser.add_argument(
-    '--gres', type=str,
-    help='generic resources to request for job, e.g. gpu:a40:2')
-parser.add_argument(
-    '--qos', type=str,
-    help='quality of service to request for job')
-parser.add_argument(
-    '--account', type=str,
-    help='account to use for job')
-parser.add_argument(
-    "--dependency", type=str, default=None,
+    "--dependency",
+    type=str,
+    default=None,
     help="job id to depend on, e.g. 1234",
 )
 
@@ -91,7 +64,7 @@ class Trainer:
         timeout=None,
         pretrained_checkpoint=None,
     ):
-        self.eval_name = args_eval['eval_name']
+        self.eval_name = args_eval["eval_name"]
         self.args_eval = args_eval
         self.resume_preempt = resume_preempt
         self.cpus_per_task = cpus_per_task
@@ -114,12 +87,12 @@ class Trainer:
         stats = self.node_tracker.get_statistics()
         logger.info(f"Node failure statistics: {stats}")
 
-        logger.info('loaded eval params...')
+        logger.info("loaded eval params...")
         pp = pprint.PrettyPrinter(indent=4)
         pp.pprint(args_eval)
 
         # -- overwrite number of data workers
-        args_eval['data']['num_workers'] = min(args_eval['data']['num_workers'], self.cpus_per_task)
+        args_eval["data"]["num_workers"] = min(args_eval["data"]["num_workers"], self.cpus_per_task)
 
         try:
             # Run training
@@ -155,6 +128,7 @@ class Trainer:
                 SLURM_JOB_ID = os.environ["SLURM_JOB_ID"]
                 logger.info(f"Requeuing job {SLURM_JOB_ID}...")
                 import subprocess
+
                 subprocess.run(["scontrol", "requeue", SLURM_JOB_ID], check=True)
                 logger.info(f"Waiting for job to be requeued.")
                 time.sleep(300)  # wait for the job to be requeued
@@ -171,7 +145,7 @@ class Trainer:
         exclude_param = self.node_tracker.get_exclude_param()
         if exclude_param:
             logger.info(f"Will exclude nodes on requeue: {exclude_param}")
-            os.environ['REQUEUE_EXCLUDE_NODES'] = exclude_param
+            os.environ["REQUEUE_EXCLUDE_NODES"] = exclude_param
 
         # Create new trainer with same settings
         fb_trainer = Trainer(
@@ -180,7 +154,10 @@ class Trainer:
             timeout=self.timeout,
             pretrained_checkpoint=self.pretrained_checkpoint,
         )
-        return submitit.helpers.DelayedSubmission(fb_trainer,)
+        return submitit.helpers.DelayedSubmission(
+            fb_trainer,
+        )
+
 
 def launch_evals_with_parsed_args(
     args_for_evals,
@@ -193,14 +170,12 @@ def launch_evals_with_parsed_args(
     **kwargs,
 ):
     if not isinstance(args_for_evals, list):
-        logger.info(f'Passed in eval-args of type {type(args_for_evals)}')
+        logger.info(f"Passed in eval-args of type {type(args_for_evals)}")
         args_for_evals = [args_for_evals]
 
     time.sleep(delay_seconds)
-    logger.info('Launching evaluations in separate jobs...')
-    executor = submitit.AutoExecutor(
-        folder=os.path.join(submitit_folder, 'job_%j'),
-        slurm_max_num_timeout=20)
+    logger.info("Launching evaluations in separate jobs...")
+    executor = submitit.AutoExecutor(folder=os.path.join(submitit_folder, "job_%j"), slurm_max_num_timeout=20)
     executor.update_parameters(
         timeout_min=timeout,
         **kwargs,
@@ -210,7 +185,7 @@ def launch_evals_with_parsed_args(
     elif mem_per_gpu is not None:
         executor.update_parameters(slurm_mem_per_gpu=mem_per_gpu)
     else:
-        executor.update_parameters(slurm_mem_per_gpu='40G')
+        executor.update_parameters(slurm_mem_per_gpu="40G")
 
     jobs, trainers = [], []
     with executor.batch():
@@ -221,12 +196,14 @@ def launch_evals_with_parsed_args(
                 timeout=timeout,
                 pretrained_checkpoint=pretrained_checkpoint,
             )
-            job = executor.submit(fb_trainer,)
+            job = executor.submit(
+                fb_trainer,
+            )
             trainers.append(fb_trainer)
             jobs.append(job)
 
     for job in jobs:
-        logger.info(f'Launched eval job with id {job.job_id}')
+        logger.info(f"Launched eval job with id {job.job_id}")
 
 
 def launch_evals():
@@ -240,7 +217,7 @@ def launch_evals():
     # -- config, but actually specifies a list of other config files
     # -- to run in a slurm job array
     if args.batch_launch:
-        with open(args.fname, 'r') as y_file:
+        with open(args.fname, "r") as y_file:
             config_fnames = yaml.load(y_file, Loader=yaml.FullLoader)
     # ---------------------------------------------------------------------- #
 
@@ -250,14 +227,14 @@ def launch_evals():
     nodes, tasks_per_node = args.nodes, args.tasks_per_node
     configs = []
     for f in config_fnames:
-        with open(f, 'r') as y_file:
+        with open(f, "r") as y_file:
             _params = yaml.load(y_file, Loader=yaml.FullLoader)
             _params["config_file"] = os.path.splitext(os.path.basename(f))[0]
-            nodes = int(_params.get('nodes', nodes))
-            tasks_per_node = int(_params.get('tasks_per_node', tasks_per_node))
+            nodes = int(_params.get("nodes", nodes))
+            tasks_per_node = int(_params.get("tasks_per_node", tasks_per_node))
             configs += [_params]
-    logger.info(f'Loaded {len(configs)} config files')
-    logger.info(f'Running all jobs with {nodes=} / {tasks_per_node=}')
+    logger.info(f"Loaded {len(configs)} config files")
+    logger.info(f"Running all jobs with {nodes=} / {tasks_per_node=}")
     # ---------------------------------------------------------------------- #
 
     # ---------------------------------------------------------------------- #
@@ -284,6 +261,6 @@ def launch_evals():
     # ---------------------------------------------------------------------- #
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     args = parser.parse_args()
     launch_evals()
