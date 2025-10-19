@@ -519,6 +519,8 @@ def main(args, resume_preempt=False, timeout=None):
             n_hidden_targets -= 1
             z_component_img = z[:input_dim].mean(dim=-1, keepdim=True)
             z = z[input_dim:]
+            if len(target_names) == 1:
+                return z_component_img
         z_components = z.reshape(n_hidden_targets, -1).mean(dim=-1)
         if target_names[0].startswith("image"):
             z_components = torch.cat([z_component_img, z_components], dim=0)
