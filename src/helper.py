@@ -74,6 +74,8 @@ def init_model(
     pred_attn_heads=None,
     pred_cross_attention=False,
     pred_self_attn="none",
+    pred_weight_fm=False,
+    pred_weight_fm_use_tok=False,
     cls_tokens=0,
     reg_tokens=0,
     pred_reg_tokens=None,
@@ -115,6 +117,12 @@ def init_model(
     predictor_kwargs = {}
     if pred_cross_attention:
         predictor_kwargs["self_attn"] = pred_self_attn
+        if not pred_weight_fm:
+            predictor_kwargs["weight_fm"] = pred_weight_fm
+        else:
+            predictor_kwargs["weight_fm"] = len(encoder.blocks)
+            if pred_weight_fm_use_tok:
+                predictor_kwargs["weight_fm"] += 1
     predictor = vit.__dict__[pred_name](
         grid_size=encoder.grid_size,
         embed_dim=encoder.embed_dim,

@@ -21,6 +21,28 @@ from .utils.patch_embed import PatchEmbed
 from .utils.pos_embs import get_2d_sincos_pos_embed, make_rope_embed
 
 
+class WeightedFeatureMaps(nn.Module):
+    def __init__(self, k, embed_dim, *, norm_layer=nn.LayerNorm, decoder_depth):
+        super(WeightedFeatureMaps, self).__init__()
+        self.linear = nn.Linear(k, decoder_depth, bias=False)
+
+        std_dev = 1.0 / math.sqrt(k)
+        nn.init.normal_(self.linear.weight, mean=0.0, std=std_dev)
+
+    def forward(self, feature_maps):
+        # Ensure the input is a list
+        if isinstance(feature_maps, dict):
+            feature_maps = list(feature_maps.values())
+        assert isinstance(feature_maps, list), "Input should be a list of feature maps"
+        # Ensure the list has the same length as the number of weights
+        assert len(feature_maps) == (self.linear.weight.shape[1]), "Number of feature maps and weights should match"
+        stacked_feature_maps = torch.stack(feature_maps, dim=-1)  # shape: (B, L, C, k)
+        # compute a weighted average of the feature maps
+        # decoder_depth is denoted as j
+        output = self.linear(stacked_feature_maps)
+        return output
+
+
 class VisionTransformerPredictor(nn.Module):
     """Vision Transformer predictor module for masked prediction"""
 
@@ -295,6 +317,7 @@ class VisionTransformerPredictorCrossAttention(nn.Module):
         layer_scale_init_values=1e-5,
         use_sdpa=False,
         self_attn="none",
+        weight_fm=0,  # Number of encoder feature maps to use
     ):
         super().__init__()
         self.embed_dim = embed_dim
@@ -353,6 +376,25 @@ class VisionTransformerPredictorCrossAttention(nn.Module):
                 for i in range(depth)
             ]
         )
+        # --
+        # weighted feature maps for cross attention
+        self.weight_fm = weight_fm
+        if weight_fm:
+            # print("Weighting feature maps!")
+            # print("using feature maps: ", self.use_fm)
+            dec_norms = []
+            for _ in range(depth):
+                norm_layer_i = norm_layer(embed_dim)
+                dec_norms.append(norm_layer_i)
+            self.dec_norms = nn.ModuleList(dec_norms)
+            # feature weighting
+            self.wfm = WeightedFeatureMaps(
+                weight_fm,
+                embed_dim,
+                norm_layer=norm_layer,
+                decoder_depth=depth,
+            )
+        # --
         self.predictor_norm = norm_layer(predictor_embed_dim)
         self.predictor_proj = nn.Linear(predictor_embed_dim, target_dim, bias=True)
         # --
@@ -428,6 +470,10 @@ class VisionTransformerPredictorCrossAttention(nn.Module):
         if not isinstance(masks_y, list):
             masks_y = [masks_y]
 
+        if self.weight_fm:
+            # x input: an OrderedDict of Tensors {"block0.out": B, "block1.out": C, ...}
+            x = self.wfm(x)
+
         # -- Batch Size
         num_enc_masks = len(masks_x)
         num_pred_masks = len(masks_y)
@@ -446,7 +492,10 @@ class VisionTransformerPredictorCrossAttention(nn.Module):
         with torch.no_grad() if not self.learnable_pos_emb else nullcontext():
             if self.encoder_pos_embed is not None:
                 # -- add positional embedding to context tokens
-                x += apply_masks(self.encoder_pos_embed.expand(B, -1, -1), masks_x)
+                x_pos = apply_masks(self.encoder_pos_embed.expand(B, -1, -1), masks_x)
+                if self.weight_fm:
+                    x_pos.unsqueeze_(-1)
+                x += x_pos
             if self.predictor_pos_embed is not None:
                 # -- add positional embedding to target tokens
                 y_pos_embed = self.predictor_pos_embed.expand(B, -1, -1)
@@ -499,8 +548,12 @@ class VisionTransformerPredictorCrossAttention(nn.Module):
             y = torch.cat(to_cat, dim=-2)  # (nP, B*nE, pred_reg + global_tgt + Ny, D)
 
         # -- fwd prop
-        for blk in self.predictor_blocks:
-            y = blk(q=y, k=x, rope_emb_q=rope_embed_y, rope_emb_k=rope_embed_x)
+        for i, blk in enumerate(self.predictor_blocks):
+            if self.weight_fm:
+                k = self.dec_norms[i](x[..., i])
+            else:
+                k = x
+            y = blk(q=y, k=k, rope_emb_q=rope_embed_y, rope_emb_k=rope_embed_x)
 
         # -- remove register tokens
         if self.num_reg_tokens > 0:

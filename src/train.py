@@ -77,6 +77,8 @@ def main(args, resume_preempt=False, timeout=None):
     pred_attn_heads = args["meta"].get("pred_attn_heads", None)
     pred_cross_attention = args["meta"]["pred_cross_attention"] = args["meta"].get("pred_cross_attention", False)
     pred_self_attn = args["meta"]["pred_self_attn"] = args["meta"].get("pred_self_attn", "none")
+    pred_weight_fm = args["meta"]["pred_weight_fm"] = args["meta"].get("pred_weight_fm", False)
+    pred_weight_fm_use_tok = args["meta"]["pred_weight_fm_use_tok"] = args["meta"].get("pred_weight_fm_use_tok", False)
     zero_init_mask_tokens = args["meta"]["zero_init_mask_tokens"] = args["meta"].get("zero_init_mask_tokens", False)
     zero_init_teacher = args["meta"]["zero_init_teacher"] = args["meta"].get("zero_init_teacher", False)
     use_rope = args["meta"]["use_rope"] = args["meta"].get("use_rope", False)
@@ -257,6 +259,8 @@ def main(args, resume_preempt=False, timeout=None):
         pred_attn_heads=pred_attn_heads,
         pred_cross_attention=pred_cross_attention,
         pred_self_attn=pred_self_attn,
+        pred_weight_fm=pred_weight_fm,
+        pred_weight_fm_use_tok=pred_weight_fm_use_tok,
         model_name=model_name,
         cls_tokens=cls_tokens,
         reg_tokens=reg_tokens,
@@ -276,6 +280,12 @@ def main(args, resume_preempt=False, timeout=None):
             for layer in target_encoder.blocks:
                 layer.attn.proj.weight.data.zero_()
                 layer.mlp.fc2.weight.data.zero_()
+
+    enc_names = None
+    if pred_weight_fm:
+        enc_names = [f"block{i}.out" for i in range(len(encoder.blocks))]
+        if pred_weight_fm_use_tok:
+            enc_names = ["tokenize.out"] + enc_names
 
     # -- seed each GPU worker with a different seed, to remove correlated randomness
     seed_offset = rank if seeding_decorrelated else 0
@@ -622,9 +632,12 @@ def main(args, resume_preempt=False, timeout=None):
                         event_end_target_prep.record()
 
                 # -- Step 1.3. Forward pass of context encoder
-                context = encoder(imgs, masks_enc)
+                context = encoder(imgs, masks_enc, target_names=enc_names, remove_cls_tokens=False)
                 if itr == 0:
-                    logger.info(f"encoder output shape.......: {context.shape}")
+                    if enc_names is None:
+                        logger.info(f"encoder output shape.......: {context.shape}")
+                    else:
+                        logger.info(f"encoder output shape.......: {len(context)} x {list(context.values())[-1].shape}")
                 if log_timings:
                     event_end_enc_fwd.record()
                 # -- Step 1.4. Forward pass of predictor
