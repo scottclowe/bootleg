@@ -16,11 +16,10 @@ from inspect import getsourcefile
 import submitit
 import yaml
 
-from src.slurm_node_tracker import NodeFailureTracker, is_recoverable_error
-
 DIRNAME = os.path.dirname(os.path.dirname(os.path.abspath(getsourcefile(lambda: 0))))
 sys.path.insert(0, DIRNAME)
 from evals.scaffold import main as eval_main
+from src.slurm_node_tracker import NodeFailureTracker, is_recoverable_error
 
 logging.basicConfig(stream=sys.stdout, level=logging.INFO)
 logger = logging.getLogger()
