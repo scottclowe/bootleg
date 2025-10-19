@@ -467,12 +467,13 @@ class HybridCrossAttention(nn.Module):
         self.use_sdpa = use_sdpa
 
     def forward(self, x, y, attn_mask=None, rope_emb_self=None, rope_emb_cross=None):
-        x_shape = x.shape
+        x_shape = x.shape  # ..., Nx, D
         Nx = x_shape[-2]
         B, Ny, Cy = y.shape
 
-        x_qkv = self.wqkv_self(x).view(B, Nx, 3, self.num_heads, self.head_dim).permute(2, 0, 3, 1, 4)
-        x_qk, x_v = x_qkv[:2], x_qkv[2]  # [2, B, num_heads, N, D] and [B, num_heads, Nx, D]
+        x_qkv = self.wqkv_self(x).unflatten(-1, (3, self.num_heads, self.head_dim))
+        x_qkv = x_qkv.permute(-3, *range(x.ndim - 2), -2, -4, -1)
+        x_qk, x_v = x_qkv[:2], x_qkv[2]  # [2, ..., num_heads, N, D] and [..., num_heads, Nx, D]
 
         y_kv = self.wkv_cross(y).reshape(B, Ny, 2, self.num_heads, self.head_dim).permute(2, 0, 3, 1, 4)
         y_k, y_v = y_kv[0], y_kv[1]  # [B, num_heads, Ny, D] each
@@ -491,6 +492,12 @@ class HybridCrossAttention(nn.Module):
             # Apply RoPE to the non-prefix tokens
             y_k = apply_rot_embed_cat(y_k, rope_emb_cross, num_prefix_tokens=num_prefix_tokens).type_as(y_v)
 
+        if x.ndim > y.ndim:
+            for _ in range(dim_diff := x.ndim - y.ndim):
+                y_k = y_k.unsqueeze_(0)
+                y_v = y_v.unsqueeze_(0)
+            y_k = y_k.expand(*x_qk[1].shape[:dim_diff], *y_k.shape)
+            y_v = y_v.expand(*x_v.shape[:dim_diff], *y_v.shape)
         q = x_qk[0]
         k = torch.cat([x_qk[1], y_k], dim=-2)  # Concatenate keys along sequence dimension
         v = torch.cat([x_v, y_v], dim=-2)  # Concatenate values along sequence dimension
