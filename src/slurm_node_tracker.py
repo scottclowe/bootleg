@@ -17,13 +17,15 @@ from typing import Dict, List, Optional
 
 logger = logging.getLogger(__name__)
 
+_DEFAULT_STATE_FILE = Path.home() / ".slurm_node_failures.json"
+
 
 class NodeFailureTracker:
     """Track and manage SLURM node failures with automatic expiration and exponential backoff."""
 
     def __init__(
         self,
-        state_file: Path = Path.home() / ".slurm_node_failures.json",
+        state_file: Path = _DEFAULT_STATE_FILE,
         history_window_days: float = 30.0,
         max_exclude_nodes: int = 32,
         min_failure_count: int = 1,
@@ -45,7 +47,8 @@ class NodeFailureTracker:
             backoff_multiplier: Multiplier for exponential backoff (e.g., 2.0 = double each time)
             backoff_max_hours: Maximum exclusion duration (cap for exponential growth)
             clear_failures_on_success: Whether to clear failures for successful nodes
-            exclude_mode: Either "time_window" (fixed time period) or "since_success" (since last success within max period)
+            exclude_mode: Either "time_window" (fixed time period) or "since_success"
+                (since last success within max period)
         """
         self.state_file = Path(state_file)
         self.history_window_days = history_window_days
@@ -505,7 +508,7 @@ class NodeFailureTracker:
             if temp_file.exists():
                 try:
                     temp_file.unlink()
-                except:
+                except Exception:
                     pass
 
 

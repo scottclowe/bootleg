@@ -43,7 +43,7 @@ from src.masks.random import MaskCollator as RandomMaskCollator
 from src.masks.utils import apply_masks
 from src.transforms import make_transforms
 from src.utils.distributed import AllReduce, init_distributed
-from src.utils.logging import AverageMeter, CSVLogger, gpu_timer, grad_logger
+from src.utils.logging import AverageMeter, CSVLogger, grad_logger
 from src.utils.tensors import repeat_interleave_batch
 
 # --
@@ -215,7 +215,7 @@ def main(args, resume_preempt=False, timeout=None):
 
     # -- log/checkpointing paths
     log_file = os.path.join(folder, f"{tag}_r{rank}.csv")
-    save_path = os.path.join(folder, f"{tag}" + "-ep{epoch}.pth.tar")
+    save_path = os.path.join(folder, f"{tag}" r"-ep{epoch}.pth.tar")
     latest_path = os.path.join(folder, f"{tag}-latest.pth.tar")
     load_path = None
     if load_model:
@@ -712,90 +712,87 @@ def main(args, resume_preempt=False, timeout=None):
                 loss_component_meters[k].update(v)
 
             # -- Logging
-            def log_stats(force=False):
-                csv_logger.log(epoch + 1, itr, loss, maskA_meter.val, maskB_meter.val, etime_model)
-                if force or (itr % log_freq == 0) or np.isnan(loss) or np.isinf(loss):
+            csv_logger.log(epoch + 1, itr, loss, maskA_meter.val, maskB_meter.val, etime_model)
+            if (itr % log_freq == 0) or np.isnan(loss) or np.isinf(loss) or (itr == len(unsupervised_loader) - 1):
+                logger.info(
+                    "[%d/%d, %5d/%5d] loss: %.3f "
+                    "masks: %.1f %.1f "
+                    "[wd: %.2e] [lr: %.2e] "
+                    "[mem: %.2e] "
+                    "(%.1f ms)"
+                    % (
+                        epoch + 1,
+                        num_epochs,
+                        itr,
+                        len(unsupervised_loader),
+                        loss_meter.avg,
+                        maskA_meter.avg,
+                        maskB_meter.avg,
+                        _new_wd,
+                        _new_lr,
+                        torch.cuda.max_memory_allocated() / 1024.0**2,
+                        time_model_meter.avg,
+                    )
+                )
+
+                if grad_stats is not None:
                     logger.info(
-                        "[%d/%d, %5d/%5d] loss: %.3f "
-                        "masks: %.1f %.1f "
-                        "[wd: %.2e] [lr: %.2e] "
-                        "[mem: %.2e] "
-                        "(%.1f ms)"
+                        "[%d/%d, %5d/%5d] grad_stats: [%.2e %.2e] (%.2e, %.2e)"
                         % (
                             epoch + 1,
                             num_epochs,
                             itr,
                             len(unsupervised_loader),
-                            loss_meter.avg,
-                            maskA_meter.avg,
-                            maskB_meter.avg,
-                            _new_wd,
-                            _new_lr,
-                            torch.cuda.max_memory_allocated() / 1024.0**2,
-                            time_model_meter.avg,
+                            grad_stats.first_layer,
+                            grad_stats.last_layer,
+                            grad_stats.min,
+                            grad_stats.max,
                         )
                     )
 
+                if use_wandb:
+                    # Epoch progress interpolates smoothly between epochs
+                    epoch_progress = epoch + (itr + 1) / ipe
+                    # Throughput is the number of samples processed per second
+                    batch_size_all = len(imgs) * world_size
+                    throughput = batch_size_all / (time.time() - t_end_batch)
+                    total_batches = epoch * ipe + itr + 1
+                    n_samples_seen = total_batches * batch_size_all
+                    # Record the stats
+                    log_dict = {
+                        "Pretraining/stepwise/epoch": epoch,
+                        "Pretraining/stepwise/epoch_progress": epoch_progress,
+                        "Pretraining/stepwise/n_samples_seen": n_samples_seen,
+                        "Pretraining/stepwise/throughput": throughput,
+                        "Pretraining/stepwise/throughput-per-gpu": throughput / world_size,
+                        "Pretraining/stepwise/lr": _new_lr,
+                        "Pretraining/stepwise/wd": _new_wd,
+                        "Pretraining/stepwise/loss": loss,
+                        "Pretraining/stepwise/mask_enc_len": maskA_meter.val,
+                        "Pretraining/stepwise/mask_pred_len": maskB_meter.val,
+                        "Pretraining/stepwise/duration/dataloader": etime_data,
+                        "Pretraining/stepwise/duration/model": etime_model / 1000,
+                        "Pretraining/stepwise/duration/target_fwd": etime_target_fwd / 1000,
+                        "Pretraining/stepwise/duration/target_prep": etime_target_prep / 1000,
+                        "Pretraining/stepwise/duration/target": (etime_target_fwd + etime_target_prep) / 1000,
+                        "Pretraining/stepwise/duration/encoder": etime_enc_fwd / 1000,
+                        "Pretraining/stepwise/duration/predictor": etime_pred_fwd / 1000,
+                        "Pretraining/stepwise/duration/loss": etime_loss / 1000,
+                        "Pretraining/stepwise/duration/backonly": etime_backward / 1000,
+                        "Pretraining/stepwise/duration/optimizer": etime_optimizer / 1000,
+                        "Pretraining/stepwise/duration/backward": (etime_backward + etime_optimizer) / 1000,
+                        "Pretraining/stepwise/duration/teacher_ema": etime_teacher_ema / 1000,
+                        "Pretraining/stepwise/duration/overall": time.time() - t_end_batch,
+                    }
                     if grad_stats is not None:
-                        logger.info(
-                            "[%d/%d, %5d/%5d] grad_stats: [%.2e %.2e] (%.2e, %.2e)"
-                            % (
-                                epoch + 1,
-                                num_epochs,
-                                itr,
-                                len(unsupervised_loader),
-                                grad_stats.first_layer,
-                                grad_stats.last_layer,
-                                grad_stats.min,
-                                grad_stats.max,
-                            )
-                        )
-
-                    if use_wandb:
-                        # Epoch progress interpolates smoothly between epochs
-                        epoch_progress = epoch + (itr + 1) / ipe
-                        # Throughput is the number of samples processed per second
-                        batch_size_all = len(imgs) * world_size
-                        throughput = batch_size_all / (time.time() - t_end_batch)
-                        total_batches = epoch * ipe + itr + 1
-                        n_samples_seen = total_batches * batch_size_all
-                        # Record the stats
-                        log_dict = {
-                            "Pretraining/stepwise/epoch": epoch,
-                            "Pretraining/stepwise/epoch_progress": epoch_progress,
-                            "Pretraining/stepwise/n_samples_seen": n_samples_seen,
-                            "Pretraining/stepwise/throughput": throughput,
-                            "Pretraining/stepwise/throughput-per-gpu": throughput / world_size,
-                            "Pretraining/stepwise/lr": _new_lr,
-                            "Pretraining/stepwise/wd": _new_wd,
-                            "Pretraining/stepwise/loss": loss,
-                            "Pretraining/stepwise/mask_enc_len": maskA_meter.val,
-                            "Pretraining/stepwise/mask_pred_len": maskB_meter.val,
-                            "Pretraining/stepwise/duration/dataloader": etime_data,
-                            "Pretraining/stepwise/duration/model": etime_model / 1000,
-                            "Pretraining/stepwise/duration/target_fwd": etime_target_fwd / 1000,
-                            "Pretraining/stepwise/duration/target_prep": etime_target_prep / 1000,
-                            "Pretraining/stepwise/duration/target": (etime_target_fwd + etime_target_prep) / 1000,
-                            "Pretraining/stepwise/duration/encoder": etime_enc_fwd / 1000,
-                            "Pretraining/stepwise/duration/predictor": etime_pred_fwd / 1000,
-                            "Pretraining/stepwise/duration/loss": etime_loss / 1000,
-                            "Pretraining/stepwise/duration/backonly": etime_backward / 1000,
-                            "Pretraining/stepwise/duration/optimizer": etime_optimizer / 1000,
-                            "Pretraining/stepwise/duration/backward": (etime_backward + etime_optimizer) / 1000,
-                            "Pretraining/stepwise/duration/teacher_ema": etime_teacher_ema / 1000,
-                            "Pretraining/stepwise/duration/overall": time.time() - t_end_batch,
-                        }
-                        if grad_stats is not None:
-                            log_dict["Pretraining/stepwise/grad_stats/first_layer"] = grad_stats.first_layer
-                            log_dict["Pretraining/stepwise/grad_stats/last_layer"] = grad_stats.last_layer
-                            log_dict["Pretraining/stepwise/grad_stats/min"] = grad_stats.min
-                            log_dict["Pretraining/stepwise/grad_stats/max"] = grad_stats.max
-                        for k in target_names:
-                            log_dict[f"Pretraining/stepwise/{loss_name}/{k}"] = loss_component_meters[k].val
-                        # Send to wandb
-                        wandb.log(log_dict, step=total_batches)
-
-            log_stats()
+                        log_dict["Pretraining/stepwise/grad_stats/first_layer"] = grad_stats.first_layer
+                        log_dict["Pretraining/stepwise/grad_stats/last_layer"] = grad_stats.last_layer
+                        log_dict["Pretraining/stepwise/grad_stats/min"] = grad_stats.min
+                        log_dict["Pretraining/stepwise/grad_stats/max"] = grad_stats.max
+                    for k in target_names:
+                        log_dict[f"Pretraining/stepwise/{loss_name}/{k}"] = loss_component_meters[k].val
+                    # Send to wandb
+                    wandb.log(log_dict, step=total_batches)
 
             assert not np.isnan(loss), "loss is nan"
 
@@ -805,9 +802,6 @@ def main(args, resume_preempt=False, timeout=None):
         # -- Save Checkpoint after every epoch
         logger.info("avg. loss %.3f" % loss_meter.avg)
         save_checkpoint(epoch + 1)
-
-        # -- Log end-of-epoch stats
-        log_stats(force=True)
 
         if use_wandb:
             # Throughput is the number of samples processed per second
@@ -871,7 +865,7 @@ def main(args, resume_preempt=False, timeout=None):
                     import subprocess
 
                     subprocess.run(["scontrol", "requeue", SLURM_JOB_ID], check=True)
-                    logger.info(f"Waiting for job to be requeued.")
+                    logger.info("Waiting for job to be requeued.")
                 time.sleep(120)  # wait for the job to be requeued
 
 

@@ -84,7 +84,7 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
     num_classes = args_data["num_classes"]
     root_path = args_data["root_path"]
     image_folder = args_data.get("image_folder", None)
-    crop_size = resolution = args_data["resolution"] = args_data.get("resolution", args_data.get("crop_size", 224))
+    resolution = args_data["resolution"] = args_data.get("resolution", args_data.get("crop_size", 224))
     crop_scale = args_data["crop_scale"] = args_data.get("crop_scale", (0.08, 1.0))
     auto_augment = args_data["auto_augment"] = args_data.get("auto_augment", False)
     interpolation = args_data["interpolation"] = args_data.get("interpolation", "bilinear")
@@ -106,7 +106,7 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
     torch.backends.cudnn.benchmark = True
 
     # -- EXPERIMENT-ID/TAG (optional)
-    load_model = resume_checkpoint = args_eval.get("resume_checkpoint", False) or resume_preempt
+    resume_checkpoint = args_eval.get("resume_checkpoint", False) or resume_preempt
     r_file = args_eval.get("read_checkpoint", None)
 
     # -- LOGGING
@@ -547,7 +547,7 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
                     import subprocess
 
                     subprocess.run(["scontrol", "requeue", SLURM_JOB_ID], check=True)
-                    logger.info(f"Waiting for job to be requeued.")
+                    logger.info("Waiting for job to be requeued.")
                 time.sleep(120)  # wait for the job to be requeued
 
 

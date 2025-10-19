@@ -123,7 +123,7 @@ class Trainer:
                 import subprocess
 
                 subprocess.run(["scontrol", "requeue", SLURM_JOB_ID], check=True)
-                logger.info(f"Waiting for job to be requeued.")
+                logger.info("Waiting for job to be requeued.")
                 time.sleep(300)  # wait for the job to be requeued
                 raise submitit.core.utils.UncompletedJobError(f"Job failed with {error_type}, requeuing") from e
             else:

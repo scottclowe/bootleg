@@ -148,6 +148,9 @@ def make_axial_rope_3d(
     return emb_sin, emb_cos
 
 
+_PHI = math.pi * (math.sqrt(5) - 1) / 2
+
+
 @torch.no_grad()
 def make_golden_gate_rope_2d(
     head_dim: int,
@@ -156,7 +159,7 @@ def make_golden_gate_rope_2d(
     min_freq: float = 0.2,
     max_freq: float = 20.0,
     p_zero_freqs: float = 0.25,
-    direction_spacing: float = math.pi * (math.sqrt(5) - 1) / 2,
+    direction_spacing: float = _PHI,
 ):
     """
     Create 2D Golden Gate RoPE sin-cos embeddings.
