@@ -553,7 +553,7 @@ class VisionTransformerPredictorCrossAttention(nn.Module):
                 k = self.dec_norms[i](x[..., i])
             else:
                 k = x
-            y = blk(q=y, k=k, rope_emb_q=rope_embed_y, rope_emb_k=rope_embed_x)
+            y = blk(q=y, k=k, rope_emb_self=rope_embed_y, rope_emb_cross=rope_embed_x)
 
         # -- remove register tokens
         if self.num_reg_tokens > 0:

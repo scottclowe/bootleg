@@ -393,7 +393,7 @@ class CrossAttention(nn.Module):
         self.proj_drop = nn.Dropout(proj_drop)
         self.use_sdpa = use_sdpa
 
-    def forward(self, q, k, attn_mask=None, rope_emb_q=None, rope_emb_k=None):
+    def forward(self, q, k, attn_mask=None, rope_emb_self=None, rope_emb_cross=None):
         q_shape = q.shape
         Nq = q_shape[-2]
         B, Nk, Ck = k.shape
@@ -402,18 +402,18 @@ class CrossAttention(nn.Module):
         k, v = kv[0], kv[1]  # (B, num_heads, Nk, D)
 
         # Rotate query embeddings using RoPE, if rope is specified for them
-        if rope_emb_q is not None:
-            num_rope_tokens = rope_emb_q.shape[-2]
+        if rope_emb_self is not None:
+            num_rope_tokens = rope_emb_self.shape[-2]
             num_prefix_tokens = Nq - num_rope_tokens
             # Apply RoPE to the non-prefix tokens
-            q = apply_rot_embed_cat(q, rope_emb_q, num_prefix_tokens=num_prefix_tokens).type_as(v)
+            q = apply_rot_embed_cat(q, rope_emb_self, num_prefix_tokens=num_prefix_tokens).type_as(v)
 
         # Rotate key embeddings using RoPE, if rope is specified for them
-        if rope_emb_k is not None:
-            num_rope_tokens = rope_emb_k.shape[-2]
+        if rope_emb_cross is not None:
+            num_rope_tokens = rope_emb_cross.shape[-2]
             num_prefix_tokens = Nk - num_rope_tokens
             # Apply RoPE to the non-prefix tokens
-            k = apply_rot_embed_cat(k, rope_emb_k, num_prefix_tokens=num_prefix_tokens).type_as(v)
+            k = apply_rot_embed_cat(k, rope_emb_cross, num_prefix_tokens=num_prefix_tokens).type_as(v)
 
         if attn_mask is not None or self.use_sdpa:
             with torch.backends.cuda.sdp_kernel():
@@ -433,6 +433,86 @@ class CrossAttention(nn.Module):
             x = xattn @ v
 
         x = x.transpose(-3, -2).reshape(q_shape)
+        x = self.proj(x)
+        x = self.proj_drop(x)
+        return x
+
+
+class HybridCrossAttention(nn.Module):
+    def __init__(
+        self,
+        dim,
+        num_heads=12,
+        cross_dim=None,
+        qkv_bias=False,
+        qk_scale=None,
+        attn_drop=0.0,
+        proj_drop=0.0,
+        use_proj=True,
+        use_sdpa=True,
+    ):
+        super().__init__()
+        cross_dim = cross_dim or dim
+        self.dim = dim
+        self.cross_dim = cross_dim
+        self.num_heads = num_heads
+        self.head_dim = head_dim = dim // num_heads
+        self.scale = qk_scale or head_dim**-0.5
+        self.wqkv_self = nn.Linear(dim, dim * 3, bias=qkv_bias)
+        self.wkv_cross = nn.Linear(cross_dim, dim * 2, bias=qkv_bias)
+        self.attn_drop_prob = attn_drop
+        self.attn_drop = nn.Dropout(attn_drop)
+        self.proj = nn.Linear(dim, dim) if use_proj else nn.Identity()
+        self.proj_drop = nn.Dropout(proj_drop)
+        self.use_sdpa = use_sdpa
+
+    def forward(self, x, y, attn_mask=None, rope_emb_self=None, rope_emb_cross=None):
+        x_shape = x.shape
+        Nx = x_shape[-2]
+        B, Ny, Cy = y.shape
+
+        x_qkv = self.wqkv_self(x).view(B, Nx, 3, self.num_heads, self.head_dim).permute(2, 0, 3, 1, 4)
+        x_qk, x_v = x_qkv[:2], x_qkv[2]  # [2, B, num_heads, N, D] and [B, num_heads, Nx, D]
+
+        y_kv = self.wkv_cross(y).reshape(B, Ny, 2, self.num_heads, self.head_dim).permute(2, 0, 3, 1, 4)
+        y_k, y_v = y_kv[0], y_kv[1]  # [B, num_heads, Ny, D] each
+
+        # Rotate query embeddings using RoPE, if rope is specified for them
+        if rope_emb_self is not None:
+            num_rope_tokens = rope_emb_self.shape[-2]
+            num_prefix_tokens = Nx - num_rope_tokens
+            # Apply RoPE to the non-prefix tokens
+            x_qk = apply_rot_embed_cat(x_qk, rope_emb_self, num_prefix_tokens=num_prefix_tokens).type_as(x_v)
+
+        # Rotate key embeddings using RoPE, if rope is specified for them
+        if rope_emb_cross is not None:
+            num_rope_tokens = rope_emb_cross.shape[-2]
+            num_prefix_tokens = Ny - num_rope_tokens
+            # Apply RoPE to the non-prefix tokens
+            y_k = apply_rot_embed_cat(y_k, rope_emb_cross, num_prefix_tokens=num_prefix_tokens).type_as(y_v)
+
+        q = x_qk[0]
+        k = torch.cat([x_qk[1], y_k], dim=-2)  # Concatenate keys along sequence dimension
+        v = torch.cat([x_v, y_v], dim=-2)  # Concatenate values along sequence dimension
+
+        if attn_mask is not None or self.use_sdpa:
+            with torch.backends.cuda.sdp_kernel():
+                x = F.scaled_dot_product_attention(
+                    q,
+                    k,
+                    v,
+                    attn_mask=attn_mask,
+                    dropout_p=self.attn_drop_prob,
+                    is_causal=False,
+                    scale=self.scale,
+                )
+        else:
+            xattn = (q @ k.transpose(-2, -1)) * self.scale  # [B, num_heads, D, D]
+            xattn = xattn.softmax(dim=-1)  # (batch_size, num_heads, query_len, seq_len)
+            xattn = self.attn_drop(xattn)
+            x = xattn @ v
+
+        x = x.transpose(-3, -2).reshape(x_shape)
         x = self.proj(x)
         x = self.proj_drop(x)
         return x
@@ -471,9 +551,10 @@ class CrossAttentionBlock(nn.Module):
                 "third",
                 "firstmlp",
                 "secondmlp",
+                "hybrid",
                 "none",
-            }, "self_attn must be either 'first', 'second', 'third', 'firstmlp', 'secondmlp', or 'none'"
-        if self.self_attn_mode and self.self_attn_mode != "none":
+            }, "self_attn must be either 'first', 'second', 'third', 'firstmlp', 'secondmlp', 'hybrid', or 'none'"
+        if self.self_attn_mode and self.self_attn_mode != "none" and self.self_attn_mode != "hybrid":
             self.norm_sa = norm_layer(dim)
             self.self_attn = Attention(
                 dim,
@@ -496,7 +577,11 @@ class CrossAttentionBlock(nn.Module):
                 self.ls_sa2 = make_layer_scale(dim, use_layer_scale, init_values=layer_scale_init_values)
         self.norm1 = norm_layer(cross_dim)
         use_proj = use_residual if use_proj is None else use_proj
-        self.xattn = CrossAttention(
+        if self.self_attn_mode == "hybrid":
+            xattn_factory = HybridCrossAttention
+        else:
+            xattn_factory = CrossAttention
+        self.xattn = xattn_factory(
             dim,
             num_heads=num_heads,
             cross_dim=cross_dim,
@@ -521,19 +606,21 @@ class CrossAttentionBlock(nn.Module):
         )
         self.ls2 = make_layer_scale(dim, use_layer_scale, init_values=layer_scale_init_values)
 
-    def forward(self, q, k, attn_mask=None, rope_emb_q=None, rope_emb_k=None):
+    def forward(self, q, k, attn_mask=None, rope_emb_self=None, rope_emb_cross=None):
         if self.self_attn_mode in {"first", "firstmlp"}:
-            q = q + self.drop_path(self.ls_sa(self.self_attn(self.norm_sa(q), rope_emb=rope_emb_q)))
+            q = q + self.drop_path(self.ls_sa(self.self_attn(self.norm_sa(q), rope_emb=rope_emb_self)))
             if self.self_attn_mode == "firstmlp":
                 q = q + self.drop_path(self.ls_sa2(self.mlp_sa(self.norm_sa2(q))))
-        x = self.xattn(q, self.norm1(k), attn_mask=attn_mask, rope_emb_q=rope_emb_q, rope_emb_k=rope_emb_k)
+        x = self.xattn(
+            q, self.norm1(k), attn_mask=attn_mask, rope_emb_self=rope_emb_self, rope_emb_cross=rope_emb_cross
+        )
         if self.use_residual:
             x = q + self.drop_path(self.ls1(x))
         if self.self_attn_mode == "second":
-            x = x + self.drop_path(self.ls_sa(self.self_attn(self.norm_sa(x), rope_emb=rope_emb_q)))
+            x = x + self.drop_path(self.ls_sa(self.self_attn(self.norm_sa(x), rope_emb=rope_emb_self)))
         x = x + self.drop_path(self.ls2(self.mlp(self.norm2(x))))
         if self.self_attn_mode in {"third", "secondmlp"}:
-            x = x + self.drop_path(self.ls_sa(self.self_attn(self.norm_sa(x), rope_emb=rope_emb_q)))
+            x = x + self.drop_path(self.ls_sa(self.self_attn(self.norm_sa(x), rope_emb=rope_emb_self)))
             if self.self_attn_mode == "secondmlp":
                 x = x + self.drop_path(self.ls_sa2(self.mlp_sa(self.norm_sa2(x))))
         return x
