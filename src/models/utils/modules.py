@@ -493,9 +493,7 @@ class HybridCrossAttention(nn.Module):
             y_k = apply_rot_embed_cat(y_k, rope_emb_cross, num_prefix_tokens=num_prefix_tokens).type_as(y_v)
 
         if x.ndim > y.ndim:
-            for _ in range(dim_diff := x.ndim - y.ndim):
-                y_k = y_k.unsqueeze_(0)
-                y_v = y_v.unsqueeze_(0)
+            dim_diff = x.ndim - y.ndim
             y_k = y_k.expand(*x_qk[1].shape[:dim_diff], *y_k.shape)
             y_v = y_v.expand(*x_v.shape[:dim_diff], *y_v.shape)
         q = x_qk[0]
