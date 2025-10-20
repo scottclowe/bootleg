@@ -1,0 +1,104 @@
+data:
+  batch_size: 4096
+  color_jitter_strength: 0.0
+  crop_scale:
+  - 0.2
+  - 1.0
+  interpolation: bicubic
+  crop_size: 224
+  image_folder: imagenet/
+  num_workers: 16
+  pin_mem: true
+  root_path: ~/datasets/
+  use_color_distortion: false
+  use_gaussian_blur: false
+  use_horizontal_flip: true
+logging:
+  folder: checkpoints_vits-mae/
+  write_tag: mae
+  use_wandb: true
+mask:
+  patch_size: 16
+  strategy: random
+  mask_out_ratio: [0.75, 0.75]
+meta:
+  seed: 100000
+  copy_data: false
+  load_checkpoint: false
+  model_name: vit_small
+  pred_depth: 8
+  pred_emb_dim: 256
+  pred_attn_heads: 8
+  read_checkpoint: null
+  use_bfloat16: true
+  use_sdpa: true
+  cls_tokens: 1
+  reg_tokens: 0
+  pred_reg_tokens: 0
+  targets:
+  - 'block0.res1'
+  - 'block0.mid'
+  - 'block0.res2'
+  - 'block0.out'
+  - 'block1.res1'
+  - 'block1.mid'
+  - 'block1.res2'
+  - 'block1.out'
+  - 'block2.res1'
+  - 'block2.mid'
+  - 'block2.res2'
+  - 'block2.out'
+  - 'block3.res1'
+  - 'block3.mid'
+  - 'block3.res2'
+  - 'block3.out'
+  - 'block4.res1'
+  - 'block4.mid'
+  - 'block4.res2'
+  - 'block4.out'
+  - 'block5.res1'
+  - 'block5.mid'
+  - 'block5.res2'
+  - 'block5.out'
+  - 'block6.res1'
+  - 'block6.mid'
+  - 'block6.res2'
+  - 'block6.out'
+  - 'block7.res1'
+  - 'block7.mid'
+  - 'block7.res2'
+  - 'block7.out'
+  - 'block8.res1'
+  - 'block8.mid'
+  - 'block8.res2'
+  - 'block8.out'
+  - 'block9.res1'
+  - 'block9.mid'
+  - 'block9.res2'
+  - 'block9.out'
+  - 'block10.res1'
+  - 'block10.mid'
+  - 'block10.res2'
+  - 'block10.out'
+  - 'block11.res1'
+  - 'block11.mid'
+  - 'block11.res2'
+  - 'block11.out'
+  target_standardization: layer_norm
+  multitarget_standardization: false
+optimization:
+  loss: mse_loss
+  optimizer: AdamW
+  optimizer_betas: [0.9, 0.95]
+  ema:
+  - 0.996
+  - 1.0
+  debias_ema: false
+  epochs: 300
+  final_lr: 0.0
+  final_weight_decay: 0.05
+  ipe_scale: 1.0
+  lr: 0.0012
+  start_lr: 0.0
+  warmup: 40
+  weight_decay: 0.05
