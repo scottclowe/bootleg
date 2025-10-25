@@ -162,6 +162,8 @@ def main(args, resume_preempt=False, timeout=None):
         conditional_hw = args["mask"]["conditional_hw"] = args["mask"].get("conditional_hw", False)
     else:
         mask_ratio = args["mask"]["mask_out_ratio"]  # ratio of patches to mask out in random masking
+        num_enc_masks = 1
+        num_pred_masks = 1
     # --
 
     # -- OPTIMIZATION
@@ -198,6 +200,21 @@ def main(args, resume_preempt=False, timeout=None):
     with open(dump, "w") as f:
         yaml.dump(args, f)
     # ----------------------------------------------------------------------- #
+
+    # Ensure target names is a list of lists
+    if target_names is None:
+        target_names = [["final"]]
+    elif isinstance(target_names, str):
+        target_names = [target_names]
+    else:
+        pass
+    args["meta"]["targets"] = target_names
+    num_target_groups = len(target_names)
+    u_target_names = {name for sublist in target_names for name in sublist}
+    assert num_pred_masks % num_target_groups == 0, "Number of pred masks must be divisible by number of target groups"
+
+    if num_enc_masks > 1 and num_target_groups > 1:
+        raise NotImplementedError("Masking with multiple encoder masks and multiple target groups is not supported.")
 
     try:
         mp.set_start_method("spawn")
@@ -473,27 +490,31 @@ def main(args, resume_preempt=False, timeout=None):
         # Apply masks to each target (need to cut out global targets first)
         hs_global = {}
         if num_global_targets != 0:
-            for k in target_names:
+            for k in u_target_names:
                 hs_global[k] = hs[k][:, :num_global_targets]
                 hs[k] = hs[k][:, num_global_targets:]
-        for k in target_names:
-            hs[k] = apply_masks(hs[k], masks_pred, stack=stack_pred_masks)
-        # -- Add back any global targets
-        if num_global_targets != 0:
-            for k in target_names:
-                hs_global_k = hs_global[k]
-                if stack_pred_masks:
-                    hs_global_k = hs_global_k.unsqueeze(0).expand(len(masks_pred), -1, -1, -1)
-                else:
-                    hs_global_k = hs_global_k.repeat(len(masks_pred), 1, 1)
-                hs[k] = torch.cat([hs_global_k, hs[k]], dim=-2)
+        hs_groups = []
+        for i_pred, masks_pred_i in enumerate(masks_pred):
+            i_target_group = i_pred % num_target_groups
+            group_target_names = target_names[i_target_group]
+            hs_group = {}
+            for k in group_target_names:
+                hs_group[k] = apply_masks(hs[k], [masks_pred_i], cat_dim=None)[0]  # stack=stack_pred_masks)
+                # -- Add back any global targets
+                if num_global_targets != 0:
+                    hs_group[k] = torch.cat([hs_global[k], hs_group[k]], dim=-2)
+            hs_groups.append(hs_group)
         if multitarget_standardization:
             # Merge features together and standardize jointly
             # -- Concat all target features first
-            h = torch.cat([hs[k] for k in target_names], dim=-1)
-            # -- Standardize all targets simultaneously
+            hs_groups = [
+                torch.cat([hs_group[k] for k in target_names[i % num_target_groups]], dim=-1)
+                for i, hs_group in enumerate(hs_groups)
+            ]
+            # -- Standardize targets simultaneously
             if target_standardization == "layer_norm":
-                h = F.layer_norm(h, (h.size(-1),))  # normalize over feature-dim
+                # Normalize over feature-dim
+                hs_groups = [F.layer_norm(h, (h.size(-1),)) for h in hs_groups]
             elif target_standardization == "noop":
                 pass
             else:
@@ -501,29 +522,43 @@ def main(args, resume_preempt=False, timeout=None):
         else:
             # Standardize each target individually, then merge features
             # -- Standardize each target
-            for k in target_names:
-                if target_standardization == "layer_norm":
-                    hs[k] = F.layer_norm(hs[k], (hs[k].size(-1),))  # normalize over feature-dim
-                elif target_standardization == "noop":
-                    pass
-                else:
-                    raise ValueError(f"Unknown target standardization: {target_standardization}")
-            # -- Concat all target features
-            h = torch.cat([hs[k] for k in target_names], dim=-1)
+            for hs_group in hs_groups:
+                for k in hs_group:
+                    if target_standardization == "layer_norm":
+                        hs_group[k] = F.layer_norm(hs_group[k], (hs_group[k].size(-1),))  # normalize over feature-dim
+                    elif target_standardization == "noop":
+                        pass
+                    else:
+                        raise ValueError(f"Unknown target standardization: {target_standardization}")
+            # -- Concat standardized target features
+            hs_groups = [
+                torch.cat([hs_group[k] for k in target_names[i % num_target_groups]], dim=-1)
+                for i, hs_group in enumerate(hs_groups)
+            ]
+        # Merge targets for each prediction mask
+        if stack_pred_masks:
+            h = torch.stack(hs_groups, dim=0)
+        else:
+            h = torch.cat(hs_groups, dim=0)
+        # Repeat targets for each encoder mask
         h = repeat_interleave_batch(h, len(h), repeat=len(masks_enc))
         return h
 
     def split_into_target_components(z):
-        n_hidden_targets = len(target_names)
-        if target_names[0].startswith("image"):
-            n_hidden_targets -= 1
-            z_component_img = z[:input_dim].mean(dim=-1, keepdim=True)
-            z = z[input_dim:]
-            if len(target_names) == 1:
-                return z_component_img
-        z_components = z.reshape(n_hidden_targets, -1).mean(dim=-1)
-        if target_names[0].startswith("image"):
-            z_components = torch.cat([z_component_img, z_components], dim=0)
+        z_components = []
+        for group_target_names, zg in zip(target_names, z):
+            n_hidden_targets = len(group_target_names)
+            if group_target_names[0].startswith("image"):
+                n_hidden_targets -= 1
+                z_component_img = zg[:input_dim].mean(dim=-1, keepdim=True)
+                zg = zg[input_dim:]
+                if len(group_target_names) == 1:
+                    return z_component_img
+            zg = zg.reshape(n_hidden_targets, -1).mean(dim=-1)
+            if group_target_names[0].startswith("image"):
+                zg = torch.cat([z_component_img, zg], dim=0)
+            z_components.append(zg)
+        z_components = torch.stack(z_components, dim=0)
         return z_components
 
     def generalized_loss_fn(z, h, loss_name):
@@ -533,8 +568,13 @@ def main(args, resume_preempt=False, timeout=None):
             loss = 0.5 * (F.l1_loss(z, h, reduction="none") + F.mse_loss(z, h, reduction="none"))
         else:
             raise ValueError(f"Unknown loss function: {loss_name}")
-        # Take mean over batch and token dimensions, leaving only pred mask and feature dim
-        loss = loss.mean(dim=tuple(range(loss.ndim - 1)))
+        # Reshape loss to (num_pred_masks_per_target_group, num_target_groups, batch, tokens, feature)
+        if not stack_pred_masks:
+            loss = loss.unflatten(0, (num_pred_masks // num_target_groups, num_target_groups, -1))
+        else:
+            loss = loss.unflatten(0, (num_pred_masks // num_target_groups, num_target_groups))
+        # Take mean over all dims except num_target_groups and feature dims
+        loss = loss.mean(dim=(0, *range(2, loss.ndim - 1)))
         # Compute mean of each loss component for logging
         with torch.no_grad():
             loss_components = split_into_target_components(loss.detach().clone())
@@ -562,7 +602,7 @@ def main(args, resume_preempt=False, timeout=None):
         torch.manual_seed(global_seed + seed_offset + epoch * world_size)
 
         loss_meter = AverageMeter()
-        loss_component_meters = {k: AverageMeter() for k in target_names}
+        loss_component_meters = {k: AverageMeter() for k in u_target_names}
         maskA_meter = AverageMeter()
         maskB_meter = AverageMeter()
         time_data_meter = AverageMeter()
@@ -723,8 +763,9 @@ def main(args, resume_preempt=False, timeout=None):
             time_backward_meter.update(etime_backward)
             time_optimizer_meter.update(etime_optimizer)
             time_teacher_ema_meter.update(etime_teacher_ema)
-            for k, v in zip(target_names, loss_components):
-                loss_component_meters[k].update(v)
+            for group_target_names, group_losses in zip(target_names, loss_components):
+                for k, v in zip(group_target_names, group_losses):
+                    loss_component_meters[k].update(v)
 
             # -- Logging
             csv_logger.log(epoch + 1, itr, loss, maskA_meter.val, maskB_meter.val, etime_model)
@@ -804,7 +845,7 @@ def main(args, resume_preempt=False, timeout=None):
                         log_dict["Pretraining/stepwise/grad_stats/last_layer"] = grad_stats.last_layer
                         log_dict["Pretraining/stepwise/grad_stats/min"] = grad_stats.min
                         log_dict["Pretraining/stepwise/grad_stats/max"] = grad_stats.max
-                    for k in target_names:
+                    for k in u_target_names:
                         log_dict[f"Pretraining/stepwise/{loss_name}/{k}"] = loss_component_meters[k].val
                     # Send to wandb
                     wandb.log(log_dict, step=total_batches)
@@ -851,7 +892,7 @@ def main(args, resume_preempt=False, timeout=None):
                 "Pretraining/epochwise/duration/teacher_ema": time_teacher_ema_meter.sum / 1000,
                 "Pretraining/epochwise/duration/overall": time.time() - t_start_epoch,
             }
-            for k in target_names:
+            for k in u_target_names:
                 log_dict[f"Pretraining/epochwise/{loss_name}/{k}"] = loss_component_meters[k].avg
             # Send to wandb
             wandb.log(log_dict, step=total_batches)

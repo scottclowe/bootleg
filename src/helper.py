@@ -105,13 +105,22 @@ def init_model(
     if target_names is None:
         target_dim = encoder.embed_dim
     else:
+        if isinstance(target_names[0], str):
+            target_names = [target_names]
+        num_target_groups = len(target_names)
         input_dim = (patch_size**2) * 3
-        target_dim = 0
-        for k in target_names:
-            if "image" in k:
-                target_dim += input_dim
-            else:
-                target_dim += encoder.embed_dim
+        target_dim_per_group = []
+        for tn_i in target_names:
+            target_dim = 0
+            for k in tn_i:
+                if "image" in k:
+                    target_dim += input_dim
+                else:
+                    target_dim += encoder.embed_dim
+            target_dim_per_group.append(target_dim)
+        target_dim = max(target_dim_per_group)
+        if any(td != target_dim for td in target_dim_per_group):
+            raise NotImplementedError("Target groups that have different dimensions are not yet supported.")
 
     pred_name = "vit_predictor_cross_attention" if pred_cross_attention else "vit_predictor"
     predictor_kwargs = {}
@@ -134,6 +143,7 @@ def init_model(
         reg_tokens=pred_reg_tokens,
         num_global_targets=num_global_targets,
         target_dim=target_dim,
+        num_target_groups=num_target_groups,
         use_rope=use_rope,
         learnable_pos_emb=learnable_pos_emb,
         use_sdpa=use_sdpa,

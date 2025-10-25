@@ -65,6 +65,7 @@ class VisionTransformerPredictor(nn.Module):
         prefix_tokens=0,
         reg_tokens=0,
         target_dim=None,
+        num_target_groups=1,
         num_global_targets=0,
         use_rope=False,
         learnable_pos_emb=False,
@@ -77,7 +78,7 @@ class VisionTransformerPredictor(nn.Module):
         self.predictor_embed_dim = predictor_embed_dim
         self.target_dim = target_dim = target_dim or embed_dim
         self.predictor_embed = nn.Linear(embed_dim, predictor_embed_dim, bias=True)
-        self.mask_token = nn.Parameter(torch.zeros(1, 1, predictor_embed_dim))
+        self.mask_token = nn.Parameter(torch.zeros(num_target_groups, 1, predictor_embed_dim))
         self.num_global_targets = num_global_targets
         if num_global_targets > 0:
             self.mask_tokens_global = nn.Parameter(torch.zeros(1, num_global_targets, predictor_embed_dim))
@@ -217,7 +218,7 @@ class VisionTransformerPredictor(nn.Module):
 
         # Make target tokens
         Ny = len(masks_y[0][0])
-        y = self.mask_token.repeat(B * num_enc_masks * num_pred_masks, Ny, 1)
+        y = self.mask_token.repeat(B * num_enc_masks * num_pred_masks // self.mask_token.shape[0], Ny, 1)
 
         # Handle absolute positional embeddings
         with torch.no_grad() if not self.learnable_pos_emb else nullcontext():
@@ -310,6 +311,7 @@ class VisionTransformerPredictorCrossAttention(nn.Module):
         prefix_tokens=0,
         reg_tokens=0,
         target_dim=None,
+        num_target_groups=1,
         num_global_targets=0,
         use_rope=False,
         learnable_pos_emb=False,
@@ -323,7 +325,7 @@ class VisionTransformerPredictorCrossAttention(nn.Module):
         self.embed_dim = embed_dim
         self.predictor_embed_dim = predictor_embed_dim
         self.target_dim = target_dim = target_dim or embed_dim
-        self.mask_token = nn.Parameter(torch.zeros(1, 1, predictor_embed_dim))
+        self.mask_token = nn.Parameter(torch.zeros(num_target_groups, 1, predictor_embed_dim))
         self.num_global_targets = num_global_targets
         if num_global_targets > 0:
             self.mask_tokens_global = nn.Parameter(torch.zeros(1, num_global_targets, predictor_embed_dim))
@@ -486,7 +488,7 @@ class VisionTransformerPredictorCrossAttention(nn.Module):
             x = x[:, num_prefix_tokens:, :]
 
         # Make target/query tokens
-        y = self.mask_token.repeat(num_pred_masks, B * num_enc_masks, len(masks_y[0][0]), 1)
+        y = self.mask_token.repeat(num_pred_masks, B * num_enc_masks // self.mask_token.shape[0], len(masks_y[0][0]), 1)
 
         # Handle positional embeddings, either add absolute positions or prepare RoPE
         with torch.no_grad() if not self.learnable_pos_emb else nullcontext():
@@ -833,7 +835,14 @@ class VisionTransformer(nn.Module):
         if masks is not None and not isinstance(masks, list):
             masks = [masks]
 
-        target_names = {"final"} if target_names is None else set(target_names)
+        if target_names is None:
+            target_names = {"final"}
+        elif isinstance(target_names, set):
+            pass
+        elif isinstance(target_names[0], str):
+            target_names = set(target_names)
+        else:
+            target_names = {k for sublist in target_names for k in sublist}
         targets = OrderedDict()
 
         image_key = "image"
