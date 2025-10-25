@@ -533,7 +533,7 @@ def main(args, resume_preempt=False, timeout=None):
             loss = 0.5 * (F.l1_loss(z, h, reduction="none") + F.mse_loss(z, h, reduction="none"))
         else:
             raise ValueError(f"Unknown loss function: {loss_name}")
-        # Take mean over token and feature dimensions, leaving only feature dim
+        # Take mean over batch and token dimensions, leaving only pred mask and feature dim
         loss = loss.mean(dim=tuple(range(loss.ndim - 1)))
         # Compute mean of each loss component for logging
         with torch.no_grad():
