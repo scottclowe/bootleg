@@ -204,14 +204,16 @@ def main(args, resume_preempt=False, timeout=None):
     # Ensure target names is a list of lists
     if target_names is None:
         target_names = [["final"]]
-    elif isinstance(target_names, str):
+    elif isinstance(target_names[0], str):
         target_names = [target_names]
     else:
         pass
     args["meta"]["targets"] = target_names
     num_target_groups = len(target_names)
     u_target_names = {name for sublist in target_names for name in sublist}
-    assert num_pred_masks % num_target_groups == 0, "Number of pred masks must be divisible by number of target groups"
+    assert (
+        num_pred_masks % num_target_groups == 0
+    ), f"Number of pred masks ({num_pred_masks}) must be divisible by number of target groups ({num_target_groups})"
 
     if num_enc_masks > 1 and num_target_groups > 1:
         raise NotImplementedError("Masking with multiple encoder masks and multiple target groups is not supported.")
