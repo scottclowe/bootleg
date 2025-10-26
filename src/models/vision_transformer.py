@@ -843,6 +843,9 @@ class VisionTransformer(nn.Module):
             target_names = set(target_names)
         else:
             target_names = {k for sublist in target_names for k in sublist}
+        if not getattr(self, "_printed_target_names", False):
+            print("target_names", target_names)
+            self._printed_target_names = True
         targets = OrderedDict()
 
         image_key = "image"
