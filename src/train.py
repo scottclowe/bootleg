@@ -679,6 +679,7 @@ def main(args, resume_preempt=False, timeout=None):
                     if enc_names is None:
                         logger.info(f"encoder output shape.......: {context.shape}")
                     else:
+                        logger.info(f"encoder keys...............: {context.keys()}")
                         logger.info(f"encoder output shape.......: {len(context)} x {list(context.values())[-1].shape}")
                 if log_timings:
                     event_end_enc_fwd.record()
