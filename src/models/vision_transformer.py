@@ -227,8 +227,8 @@ class VisionTransformerPredictor(nn.Module):
         if self.mask_token.shape[0] == 1:
             y = self.mask_token.repeat(B * num_enc_masks * num_pred_masks, Ny, 1)
         else:
-            y = y.repeat(1, Ny, 1)
-            y = self.mask_token.repeat_interleave(B * num_enc_masks * num_pred_masks // self.mask_token.shape[0], dim=0)
+            y = self.mask_token.repeat(1, Ny, 1)
+            y = y.repeat_interleave(B * num_enc_masks * num_pred_masks // self.mask_token.shape[0], dim=0)
 
         # Handle absolute positional embeddings
         with torch.no_grad() if not self.learnable_pos_emb else nullcontext():
@@ -509,7 +509,7 @@ class VisionTransformerPredictorCrossAttention(nn.Module):
             y = self.mask_token.repeat(num_pred_masks, B * num_enc_masks, Ny, 1)
         else:
             y = self.mask_token.unsqueeze(1).repeat(1, B * num_enc_masks, Ny, 1)
-            y = self.mask_token.repeat_interleave(num_pred_masks // self.mask_token.shape[0], dim=0)
+            y = y.repeat_interleave(num_pred_masks // self.mask_token.shape[0], dim=0)
 
         # Handle positional embeddings, either add absolute positions or prepare RoPE
         with torch.no_grad() if not self.learnable_pos_emb else nullcontext():
