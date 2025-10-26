@@ -497,7 +497,7 @@ def main(args, resume_preempt=False, timeout=None):
                 hs[k] = hs[k][:, num_global_targets:]
         hs_groups = []
         for i_pred, masks_pred_i in enumerate(masks_pred):
-            i_target_group = i_pred % num_target_groups
+            i_target_group = i_pred // num_target_groups
             group_target_names = target_names[i_target_group]
             hs_group = {}
             for k in group_target_names:
@@ -510,7 +510,7 @@ def main(args, resume_preempt=False, timeout=None):
             # Merge features together and standardize jointly
             # -- Concat all target features first
             hs_groups = [
-                torch.cat([hs_group[k] for k in target_names[i % num_target_groups]], dim=-1)
+                torch.cat([hs_group[k] for k in target_names[i // num_target_groups]], dim=-1)
                 for i, hs_group in enumerate(hs_groups)
             ]
             # -- Standardize targets simultaneously
@@ -534,7 +534,7 @@ def main(args, resume_preempt=False, timeout=None):
                         raise ValueError(f"Unknown target standardization: {target_standardization}")
             # -- Concat standardized target features
             hs_groups = [
-                torch.cat([hs_group[k] for k in target_names[i % num_target_groups]], dim=-1)
+                torch.cat([hs_group[k] for k in target_names[i // num_target_groups]], dim=-1)
                 for i, hs_group in enumerate(hs_groups)
             ]
         # Merge targets for each prediction mask
@@ -572,11 +572,11 @@ def main(args, resume_preempt=False, timeout=None):
             raise ValueError(f"Unknown loss function: {loss_name}")
         # Reshape loss to (num_pred_masks_per_target_group, num_target_groups, batch, tokens, feature)
         if not stack_pred_masks:
-            loss = loss.unflatten(0, (num_pred_masks // num_target_groups, num_target_groups, -1))
+            loss = loss.unflatten(0, (num_target_groups, num_pred_masks // num_target_groups, -1))
         else:
-            loss = loss.unflatten(0, (num_pred_masks // num_target_groups, num_target_groups))
+            loss = loss.unflatten(0, (num_target_groups, num_pred_masks // num_target_groups))
         # Take mean over all dims except num_target_groups and feature dims
-        loss = loss.mean(dim=(0, *range(2, loss.ndim - 1)))
+        loss = loss.mean(dim=tuple(range(1, loss.ndim - 1)))
         # Compute mean of each loss component for logging
         with torch.no_grad():
             loss_components = split_into_target_components(loss.detach().clone())

@@ -126,8 +126,14 @@ class VisionTransformerPredictor(nn.Module):
                 for i in range(depth)
             ]
         )
-        self.predictor_norm = norm_layer(predictor_embed_dim)
-        self.predictor_proj = nn.Linear(predictor_embed_dim, target_dim, bias=True)
+        self.predictor_heads = nn.ModuleList()
+        for _ in range(num_target_groups):
+            predictor_norm = norm_layer(predictor_embed_dim)
+            predictor_proj = nn.Linear(predictor_embed_dim, target_dim, bias=True)
+            self.predictor_heads.append(nn.Sequential(predictor_norm, predictor_proj))
+        if num_target_groups == 1:
+            self.predictor_norm = predictor_norm
+            self.predictor_proj = predictor_proj
         # --
         assert prefix_tokens >= 0
         self.num_prefix_tokens = prefix_tokens
@@ -221,9 +227,8 @@ class VisionTransformerPredictor(nn.Module):
         if self.mask_token.shape[0] == 1:
             y = self.mask_token.repeat(B * num_enc_masks * num_pred_masks, Ny, 1)
         else:
-            y = self.mask_token.repeat_interleave(B * num_enc_masks, dim=0).repeat(
-                num_pred_masks // self.mask_token.shape[0], Ny, 1
-            )
+            y = y.repeat(1, Ny, 1)
+            y = self.mask_token.repeat_interleave(B * num_enc_masks * num_pred_masks // self.mask_token.shape[0], dim=0)
 
         # Handle absolute positional embeddings
         with torch.no_grad() if not self.learnable_pos_emb else nullcontext():
@@ -286,8 +291,8 @@ class VisionTransformerPredictor(nn.Module):
             select[-Ny:] = True
         y = xy[:, select]
 
-        y = self.predictor_norm(y)
-        y = self.predictor_proj(y)
+        y = y.unflatten(0, (len(self.predictor_heads), -1))
+        y = torch.cat([head_i(y_i) for head_i, y_i in zip(self.predictor_heads, y)], dim=0)
 
         return y
 
@@ -402,8 +407,14 @@ class VisionTransformerPredictorCrossAttention(nn.Module):
                 decoder_depth=depth,
             )
         # --
-        self.predictor_norm = norm_layer(predictor_embed_dim)
-        self.predictor_proj = nn.Linear(predictor_embed_dim, target_dim, bias=True)
+        self.predictor_heads = nn.ModuleList()
+        for _ in range(num_target_groups):
+            predictor_norm = norm_layer(predictor_embed_dim)
+            predictor_proj = nn.Linear(predictor_embed_dim, target_dim, bias=True)
+            self.predictor_heads.append(nn.Sequential(predictor_norm, predictor_proj))
+        if num_target_groups == 1:
+            self.predictor_norm = predictor_norm
+            self.predictor_proj = predictor_proj
         # --
         assert prefix_tokens >= 0
         self.num_prefix_tokens = prefix_tokens
@@ -497,9 +508,8 @@ class VisionTransformerPredictorCrossAttention(nn.Module):
         if self.mask_token.shape[0] == 1:
             y = self.mask_token.repeat(num_pred_masks, B * num_enc_masks, Ny, 1)
         else:
-            y = self.mask_token.unsqueeze(1).repeat(
-                num_pred_masks // self.mask_token.shape[0], B * num_enc_masks, Ny, 1
-            )
+            y = self.mask_token.unsqueeze(1).repeat(1, B * num_enc_masks, Ny, 1)
+            y = self.mask_token.repeat_interleave(num_pred_masks // self.mask_token.shape[0], dim=0)
 
         # Handle positional embeddings, either add absolute positions or prepare RoPE
         with torch.no_grad() if not self.learnable_pos_emb else nullcontext():
@@ -572,8 +582,8 @@ class VisionTransformerPredictorCrossAttention(nn.Module):
         if self.num_reg_tokens > 0:
             y = y[..., self.num_reg_tokens :, :]
 
-        y = self.predictor_norm(y)
-        y = self.predictor_proj(y)
+        y = y.unflatten(0, (len(self.predictor_heads), -1))
+        y = torch.cat([head_i(y_i) for head_i, y_i in zip(self.predictor_heads, y)], dim=0)
 
         return y
 
