@@ -26,6 +26,7 @@ def load_checkpoint(
     target_encoder,
     opt,
     scaler,
+    strict=True,
 ):
     try:
         checkpoint = torch.load(r_path, map_location=torch.device("cpu"))
@@ -58,6 +59,8 @@ def load_checkpoint(
         del checkpoint
 
     except Exception as e:
+        if strict:
+            raise
         logger.info(f"Encountered exception when loading checkpoint {e}")
         epoch = 0
 
