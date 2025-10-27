@@ -126,11 +126,15 @@ class VisionTransformerPredictor(nn.Module):
                 for i in range(depth)
             ]
         )
-        self.predictor_heads = nn.ModuleList()
-        for _ in range(num_target_groups):
+        if num_target_groups == 1:
             predictor_norm = norm_layer(predictor_embed_dim)
             predictor_proj = nn.Linear(predictor_embed_dim, target_dim, bias=True)
-            self.predictor_heads.append(nn.Sequential(predictor_norm, predictor_proj))
+        else:
+            self.predictor_heads = nn.ModuleList()
+            for _ in range(num_target_groups):
+                predictor_norm = norm_layer(predictor_embed_dim)
+                predictor_proj = nn.Linear(predictor_embed_dim, target_dim, bias=True)
+                self.predictor_heads.append(nn.Sequential(predictor_norm, predictor_proj))
         if num_target_groups == 1:
             self.predictor_norm = predictor_norm
             self.predictor_proj = predictor_proj
@@ -291,8 +295,11 @@ class VisionTransformerPredictor(nn.Module):
             select[-Ny:] = True
         y = xy[:, select]
 
-        y = y.unflatten(0, (len(self.predictor_heads), -1))
-        y = torch.cat([head_i(y_i) for head_i, y_i in zip(self.predictor_heads, y)], dim=0)
+        if hasattr(self, "predictor_heads"):
+            y = y.unflatten(0, (len(self.predictor_heads), -1))
+            y = torch.cat([head_i(y_i) for head_i, y_i in zip(self.predictor_heads, y)], dim=0)
+        else:
+            y = self.predictor_proj(self.predictor_norm(y))
 
         return y
 
@@ -407,11 +414,15 @@ class VisionTransformerPredictorCrossAttention(nn.Module):
                 decoder_depth=depth,
             )
         # --
-        self.predictor_heads = nn.ModuleList()
-        for _ in range(num_target_groups):
+        if num_target_groups == 1:
             predictor_norm = norm_layer(predictor_embed_dim)
             predictor_proj = nn.Linear(predictor_embed_dim, target_dim, bias=True)
-            self.predictor_heads.append(nn.Sequential(predictor_norm, predictor_proj))
+        else:
+            self.predictor_heads = nn.ModuleList()
+            for _ in range(num_target_groups):
+                predictor_norm = norm_layer(predictor_embed_dim)
+                predictor_proj = nn.Linear(predictor_embed_dim, target_dim, bias=True)
+                self.predictor_heads.append(nn.Sequential(predictor_norm, predictor_proj))
         if num_target_groups == 1:
             self.predictor_norm = predictor_norm
             self.predictor_proj = predictor_proj
@@ -582,8 +593,11 @@ class VisionTransformerPredictorCrossAttention(nn.Module):
         if self.num_reg_tokens > 0:
             y = y[..., self.num_reg_tokens :, :]
 
-        y = y.unflatten(0, (len(self.predictor_heads), -1))
-        y = torch.cat([head_i(y_i) for head_i, y_i in zip(self.predictor_heads, y)], dim=0)
+        if hasattr(self, "predictor_heads"):
+            y = y.unflatten(0, (len(self.predictor_heads), -1))
+            y = torch.cat([head_i(y_i) for head_i, y_i in zip(self.predictor_heads, y)], dim=0)
+        else:
+            y = self.predictor_proj(self.predictor_norm(y))
 
         return y
 
