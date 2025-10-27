@@ -54,6 +54,8 @@ def repeat_interleave_batch(x, B, repeat):
         return x
     if len(x) == B:
         return x.repeat(repeat, *[1] * (x.ndim - 1))
+    if B == 1:
+        return x.repeat_interleave(repeat, dim=0)
     N = len(x) // B
     x = torch.cat([torch.cat([x[i * B : (i + 1) * B] for _ in range(repeat)], dim=0) for i in range(N)], dim=0)
     return x
