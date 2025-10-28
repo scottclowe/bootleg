@@ -393,9 +393,11 @@ def main(args, resume_preempt=False, timeout=None):
         use_bfloat16=use_bfloat16,
         total_batch_size=total_batch_size,
     )
-    encoder = DistributedDataParallel(encoder, static_graph=True)
-    predictor = DistributedDataParallel(predictor, static_graph=True)
-    target_encoder = DistributedDataParallel(target_encoder)
+    # Because we used CUDA_VISIBLE_DEVICES to restrict the visible devices to only a
+    # single GPU, this GPU worker's device index is always 0, no matter its global rank.
+    encoder = DistributedDataParallel(encoder, static_graph=True, device_ids=[device], output_device=device)
+    predictor = DistributedDataParallel(predictor, static_graph=True, device_ids=[device], output_device=device)
+    target_encoder = DistributedDataParallel(target_encoder, device_ids=[device], output_device=device)
     for p in target_encoder.parameters():
         p.requires_grad = False
 
