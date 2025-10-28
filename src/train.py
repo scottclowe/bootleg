@@ -498,7 +498,7 @@ def main(args, resume_preempt=False, timeout=None):
                 hs[k] = hs[k][:, num_global_targets:]
         hs_groups = []
         for i_pred, masks_pred_i in enumerate(masks_pred):
-            i_target_group = i_pred // num_target_groups
+            i_target_group = (i_pred * num_target_groups) // num_pred_masks
             group_target_names = target_names[i_target_group]
             hs_group = {}
             for k in group_target_names:
@@ -511,7 +511,7 @@ def main(args, resume_preempt=False, timeout=None):
             # Merge features together and standardize jointly
             # -- Concat all target features first
             hs_groups = [
-                torch.cat([hs_group[k] for k in target_names[i // num_target_groups]], dim=-1)
+                torch.cat([hs_group[k] for k in target_names[(i * num_target_groups) // num_pred_masks]], dim=-1)
                 for i, hs_group in enumerate(hs_groups)
             ]
             # -- Standardize targets simultaneously
@@ -535,7 +535,7 @@ def main(args, resume_preempt=False, timeout=None):
                         raise ValueError(f"Unknown target standardization: {target_standardization}")
             # -- Concat standardized target features
             hs_groups = [
-                torch.cat([hs_group[k] for k in target_names[i // num_target_groups]], dim=-1)
+                torch.cat([hs_group[k] for k in target_names[(i * num_target_groups) // num_pred_masks]], dim=-1)
                 for i, hs_group in enumerate(hs_groups)
             ]
         # Merge targets for each prediction mask
