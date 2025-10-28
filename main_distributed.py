@@ -9,6 +9,7 @@ import argparse
 import logging
 import os
 import pprint
+import subprocess
 import sys
 import time
 
@@ -45,6 +46,7 @@ parser.add_argument(
     "--exclude", type=str, help="Explicitly exclude certain nodes from the resources granted to the job."
 )
 parser.add_argument("--resume-from", type=str, help="path to checkpoint to resume from")
+parser.add_argument("--replace", type=str, help="ID of job(s) to replace in the queue")
 
 
 class Trainer:
@@ -55,11 +57,13 @@ class Trainer:
         load_model=None,
         cpus_per_task=8,
         timeout=None,
+        replace=None,
     ):
         self.fname = fname
         self.load_model = load_model
         self.cpus_per_task = cpus_per_task
         self.timeout = timeout
+        self.replace = replace
 
         # Initialize node tracker
         self.node_tracker = NodeFailureTracker()
@@ -68,6 +72,16 @@ class Trainer:
         fname = self.fname
         load_model = self.load_model
         logger.info(f"called-params {fname}")
+
+        if self.replace is not None:
+            # Mark nodes from the replaced job as bad
+            logger.info(
+                f"This job ({os.environ['SLURM_JOB_ID']}) replaces job {self.replace}. Cancelling {self.replace}..."
+            )
+            subprocess.run(["scancel", str(self.replace)])
+            logger.info(f"Waiting for job {self.replace} to be cancelled.")
+            time.sleep(120)  # wait for the job to be cancelled
+            logger.info("Continuing with training.")
 
         # Log current node info
         current_nodes = self.node_tracker.get_current_nodes()
@@ -120,8 +134,6 @@ class Trainer:
                 # Trigger requeue
                 SLURM_JOB_ID = os.environ["SLURM_JOB_ID"]
                 logger.info(f"Requeuing job {SLURM_JOB_ID}...")
-                import subprocess
-
                 subprocess.run(["scontrol", "requeue", SLURM_JOB_ID], check=True)
                 logger.info("Waiting for job to be requeued.")
                 time.sleep(300)  # wait for the job to be requeued
@@ -146,6 +158,7 @@ class Trainer:
             True,
             cpus_per_task=self.cpus_per_task,
             timeout=self.timeout,
+            replace=self.replace,
         )
         return submitit.helpers.DelayedSubmission(
             fb_trainer,
@@ -196,6 +209,7 @@ def launch():
                 args.resume_from,
                 cpus_per_task=args.cpus_per_task,
                 timeout=args.time,
+                replace=args.replace,
             )
             job = executor.submit(
                 fb_trainer,
