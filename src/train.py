@@ -558,7 +558,8 @@ def main(args, resume_preempt=False, timeout=None):
                 z_component_img = zg[:input_dim].mean(dim=-1, keepdim=True)
                 zg = zg[input_dim:]
                 if len(group_target_names) == 1:
-                    return z_component_img
+                    z_components.append(z_component_img)
+                    continue
             zg = zg.reshape(n_hidden_targets, -1).mean(dim=-1)
             if group_target_names[0].startswith("image"):
                 zg = torch.cat([z_component_img, zg], dim=0)
