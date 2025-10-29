@@ -574,7 +574,7 @@ def main(args, resume_preempt=False, timeout=None):
             loss = 0.5 * (F.l1_loss(z, h, reduction="none") + F.mse_loss(z, h, reduction="none"))
         else:
             raise ValueError(f"Unknown loss function: {loss_name}")
-        # Reshape loss to (num_pred_masks_per_target_group, num_target_groups, batch, tokens, feature)
+        # Reshape loss to (num_target_groups, num_pred_masks_per_target_group, batch, tokens, feature)
         if not stack_pred_masks:
             loss = loss.unflatten(0, (num_target_groups, num_pred_masks // num_target_groups, -1))
         else:
