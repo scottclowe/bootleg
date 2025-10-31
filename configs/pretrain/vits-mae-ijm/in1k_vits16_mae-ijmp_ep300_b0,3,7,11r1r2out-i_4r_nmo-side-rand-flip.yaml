@@ -47,10 +47,18 @@ meta:
   reg_tokens: 4
   pred_reg_tokens: 4
   targets:
-  - 'block1.out'
-  - 'block4.out'
+  - 'block0.res1'
+  - 'block0.res2'
+  - 'block0.out'
+  - 'block3.res1'
+  - 'block3.res2'
+  - 'block3.out'
+  - 'block7.res1'
+  - 'block7.res2'
   - 'block7.out'
-  - 'block10.out'
+  - 'block11.res1'
+  - 'block11.res2'
+  - 'block11.out'
   target_standardization: layer_norm
   multitarget_standardization: false
 optimization:
