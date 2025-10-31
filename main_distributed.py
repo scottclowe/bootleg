@@ -153,12 +153,13 @@ class Trainer:
             os.environ["REQUEUE_EXCLUDE_NODES"] = exclude_param
 
         # Create new trainer with same settings
+        # Don't need to pass forward the replace argument because those jobs were
+        # already cancelled.
         fb_trainer = Trainer(
             self.fname,
             True,
             cpus_per_task=self.cpus_per_task,
             timeout=self.timeout,
-            replace=self.replace,
         )
         return submitit.helpers.DelayedSubmission(
             fb_trainer,
