@@ -9,6 +9,7 @@ import argparse
 import logging
 import os
 import pprint
+import subprocess
 import sys
 import time
 from inspect import getsourcefile
@@ -51,6 +52,7 @@ parser.add_argument(
     default=None,
     help="job id to depend on, e.g. 1234",
 )
+parser.add_argument("--replace", type=str, help="ID of job(s) to replace in the queue")
 
 
 class Trainer:
@@ -62,6 +64,7 @@ class Trainer:
         cpus_per_task=8,
         timeout=None,
         pretrained_checkpoint=None,
+        replace=None,
     ):
         self.eval_name = args_eval["eval_name"]
         self.args_eval = args_eval
@@ -69,6 +72,7 @@ class Trainer:
         self.cpus_per_task = cpus_per_task
         self.timeout = timeout
         self.pretrained_checkpoint = pretrained_checkpoint
+        self.replace = replace
 
         # Initialize node tracker
         self.node_tracker = NodeFailureTracker()
@@ -81,6 +85,16 @@ class Trainer:
         # Log current node info
         current_nodes = self.node_tracker.get_current_nodes()
         logger.info(f"Running on nodes: {current_nodes}")
+
+        if self.replace is not None:
+            # Mark nodes from the replaced job as bad
+            logger.info(
+                f"This job ({os.environ['SLURM_JOB_ID']}) replaces job {self.replace}. Cancelling {self.replace}..."
+            )
+            subprocess.run(["scancel", str(self.replace)])
+            logger.info(f"Waiting for job {self.replace} to be cancelled.")
+            time.sleep(120)  # wait for the job to be cancelled
+            logger.info("Continuing with training.")
 
         # Show exclusion statistics
         stats = self.node_tracker.get_statistics()
@@ -126,8 +140,6 @@ class Trainer:
                 # Trigger requeue
                 SLURM_JOB_ID = os.environ["SLURM_JOB_ID"]
                 logger.info(f"Requeuing job {SLURM_JOB_ID}...")
-                import subprocess
-
                 subprocess.run(["scontrol", "requeue", SLURM_JOB_ID], check=True)
                 logger.info("Waiting for job to be requeued.")
                 time.sleep(300)  # wait for the job to be requeued
@@ -194,6 +206,7 @@ def launch_evals_with_parsed_args(
                 cpus_per_task=kwargs["cpus_per_task"],
                 timeout=timeout,
                 pretrained_checkpoint=pretrained_checkpoint,
+                replace=args.replace,
             )
             job = executor.submit(
                 fb_trainer,
