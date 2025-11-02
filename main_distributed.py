@@ -181,7 +181,9 @@ def launch():
         folder=os.path.join(args.folder, "job_%j"),
         slurm_max_num_timeout=200,
     )
+    job_name = os.path.splitext(os.path.basename(args.fname))[0]
     executor.update_parameters(
+        name=job_name,
         slurm_partition=args.partition,
         timeout_min=args.time,
         nodes=args.nodes,
