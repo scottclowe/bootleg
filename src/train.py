@@ -726,7 +726,10 @@ def main(args, resume_preempt=False, timeout=None):
             if log_timings:
                 event_end_optimizer.record()
             # -- Step 2.3 Log gradient stats
-            grad_stats = grad_logger(encoder.named_parameters())
+            if log_this_step:
+                grad_stats = grad_logger(encoder.named_parameters())
+            else:
+                grad_stats = None
             # -- Step 2.4 Clear gradients
             optimizer.zero_grad()
 
