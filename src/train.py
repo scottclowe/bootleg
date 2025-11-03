@@ -190,6 +190,9 @@ def main(args, resume_preempt=False, timeout=None):
     folder = args["logging"]["folder"]
     tag = args["logging"]["write_tag"]
     use_wandb = args["logging"]["use_wandb"] = args["logging"].get("use_wandb", False)
+    decompose_loss_every_step = args["logging"]["decompose_loss_every_step"] = args["logging"].get(
+        "decompose_loss_every_step", True
+    )
 
     # -- if folder has no subdir, use the config file name to add one
     if folder and (os.path.sep not in folder.strip(os.path.sep)) and args.get("config_file", False):
@@ -567,24 +570,28 @@ def main(args, resume_preempt=False, timeout=None):
         z_components = torch.stack(z_components, dim=0)
         return z_components
 
-    def generalized_loss_fn(z, h, loss_name):
+    def generalized_loss_fn(z, h, loss_name, compute_components=True):
+        reduction = "none" if compute_components else "mean"
         if hasattr(F, loss_name):
-            loss = getattr(F, loss_name)(z, h, reduction="none")
+            loss = getattr(F, loss_name)(z, h, reduction=reduction)
         elif loss_name == "l1+l2":
-            loss = 0.5 * (F.l1_loss(z, h, reduction="none") + F.mse_loss(z, h, reduction="none"))
+            loss = 0.5 * (F.l1_loss(z, h, reduction=reduction) + F.mse_loss(z, h, reduction=reduction))
         else:
             raise ValueError(f"Unknown loss function: {loss_name}")
-        # Reshape loss to (num_target_groups, num_pred_masks_per_target_group, batch, tokens, feature)
-        if not stack_pred_masks:
-            loss = loss.unflatten(0, (num_target_groups, num_pred_masks // num_target_groups, -1))
+        if compute_components:
+            # Reshape loss to (num_target_groups, num_pred_masks_per_target_group, batch, tokens, feature)
+            if not stack_pred_masks:
+                loss = loss.unflatten(0, (num_target_groups, num_pred_masks // num_target_groups, -1))
+            else:
+                loss = loss.unflatten(0, (num_target_groups, num_pred_masks // num_target_groups))
+            # Take mean over all dims except num_target_groups and feature dims
+            loss = loss.mean(dim=tuple(range(1, loss.ndim - 1)))
+            # Compute mean of each loss component for logging
+            with torch.no_grad():
+                loss_components = split_into_target_components(loss.detach().clone())
+            loss = loss.mean()  # Mean over feature dim
         else:
-            loss = loss.unflatten(0, (num_target_groups, num_pred_masks // num_target_groups))
-        # Take mean over all dims except num_target_groups and feature dims
-        loss = loss.mean(dim=tuple(range(1, loss.ndim - 1)))
-        # Compute mean of each loss component for logging
-        with torch.no_grad():
-            loss_components = split_into_target_components(loss.detach().clone())
-        loss = loss.mean()  # Mean over feature dim
+            loss_components = None
         loss = AllReduce.apply(loss)
         return loss, loss_components
 
@@ -644,6 +651,10 @@ def main(args, resume_preempt=False, timeout=None):
             etime_data = time.time() - t_end_batch
             time_data_meter.update(etime_data)
 
+            # Check whether we will log this step
+            log_this_step = (itr % log_freq == 0) or (itr == len(unsupervised_loader) - 1)
+            decompose_loss = log_this_step or decompose_loss_every_step
+
             # --
             _new_lr = scheduler.step()
             _new_wd = wd_scheduler.step()
@@ -694,7 +705,7 @@ def main(args, resume_preempt=False, timeout=None):
                     event_end_pred_fwd.record()
 
                 # -- Step 1.5. Loss calculation
-                loss, loss_components = loss_fn(pred, targets)
+                loss, loss_components = loss_fn(pred, targets, compute_components=decompose_loss)
                 if log_timings:
                     event_end_loss.record()
 
@@ -767,13 +778,14 @@ def main(args, resume_preempt=False, timeout=None):
             time_backward_meter.update(etime_backward)
             time_optimizer_meter.update(etime_optimizer)
             time_teacher_ema_meter.update(etime_teacher_ema)
-            for group_target_names, group_losses in zip(target_names, loss_components):
-                for k, v in zip(group_target_names, group_losses):
-                    loss_component_meters[k].update(v)
+            if loss_components is not None:
+                for group_target_names, group_losses in zip(target_names, loss_components):
+                    for k, v in zip(group_target_names, group_losses):
+                        loss_component_meters[k].update(v)
 
             # -- Logging
             csv_logger.log(epoch + 1, itr, loss, maskA_meter.val, maskB_meter.val, etime_model)
-            if (itr % log_freq == 0) or np.isnan(loss) or np.isinf(loss) or (itr == len(unsupervised_loader) - 1):
+            if log_this_step or np.isnan(loss) or np.isinf(loss):
                 logger.info(
                     "[%d/%d, %5d/%5d] loss: %.3f "
                     "masks: %.1f %.1f "
