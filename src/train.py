@@ -45,6 +45,7 @@ from src.masks.utils import apply_masks
 from src.transforms import make_transforms
 from src.utils.distributed import AllReduce, init_distributed
 from src.utils.logging import AverageMeter, CSVLogger, grad_logger
+from src.utils.loss_functions import MSELossNoForward
 from src.utils.tensors import repeat_interleave_batch
 
 # --
@@ -171,6 +172,7 @@ def main(args, resume_preempt=False, timeout=None):
     loss_name = args["optimization"]["loss"] = args["optimization"].get(
         "loss", "smooth_l1_loss"
     )  # loss function name in torch.nn.functional
+    loss_name_sh = loss_name.replace("_no_forward", "")
     ema = args["optimization"]["ema"]
     debias_ema = args["optimization"]["debias_ema"] = args["optimization"].get(
         "debias_ema", False
@@ -191,7 +193,7 @@ def main(args, resume_preempt=False, timeout=None):
     tag = args["logging"]["write_tag"]
     use_wandb = args["logging"]["use_wandb"] = args["logging"].get("use_wandb", False)
     decompose_loss_every_step = args["logging"]["decompose_loss_every_step"] = args["logging"].get(
-        "decompose_loss_every_step", True
+        "decompose_loss_every_step", loss_name != "mse_loss_no_forward"
     )
 
     # -- if folder has no subdir, use the config file name to add one
@@ -572,7 +574,16 @@ def main(args, resume_preempt=False, timeout=None):
 
     def generalized_loss_fn(z, h, loss_name, compute_components=True):
         reduction = "none" if compute_components else "mean"
-        if hasattr(F, loss_name):
+        dummy_loss = None
+        if loss_name == "mse_loss_no_forward":
+            dummy_loss = MSELossNoForward.apply(z, h)
+            if dist.is_initialized() and world_size > 1:
+                dummy_loss = dummy_loss / world_size
+            if compute_components:
+                loss = F.mse_loss(z, h, reduction=reduction)
+            else:
+                loss = None
+        elif hasattr(F, loss_name):
             loss = getattr(F, loss_name)(z, h, reduction=reduction)
         elif loss_name == "l1+l2":
             loss = 0.5 * (F.l1_loss(z, h, reduction=reduction) + F.mse_loss(z, h, reduction=reduction))
@@ -595,8 +606,11 @@ def main(args, resume_preempt=False, timeout=None):
             loss = loss.mean()  # Mean over feature dim
         else:
             loss_components = None
-        loss = AllReduce.apply(loss)
-        return loss, loss_components
+        if loss is not None:
+            loss = AllReduce.apply(loss)
+        if dummy_loss is None:
+            dummy_loss = loss
+        return dummy_loss, loss, loss_components
 
     loss_fn = partial(generalized_loss_fn, loss_name=loss_name)
 
@@ -708,16 +722,16 @@ def main(args, resume_preempt=False, timeout=None):
                     event_end_pred_fwd.record()
 
                 # -- Step 1.5. Loss calculation
-                loss, loss_components = loss_fn(pred, targets, compute_components=decompose_loss)
+                dummy_loss, loss, loss_components = loss_fn(pred, targets, compute_components=decompose_loss)
                 if log_timings:
                     event_end_loss.record()
 
             # Step 2. Backward pass & optimizer step
             # -- Step 2.1 Backward pass
             if use_bfloat16:
-                scaler.scale(loss).backward()
+                scaler.scale(dummy_loss).backward()
             else:
-                loss.backward()
+                dummy_loss.backward()
             if log_timings:
                 event_end_backward.record()
             # -- Step 2.2 Optimizer step
@@ -773,8 +787,9 @@ def main(args, resume_preempt=False, timeout=None):
                 etime_teacher_ema = -1.0
                 etime_model = -1.0
 
-            loss = float(loss)
-            loss_meter.update(loss)
+            if loss is not None:
+                loss = float(loss)
+                loss_meter.update(loss)
             time_model_meter.update(etime_model)
             time_target_fwd_meter.update(etime_target_fwd)
             time_target_prep_meter.update(etime_target_prep)
@@ -791,7 +806,7 @@ def main(args, resume_preempt=False, timeout=None):
 
             # -- Logging
             csv_logger.log(epoch + 1, itr, loss, maskA_meter.val, maskB_meter.val, etime_model)
-            if log_this_step or np.isnan(loss) or np.isinf(loss):
+            if log_this_step or (loss is not None and (np.isnan(loss) or np.isinf(loss))):
                 logger.info(
                     "[%d/%d, %5d/%5d] loss: %.3f "
                     "masks: %.1f %.1f "
@@ -868,11 +883,12 @@ def main(args, resume_preempt=False, timeout=None):
                         log_dict["Pretraining/stepwise/grad_stats/min"] = grad_stats.min
                         log_dict["Pretraining/stepwise/grad_stats/max"] = grad_stats.max
                     for k in u_target_names:
-                        log_dict[f"Pretraining/stepwise/{loss_name}/{k}"] = loss_component_meters[k].val
+                        log_dict[f"Pretraining/stepwise/{loss_name_sh}/{k}"] = loss_component_meters[k].val
                     # Send to wandb
                     wandb.log(log_dict, step=total_batches)
 
-            assert not np.isnan(loss), "loss is nan"
+            if loss is not None:
+                assert not np.isnan(loss), "loss is nan"
 
             # Record the time when we finished this batch
             t_end_batch = time.time()
@@ -915,7 +931,7 @@ def main(args, resume_preempt=False, timeout=None):
                 "Pretraining/epochwise/duration/overall": time.time() - t_start_epoch,
             }
             for k in u_target_names:
-                log_dict[f"Pretraining/epochwise/{loss_name}/{k}"] = loss_component_meters[k].avg
+                log_dict[f"Pretraining/epochwise/{loss_name_sh}/{k}"] = loss_component_meters[k].avg
             # Send to wandb
             wandb.log(log_dict, step=total_batches)
 
