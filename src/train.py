@@ -214,7 +214,7 @@ def main(args, resume_preempt=False, timeout=None):
         pass
     args["meta"]["targets"] = target_names
     num_target_groups = len(target_names)
-    u_target_names = list({name for sublist in target_names for name in sublist})
+    u_target_names = sorted({name for sublist in target_names for name in sublist})
     assert (
         num_pred_masks % num_target_groups == 0
     ), f"Number of pred masks ({num_pred_masks}) must be divisible by number of target groups ({num_target_groups})"
