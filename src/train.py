@@ -805,8 +805,8 @@ def main(args, resume_preempt=False, timeout=None):
                         loss_component_meters[k].update(v)
 
             # -- Logging
-            csv_logger.log(epoch + 1, itr, loss, maskA_meter.val, maskB_meter.val, etime_model)
             if log_this_step or (loss is not None and (np.isnan(loss) or np.isinf(loss))):
+                csv_logger.log(epoch + 1, itr, loss, maskA_meter.val, maskB_meter.val, etime_model)
                 logger.info(
                     "[%d/%d, %5d/%5d] loss: %.3f "
                     "masks: %.1f %.1f "
