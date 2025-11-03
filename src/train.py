@@ -589,6 +589,9 @@ def main(args, resume_preempt=False, timeout=None):
             # Compute mean of each loss component for logging
             with torch.no_grad():
                 loss_components = split_into_target_components(loss.detach().clone())
+            if dist.is_initialized() and world_size > 1:
+                loss_components /= world_size
+                dist.reduce(loss_components, dst=0, async_op=True)
             loss = loss.mean()  # Mean over feature dim
         else:
             loss_components = None
@@ -878,12 +881,6 @@ def main(args, resume_preempt=False, timeout=None):
         logger.info("avg. loss %.3f" % loss_meter.avg)
         save_checkpoint(epoch + 1)
 
-        # Synchronize loss_components from across workers
-        loss_components = torch.as_tensor([loss_component_meters[k].avg for k in u_target_names], device=device)
-        if dist.is_initialized() and world_size > 1:
-            loss_components /= world_size
-            dist.reduce(loss_components, dst=0, async_op=True)
-
         if use_wandb:
             # Throughput is the number of samples processed per second
             batch_size_all = len(imgs) * world_size
@@ -917,8 +914,8 @@ def main(args, resume_preempt=False, timeout=None):
                 "Pretraining/epochwise/duration/teacher_ema": time_teacher_ema_meter.sum / 1000,
                 "Pretraining/epochwise/duration/overall": time.time() - t_start_epoch,
             }
-            for k, v in zip(u_target_names, loss_components):
-                log_dict[f"Pretraining/epochwise/{loss_name}/{k}"] = v
+            for k in u_target_names:
+                log_dict[f"Pretraining/epochwise/{loss_name}/{k}"] = loss_component_meters[k].avg
             # Send to wandb
             wandb.log(log_dict, step=total_batches)
 
