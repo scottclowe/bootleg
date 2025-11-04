@@ -830,7 +830,7 @@ class VisionTransformer(nn.Module):
 
         if self.norm is not None:
             x = self.norm(x)
-            reps[f"block{i}.out.norm"] = v
+            reps[f"block{i}.out.norm"] = x
 
         reps["final"] = x
         return reps
