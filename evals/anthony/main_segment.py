@@ -137,14 +137,9 @@ def main(model_name, lrs):
 
     for epoch in range(end_epoch):
         print(f"From main thread, starting epoch: {epoch}")
-        b = 0
         for batch in train_loader:
             for q in queues:
                 q.put((batch, "train", epoch))
-            b += 1
-
-            if b > 10:
-                break
 
         for q in queues:
             q.put((None, "train", epoch))
