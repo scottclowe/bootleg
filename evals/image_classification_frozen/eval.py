@@ -437,7 +437,7 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
         }
         if start_epoch == 0:
             wandb_args["resume"] = "never"
-        else:
+        elif wandb_run_id is not None:
             total_batches = start_epoch * ipe
             # wandb_args["resume_from"] = f"{wandb_run_id}?_step={total_batches}"
             wandb_args["resume"] = "must"
