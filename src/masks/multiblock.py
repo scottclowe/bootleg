@@ -398,7 +398,10 @@ class MaskCollator(object):
                 constrain_mask(mask, tries)
             mask = torch.nonzero(mask.flatten())
             # -- If mask too small try again
-            valid_mask = len(mask) > self.min_keep
+            if acceptable_regions is None:
+                valid_mask = len(mask) > 0
+            else:
+                valid_mask = len(mask) > self.min_keep
             if not valid_mask:
                 timeout -= 1
                 if timeout == 0:
