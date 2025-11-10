@@ -645,7 +645,7 @@ def run_one_epoch(
                     log_dict[f"{wandb_prefix}/stepwise/{partition}/{ckwargs['classifier_code']}/loss"] = lm.val
                     if mixup_fn is None:
                         log_dict[f"{wandb_prefix}/stepwise/{partition}/{ckwargs['classifier_code']}/top1"] = t1m.val
-                if len(ckwargs) == 1:
+                if len(classifiers_kwargs) == 1:
                     log_dict[f"{wandb_prefix}/stepwise/{partition}/lr"] = lr
                     log_dict[f"{wandb_prefix}/stepwise/{partition}/wd"] = wd
                     log_dict[f"{wandb_prefix}/stepwise/{partition}/loss"] = lm.val
@@ -701,7 +701,7 @@ def run_one_epoch(
         for clf_type, loss in loss_by_type.items():
             log_dict[f"{wandb_prefix}/epochwise/{partition}/best_{clf_type}/loss"] = loss
             log_dict[f"{wandb_prefix}/epochwise/{partition}/best_{clf_type}/loss_name"] = name_loss_by_type[clf_type]
-        if len(ckwargs) == 1:
+        if len(classifiers_kwargs) == 1:
             log_dict[f"{wandb_prefix}/epochwise/{partition}/loss"] = loss
             if mixup_fn is None:
                 log_dict[f"{wandb_prefix}/epochwise/{partition}/top1"] = top1
