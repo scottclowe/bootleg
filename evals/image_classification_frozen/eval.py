@@ -360,8 +360,8 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
     ipe = len(train_loader)
     logger.info(f"Dataloader created... iterations per epoch: {ipe}")
 
-    # -- optimizer and scheduler
-    optimizer, scaler, scheduler, wd_scheduler = init_opt(
+    # -- optimizers and schedulers
+    optimizers, scalers, schedulers, wd_schedulers = init_opt(
         classifiers=classifiers,
         opt_kwargs=classifiers_kwargs,
         iterations_per_epoch=ipe,
@@ -401,16 +401,16 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
     start_epoch = 0
     wandb_run_id = None
     if resume_checkpoint:
-        classifiers, optimizer, scaler, start_epoch, wandb_run_id = load_checkpoint(
+        classifiers, optimizers, scalers, start_epoch, wandb_run_id = load_checkpoint(
             device=device,
             r_path=latest_path,
             classifiers=classifiers,
-            opt=optimizer,
-            scaler=scaler,
+            opt=optimizers,
+            scalers=scalers,
         )
         for _ in range(start_epoch * ipe):
-            [s.step() for s in scheduler]
-            [wds.step() for wds in wd_scheduler]
+            [s.step() for s in schedulers]
+            [wds.step() for wds in wd_schedulers]
 
     # -- make wandb logger
     if use_wandb:
@@ -454,12 +454,12 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
 
     def save_checkpoint(epoch):
         all_classifier_dicts = [c.state_dict() for c in classifiers]
-        all_opt_dicts = [o.state_dict() for o in optimizer]
+        all_opt_dicts = [o.state_dict() for o in optimizers]
 
         save_dict = {
             "classifiers": all_classifier_dicts,
             "opt": all_opt_dicts,
-            "scaler": None if scaler is None else [s.state_dict() for s in scaler],
+            "scaler": None if scalers is None else [s.state_dict() for s in scalers],
             "epoch": epoch,
             "batch_size": batch_size,
             "world_size": world_size,
@@ -488,10 +488,10 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
             training=True,
             encoder=encoder,
             classifiers=classifiers,
-            scaler=scaler,
-            optimizer=optimizer,
-            scheduler=scheduler,
-            wd_scheduler=wd_scheduler,
+            scalers=scalers,
+            optimizers=optimizers,
+            schedulers=schedulers,
+            wd_schedulers=wd_schedulers,
             data_loader=train_loader,
             use_bfloat16=use_bfloat16,
             epoch=epoch,
@@ -505,10 +505,10 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
             training=False,
             encoder=encoder,
             classifiers=classifiers,
-            scaler=scaler,
-            optimizer=optimizer,
-            scheduler=scheduler,
-            wd_scheduler=wd_scheduler,
+            scalers=scalers,
+            optimizers=optimizers,
+            schedulers=schedulers,
+            wd_schedulers=wd_schedulers,
             data_loader=val_loader,
             use_bfloat16=use_bfloat16,
             epoch=epoch,
@@ -556,10 +556,10 @@ def run_one_epoch(
     training,
     encoder,
     classifiers,
-    scaler,
-    optimizer,
-    scheduler,
-    wd_scheduler,
+    scalers,
+    optimizers,
+    schedulers,
+    wd_schedulers,
     data_loader,
     use_bfloat16,
     epoch=None,
@@ -609,8 +609,8 @@ def run_one_epoch(
         time_data.update(etime_data)
 
         if training:
-            [s.step() for s in scheduler]
-            [wds.step() for wds in wd_scheduler]
+            [s.step() for s in schedulers]
+            [wds.step() for wds in wd_schedulers]
 
         with torch.amp.autocast("cuda", dtype=torch.float16, enabled=use_bfloat16):
             imgs, labels = data[0].to(device), data[1].to(device)
@@ -645,13 +645,13 @@ def run_one_epoch(
         if training:
             backward_end = torch.cuda.Event(enable_timing=True)
             if use_bfloat16:
-                [s.scale(l).backward() for s, l in zip(scaler, losses)]
-                [s.step(o) for s, o in zip(scaler, optimizer)]
-                [s.update() for s in scaler]
+                [s.scale(l).backward() for s, l in zip(scalers, losses)]
+                [s.step(o) for s, o in zip(scalers, optimizers)]
+                [s.update() for s in scalers]
             else:
                 [loss.backward() for loss in losses]
-                [o.step() for o in optimizer]
-            [o.zero_grad() for o in optimizer]
+                [o.step() for o in optimizers]
+            [o.zero_grad() for o in optimizers]
             backward_end.record()
             torch.cuda.synchronize()
             time_backward_meter.update(encoder_end.elapsed_time(backward_end))
@@ -675,8 +675,8 @@ def run_one_epoch(
                 + f" top1: {_agg_top1.max():7.3f} [{_agg_top1.mean():7.3f}, {_agg_top1.min():7.3f}]"
                 + f" loss: {_agg_loss.min():.3f} [{_agg_loss.mean():.3f}, {_agg_loss.max():.3f}]"
                 + f" [mem: {torch.cuda.max_memory_allocated() / 1024.**2:.2e} MB]"
-                + f" [lr[0][0]: {optimizer[0].param_groups[0]['lr']:.2e}]"
-                + f" [wd[0][0]: {optimizer[0].param_groups[0]['weight_decay']:.2e}]"
+                + f" [lr[0][0]: {optimizers[0].param_groups[0]['lr']:.2e}]"
+                + f" [wd[0][0]: {optimizers[0].param_groups[0]['weight_decay']:.2e}]"
             )
             if use_wandb and training:
                 # Epoch progress interpolates smoothly between epochs
@@ -699,7 +699,7 @@ def run_one_epoch(
                     f"{wandb_prefix}/stepwise/{partition}/duration/backward": time_backward_meter.val / 1000,
                     f"{wandb_prefix}/stepwise/{partition}/duration/overall": time.time() - t_end_batch,
                 }
-                for ckwargs, t1m, lm, opt in zip(classifiers_kwargs, top1_meters, loss_meters, optimizer):
+                for ckwargs, t1m, lm, opt in zip(classifiers_kwargs, top1_meters, loss_meters, optimizers):
                     lr = opt.param_groups[0]["lr"]
                     wd = opt.param_groups[0]["weight_decay"]
                     log_dict[f"{wandb_prefix}/stepwise/{partition}/{ckwargs['classifier_code']}/lr"] = lr
@@ -768,7 +768,7 @@ def run_one_epoch(
     return _agg_top1.max(), total_batches
 
 
-def load_checkpoint(device, r_path, classifiers, opt, scaler, val_only=False):
+def load_checkpoint(device, r_path, classifiers, opt, scalers, val_only=False):
     checkpoint = torch.load(r_path, map_location=torch.device("cpu"))
     logger.info(f"read-path: {r_path}")
 
@@ -777,20 +777,20 @@ def load_checkpoint(device, r_path, classifiers, opt, scaler, val_only=False):
 
     if val_only:
         logger.info(f"loaded pretrained classifier from epoch with msg: {msg}")
-        return classifiers, opt, scaler, 0
+        return classifiers, opt, scalers, 0
 
     epoch = checkpoint["epoch"]
     run_id = checkpoint.get("run_id", None)
     logger.info(f"loaded pretrained classifier from epoch {epoch} with msg: {msg}")
 
-    # -- loading optimizer
+    # -- loading optimizers
     [o.load_state_dict(c) for o, c in zip(opt, checkpoint["opt"])]
 
-    if scaler is not None:
-        [s.load_state_dict(c) for s, c in zip(scaler, checkpoint["scaler"])]
+    if scalers is not None:
+        [s.load_state_dict(c) for s, c in zip(scalers, checkpoint["scaler"])]
     logger.info(f"loaded optimizers from epoch {epoch}")
 
-    return classifiers, opt, scaler, epoch, run_id
+    return classifiers, opt, scalers, epoch, run_id
 
 
 def load_pretrained(pretrained, encoder=None, encoder_args=None, checkpoint_key="target_encoder"):
