@@ -31,7 +31,11 @@ from timm.data.mixup import Mixup
 from timm.loss import LabelSmoothingCrossEntropy, SoftTargetCrossEntropy
 from torch.nn.parallel import DistributedDataParallel
 
-from evals.image_classification_frozen import init_model, make_dataloader, run_one_epoch
+from evals.image_classification_frozen.eval import (
+    init_model,
+    make_dataloader,
+    run_one_epoch,
+)
 from src.models.classifiers import make_classifier_head
 from src.utils.distributed import init_distributed
 from src.utils.logging import CSVLogger
