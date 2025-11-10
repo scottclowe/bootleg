@@ -189,7 +189,7 @@ def init_opt(
     wd=1e-6,
     final_wd=1e-6,
     final_lr=0.0,
-    use_bfloat16=False,
+    use_grad_scaler=False,
     ipe_scale=1.25,
     total_batch_size=2048,
 ):
@@ -223,5 +223,5 @@ def init_opt(
     wd_scheduler = CosineWDSchedule(
         optimizer, ref_wd=wd, final_wd=final_wd, T_max=int(ipe_scale * num_epochs * iterations_per_epoch)
     )
-    scaler = torch.amp.GradScaler("cuda") if use_bfloat16 else None
+    scaler = torch.amp.GradScaler("cuda") if use_grad_scaler else None
     return optimizer, scaler, scheduler, wd_scheduler

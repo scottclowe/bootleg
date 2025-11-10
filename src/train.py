@@ -173,6 +173,7 @@ def main(args, resume_preempt=False, timeout=None):
         "loss", "smooth_l1_loss"
     )  # loss function name in torch.nn.functional
     loss_name_sh = loss_name.replace("_no_forward", "")
+    use_grad_scaler = args["optimization"].get("use_grad_scaler", use_bfloat16)
     ema = args["optimization"]["ema"]
     debias_ema = args["optimization"]["debias_ema"] = args["optimization"].get(
         "debias_ema", False
@@ -395,7 +396,7 @@ def main(args, resume_preempt=False, timeout=None):
         warmup=warmup,
         num_epochs=num_epochs,
         ipe_scale=ipe_scale,
-        use_bfloat16=use_bfloat16,
+        use_grad_scaler=use_grad_scaler,
         total_batch_size=total_batch_size,
     )
     # Because we used CUDA_VISIBLE_DEVICES to restrict the visible devices to only a
@@ -452,7 +453,7 @@ def main(args, resume_preempt=False, timeout=None):
         }
         if start_epoch == 0:
             wandb_args["resume"] = "never"
-        else:
+        elif wandb_run_id is not None:
             total_batches = start_epoch * ipe
             # wandb_args["resume_from"] = f"{wandb_run_id}?_step={total_batches}"
             wandb_args["resume"] = "must"
@@ -576,7 +577,7 @@ def main(args, resume_preempt=False, timeout=None):
         reduction = "none" if compute_components else "mean"
         dummy_loss = None
         if loss_name == "mse_loss_no_forward":
-            dummy_loss = MSELossNoForward.apply(z, h)
+            dummy_loss = MSELossNoForward.apply(z, h, reduction="mean")
             if dist.is_initialized() and world_size > 1:
                 dummy_loss = dummy_loss / world_size
             if compute_components:
@@ -728,14 +729,14 @@ def main(args, resume_preempt=False, timeout=None):
 
             # Step 2. Backward pass & optimizer step
             # -- Step 2.1 Backward pass
-            if use_bfloat16:
+            if use_grad_scaler:
                 scaler.scale(dummy_loss).backward()
             else:
                 dummy_loss.backward()
             if log_timings:
                 event_end_backward.record()
             # -- Step 2.2 Optimizer step
-            if use_bfloat16:
+            if use_grad_scaler:
                 scaler.step(optimizer)
                 scaler.update()
             else:
