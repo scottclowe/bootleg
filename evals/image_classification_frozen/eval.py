@@ -34,7 +34,7 @@ from torch.nn.parallel import DistributedDataParallel
 
 import src.models.vision_transformer as vit
 from src.datasets.imagenet1k import make_imagenet1k
-from src.models.attentive_pooler import AttentiveClassifier
+from src.models.classifiers import make_classifier_head
 from src.utils.distributed import AllReduce, init_distributed
 from src.utils.logging import AverageMeter, CSVLogger
 
@@ -191,101 +191,22 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
     classifier_type_sh = None
     classifiers_kwargs_use = []
     for ckwargs in classifiers_kwargs:
-        if ckwargs["classifier_type"] in {"attentive", "attpool", "attprobe", "attblock"}:
-            num_heads = ckwargs["num_heads"] or encoder.num_heads
-            complete_block = ckwargs.get("complete_block", ckwargs["classifier_type"] != "attpool")
-            if not complete_block:
-                ckwargs["classifier_type"] = "attpool"
-            elif ckwargs["classifier_type"] == "attpool":
-                raise ValueError("attpool classifier must not use a complete cross-attention block")
-            use_proj = ckwargs.get("use_proj", False)
-            use_residual = ckwargs.get("use_residual", complete_block)
-            classifier = AttentiveClassifier(
-                embed_dim=encoder.embed_dim,
-                num_heads=num_heads,
-                depth=ckwargs["num_probe_blocks"],
-                num_classes=num_classes,
-                complete_block=complete_block,
-                use_proj=use_proj,
-                use_residual=use_residual,
-            )
-            ckwargs["classifier_type_sh"] = "Att"
-            ckwargs["classifier_type_sh"] += "B" if complete_block else "P"
-            extra = ""
-            if use_proj is not None:
-                extra += ","
-                extra += "proj" if use_proj else "noproj"
-            if complete_block:
-                extra += ","
-                extra += "res" if use_residual else "nores"
-            classifier_code = f"{ckwargs['classifier_type_sh']}(h{num_heads},b{ckwargs['num_probe_blocks']}{extra})"
 
-        elif ckwargs["classifier_type"] == "linear":
+        classifier, classifier_codes = make_classifier_head(
+            classifier_type=ckwargs["classifier_type"],
+            ckwargs=ckwargs,
+            encoder=encoder,
+            num_cls_tokens=cls_tokens,
+            num_reg_tokens=reg_tokens,
+            num_classes=num_classes,
+        )
+        if classifier is None:
+            logging.warning(f"Skipping classifier {ckwargs['classifier_type']} that is invalid for this encoder")
+            continue
 
-            class AvgPoolDim1(torch.nn.Module):
-                def __init__(self, prefix_tokens=0):
-                    super().__init__()
-                    self.prefix_tokens = prefix_tokens
-
-                def forward(self, x):
-                    x = x[:, self.prefix_tokens :]  # Skip CLS and reg tokens, if any
-                    return x.mean(dim=1)
-
-            class TransformerBatchNorm(torch.nn.Module):
-                def __init__(self, emb_dim):
-                    super().__init__()
-                    self.bn = torch.nn.BatchNorm1d(emb_dim)
-
-                def forward(self, x):
-                    # x shape: (batch, seq_len, emb)
-                    x = x.transpose(1, 2)  # -> (batch, emb, seq_len)
-                    x = self.bn(x)  # -> (batch, emb, seq_len)
-                    x = x.transpose(1, 2)  # -> (batch, seq_len, emb)
-                    return x
-
-            layers = [AvgPoolDim1(cls_tokens + reg_tokens), torch.nn.Linear(encoder.embed_dim, num_classes)]
-            ckwargs["classifier_type_sh"] = "ALinP"
-            if ckwargs["batchnorm_after_average"]:
-                layers.insert(1, torch.nn.BatchNorm1d(encoder.embed_dim, affine=False))
-                ckwargs["classifier_type_sh"] = "ABLinP"
-            if ckwargs["batchnorm_before_average"]:
-                layers.insert(0, TransformerBatchNorm(encoder.embed_dim, affine=False))
-                ckwargs["classifier_type_sh"] = "B" + ckwargs["classifier_type_sh"]
-            classifier = torch.nn.Sequential(*layers)
-            classifier = torch.nn.SyncBatchNorm.convert_sync_batchnorm(classifier)
-            classifier_code = ckwargs["classifier_type_sh"]
-
-        elif ckwargs["classifier_type"] in {"cls", "cls+reg"}:
-            if (ckwargs["classifier_type"] == "cls+reg") or ckwargs.get("include_reg_tokens", False):
-                if (ckwargs["classifier_type"] == "cls+reg") and (reg_tokens < 1):
-                    logging.warning(f"Invalid number of reg tokens: {reg_tokens}. Skipping CLS+Reg classifier.")
-                    continue
-                prefix_tokens_use = cls_tokens + reg_tokens
-                classifier_code = ckwargs["classifier_type_sh"] = "CLS+Reg"
-                ckwargs["classifier_type"] = "cls+reg"
-            else:
-                prefix_tokens_use = cls_tokens
-                classifier_code = ckwargs["classifier_type_sh"] = "CLS"
-
-            if prefix_tokens_use < 1:
-                logging.warning(f"Invalid number of CLS tokens: {prefix_tokens_use}. Skipping CLS classifier.")
-                continue
-
-            class CLSClassifier(torch.nn.Module):
-                def __init__(self, embed_dim, num_classes, cls_tokens=1):
-                    super().__init__()
-                    self.cls_tokens = cls_tokens
-                    self.fc = torch.nn.Linear(embed_dim * cls_tokens, num_classes)
-
-                def forward(self, x):
-                    x = x[:, : self.cls_tokens]
-                    x = x.flatten(1)
-                    return self.fc(x)
-
-            classifier = CLSClassifier(encoder.embed_dim, num_classes, cls_tokens=prefix_tokens_use)
-
-        else:
-            raise ValueError(f"Unknown classifier type: {ckwargs['classifier_type']}")
+        classifier_type, classifier_type_sh, classifier_code = classifier_codes
+        ckwargs["classifier_type"] = classifier_type
+        ckwargs["classifier_type_sh"] = classifier_type_sh
 
         classifier = classifier.to(device)
         classifier = DistributedDataParallel(classifier, static_graph=True)
