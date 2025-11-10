@@ -566,10 +566,11 @@ def run_one_epoch(
                     logger.info(f"classifiers[0] output shape.: {outputs[0].shape}")
 
         losses = [criterion(o, labels) for o in outputs]
-        top1_accs = [100.0 * o.max(dim=1).indices.eq(labels).sum() / len(imgs) for o in outputs]
-        top1_accs = [float(AllReduce.apply(t)) for t in top1_accs]
-        for t1m, t1a in zip(top1_meters, top1_accs):
-            t1m.update(t1a)
+        if mixup_fn is None:
+            top1_accs = [100.0 * o.max(dim=1).indices.eq(labels).sum() / len(imgs) for o in outputs]
+            top1_accs = [float(AllReduce.apply(t)) for t in top1_accs]
+            for t1m, t1a in zip(top1_meters, top1_accs):
+                t1m.update(t1a)
         for lm, lv in zip(loss_meters, losses):
             lm.update(float(lv))
 
@@ -641,7 +642,8 @@ def run_one_epoch(
                     log_dict[f"{wandb_prefix}/stepwise/{partition}/{ckwargs['classifier_code']}/lr"] = lr
                     log_dict[f"{wandb_prefix}/stepwise/{partition}/{ckwargs['classifier_code']}/wd"] = wd
                     log_dict[f"{wandb_prefix}/stepwise/{partition}/{ckwargs['classifier_code']}/loss"] = lm.val
-                    log_dict[f"{wandb_prefix}/stepwise/{partition}/{ckwargs['classifier_code']}/top1"] = t1m.val
+                    if mixup_fn is None:
+                        log_dict[f"{wandb_prefix}/stepwise/{partition}/{ckwargs['classifier_code']}/top1"] = t1m.val
                 # Send to wandb
                 wandb.log(log_dict, step=total_batches)
 
@@ -670,7 +672,8 @@ def run_one_epoch(
         loss_by_type = {}
         name_loss_by_type = {}
         for ckwargs, t1m, lm in zip(classifiers_kwargs, top1_meters, loss_meters):
-            log_dict[f"{wandb_prefix}/epochwise/{partition}/{ckwargs['classifier_code']}/top1"] = t1m.avg
+            if mixup_fn is None:
+                log_dict[f"{wandb_prefix}/epochwise/{partition}/{ckwargs['classifier_code']}/top1"] = t1m.avg
             log_dict[f"{wandb_prefix}/epochwise/{partition}/{ckwargs['classifier_code']}/loss"] = lm.avg
             clf_type = ckwargs["classifier_type"]
             if clf_type not in top1_by_type:
