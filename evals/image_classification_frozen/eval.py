@@ -800,6 +800,7 @@ def init_model(
     cls_tokens=0,
     reg_tokens=0,
     drop_path_rate=0.0,
+    remove_final_norm=False,
     # Video specific parameters
     frames_per_clip=1,
     tubelet_size=2,
@@ -826,6 +827,8 @@ def init_model(
     encoder, pretraining_info = load_pretrained(
         pretrained=pretrained, encoder_args=encoder_args, checkpoint_key=checkpoint_key
     )
+    if remove_final_norm:
+        encoder.norm = torch.nn.Identity()
 
     if frames_per_clip > 1:
 

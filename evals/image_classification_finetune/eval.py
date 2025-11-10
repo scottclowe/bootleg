@@ -109,6 +109,7 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
 
     # -- ENCODER OVERWRITE ARGS
     drop_path_rate = args_eval["encoder"]["drop_path_rate"]
+    remove_final_norm = args_eval["encoder"]["remove_final_norm"]
 
     # seed each GPU worker with the same seed, so we generate the same initial parameters (reseeded later)
     np.random.seed(global_seed)
@@ -166,6 +167,7 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
         cls_tokens=cls_tokens,
         reg_tokens=reg_tokens,
         drop_path_rate=drop_path_rate,
+        remove_final_norm=remove_final_norm,
         # frames_per_clip=frames_per_clip,
         # tubelet_size=tubelet_size,
         # uniform_power=uniform_power,
