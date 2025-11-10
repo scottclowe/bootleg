@@ -19,7 +19,6 @@ __pycache__
 checkpoints/
 checkpoints_finished
 checkpoints_working/
-models/
 slogs/
 slogs-inner/
 slrm_auto_script/
