@@ -97,6 +97,10 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
     total_batch_size = args_opt["batch_size"]
     num_epochs = args_opt["num_epochs"]
     use_bfloat16 = args_opt["use_bfloat16"]
+    if use_bfloat16:
+        # Use float16 instead of bfloat16, to match V-JEPA-2 implementation.
+        # https://github.com/facebookresearch/vjepa2/blob/c2963a4/evals/image_classification_frozen/eval.py#L286
+        use_bfloat16 = args_opt["use_bfloat16"] = torch.float16
     classifiers_kwargs = args_eval["classifiers"] = args_eval.get("classifiers", args_opt.get("multihead_kwargs"))
     global_seed = args_eval.get("seed", 0)
 
@@ -164,6 +168,7 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
         use_sdpa=use_sdpa,
     )
     encoder.eval()
+    # Ensure encoder is frozen
     for p in encoder.parameters():
         p.requires_grad = False
 
@@ -415,6 +420,7 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
             wd_schedulers=wd_schedulers,
             data_loader=train_loader,
             use_bfloat16=use_bfloat16,
+            finetuning=False,
             epoch=epoch,
             num_epochs=num_epochs,
             use_wandb=use_wandb,
@@ -432,6 +438,7 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
             wd_schedulers=wd_schedulers,
             data_loader=val_loader,
             use_bfloat16=use_bfloat16,
+            finetuning=False,
             epoch=epoch,
             num_epochs=num_epochs,
             use_wandb=use_wandb,
@@ -483,6 +490,9 @@ def run_one_epoch(
     wd_schedulers,
     data_loader,
     use_bfloat16,
+    finetuning,
+    criterion=None,
+    mixup_fn=None,
     epoch=None,
     num_epochs=None,
     use_wandb=False,
@@ -503,10 +513,12 @@ def run_one_epoch(
     for c in classifiers:
         c.train(mode=training)
 
+    if criterion is None:
+        criterion = torch.nn.CrossEntropyLoss()
+
     world_size = torch.distributed.get_world_size() if torch.distributed.is_initialized() else 1
     log_freq = 20
     partition = "train" if training else "val"
-    criterion = torch.nn.CrossEntropyLoss()
     top1_meters = [AverageMeter() for _ in classifiers]
     loss_meters = [AverageMeter() for _ in classifiers]
     time_meter = AverageMeter()
@@ -533,9 +545,12 @@ def run_one_epoch(
             [s.step() for s in schedulers]
             [wds.step() for wds in wd_schedulers]
 
-        with torch.amp.autocast("cuda", dtype=torch.float16, enabled=use_bfloat16):
-            imgs, labels = data[0].to(device), data[1].to(device)
-            with torch.no_grad():
+        with torch.amp.autocast("cuda", dtype=use_bfloat16, enabled=bool(use_bfloat16)):
+            imgs, labels = data[0].to(device, non_blocking=True), data[1].to(device, non_blocking=True)
+            if mixup_fn is not None:
+                imgs, labels = mixup_fn(imgs, labels)
+
+            with nullcontext() if training and finetuning else torch.no_grad():
                 start = torch.cuda.Event(enable_timing=True)
                 encoder_end = torch.cuda.Event(enable_timing=True)
                 classifier_end = torch.cuda.Event(enable_timing=True)
@@ -692,15 +707,15 @@ def run_one_epoch(
 def load_checkpoint(device, r_path, classifiers, opt, scalers, val_only=False):
     checkpoint = torch.load(r_path, map_location=torch.device("cpu"))
     logger.info(f"read-path: {r_path}")
+    epoch = checkpoint["epoch"]
 
-    # -- loading encoder
+    # -- loading classifiers
     msg = [c.load_state_dict(pd, strict=True) for c, pd in zip(classifiers, checkpoint["classifiers"])]
 
     if val_only:
-        logger.info(f"loaded pretrained classifier from epoch with msg: {msg}")
+        logger.info(f"loaded pretrained classifier from epoch {epoch} with msg: {msg}")
         return classifiers, opt, scalers, 0
 
-    epoch = checkpoint["epoch"]
     run_id = checkpoint.get("run_id", None)
     logger.info(f"loaded pretrained classifier from epoch {epoch} with msg: {msg}")
 
@@ -784,6 +799,7 @@ def init_model(
     crop_size=224,
     cls_tokens=0,
     reg_tokens=0,
+    drop_path_rate=0.0,
     # Video specific parameters
     frames_per_clip=1,
     tubelet_size=2,
@@ -800,6 +816,7 @@ def init_model(
         "cls_tokens": cls_tokens,
         "reg_tokens": reg_tokens,
         "use_sdpa": use_sdpa,
+        "drop_path_rate": drop_path_rate,
         # "num_frames": frames_per_clip,
         # "tubelet_size": tubelet_size,
         # "uniform_power": uniform_power,

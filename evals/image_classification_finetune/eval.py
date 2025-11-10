@@ -7,7 +7,6 @@
 
 import os
 import time
-from contextlib import nullcontext
 
 _GLOBAL_T0 = time.time()
 
@@ -28,15 +27,16 @@ import pprint
 import numpy as np
 import torch
 import torch.multiprocessing as mp
-import torchvision.transforms as transforms
-from timm.data import create_transform as timm_make_transforms
+from timm.data.mixup import Mixup
+from timm.loss import LabelSmoothingCrossEntropy, SoftTargetCrossEntropy
 from torch.nn.parallel import DistributedDataParallel
 
-from src.datasets.imagenet1k import make_imagenet1k
-from src.helper import load_pretrained
+from evals.image_classification_frozen import init_model, make_dataloader, run_one_epoch
 from src.models.classifiers import make_classifier_head
-from src.utils.distributed import AllReduce, init_distributed
-from src.utils.logging import AverageMeter, CSVLogger
+from src.utils.distributed import init_distributed
+from src.utils.logging import CSVLogger
+
+from .utils import lr_decay
 
 logging.basicConfig()
 logger = logging.getLogger()
@@ -97,8 +97,18 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
     total_batch_size = args_opt["batch_size"]
     num_epochs = args_opt["num_epochs"]
     use_bfloat16 = args_opt["use_bfloat16"]
+    if use_bfloat16:
+        # Use bfloat16, not float16
+        use_bfloat16 = args_opt["use_bfloat16"] = torch.bfloat16
+    lr_layer_decay = args_opt["lr_layer_decay"]
+    label_smoothing = args_opt["label_smoothing"]
+    mixup = args_opt["mixup"]
+    cutmix = args_opt["cutmix"]
     classifiers_kwargs = args_eval["classifiers"] = args_eval.get("classifiers", args_opt.get("multihead_kwargs"))
     global_seed = args_eval.get("seed", 0)
+
+    # -- ENCODER OVERWRITE ARGS
+    drop_path_rate = args_eval["encoder"]["drop_path_rate"]
 
     # seed each GPU worker with the same seed, so we generate the same initial parameters (reseeded later)
     np.random.seed(global_seed)
@@ -112,7 +122,7 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
     # -- LOGGING
     args_logging = args_eval["logging"]
     eval_tag = args_logging["tag"] = args_logging.get("tag", args_eval.get("tag", None))
-    write_tag = "probe"
+    write_tag = "finetune"
     use_wandb = args_logging["wandb"] = args_logging.get("use_wandb", False)
 
     if eval_tag is not None:
@@ -146,7 +156,7 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
 
     # Initialize model
 
-    # -- pretrained encoder (frozen)
+    # -- pretrained encoder
     encoder, pretraining_info = init_model(
         crop_size=resolution,
         device=device,
@@ -155,6 +165,7 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
         patch_size=patch_size,
         cls_tokens=cls_tokens,
         reg_tokens=reg_tokens,
+        drop_path_rate=drop_path_rate,
         # frames_per_clip=frames_per_clip,
         # tubelet_size=tubelet_size,
         # uniform_power=uniform_power,
@@ -163,9 +174,6 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
         # tight_SiLU=tight_SiLU,
         use_sdpa=use_sdpa,
     )
-    encoder.eval()
-    for p in encoder.parameters():
-        p.requires_grad = False
 
     if model_name is None:
         model_name = args_eval["pretrain"]["model_name"] = pretraining_info["config"]["meta"]["model_name"]
@@ -190,8 +198,9 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
     classifier_type = None
     classifier_type_sh = None
     classifiers_kwargs_use = []
-    for ckwargs in classifiers_kwargs:
+    assert len(classifiers_kwargs) == 1
 
+    for ckwargs in classifiers_kwargs:
         classifier, classifier_codes = make_classifier_head(
             classifier_type=ckwargs["classifier_type"],
             ckwargs=ckwargs,
@@ -281,17 +290,62 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
     ipe = len(train_loader)
     logger.info(f"Dataloader created... iterations per epoch: {ipe}")
 
-    # -- optimizers and schedulers
-    optimizers, scalers, schedulers, wd_schedulers = init_opt(
-        classifiers=classifiers,
-        opt_kwargs=classifiers_kwargs,
-        iterations_per_epoch=ipe,
-        num_epochs=num_epochs,
-        use_bfloat16=use_bfloat16,
+    # Build optimizer with layer-wise lr decay (lrd)
+    param_groups = lr_decay.param_groups_lrd(
+        encoder,
+        weight_decay=classifiers_kwargs[0]["wd_ref"],
+        layer_decay=lr_layer_decay,
+        verbose=True,
     )
+    for classifier, ckwargs in zip(classifiers, classifiers_kwargs):
+        param_groups += lr_decay.param_groups_lrd(
+            classifier, weight_decay=ckwargs["wd_ref"], layer_decay=1.0, verbose=True
+        )
+
+    lr_start = classifiers_kwargs[0]["lr_start"] * total_batch_size / 1024
+    optimizer = torch.optim.AdamW(param_groups, lr=lr_start)
+    optimizers = [optimizer]
+
+    schedulers = []
+    wd_schedulers = []
+    scalers = []
+    for ckwargs in classifiers_kwargs:
+        T_max = int(ckwargs["ipe_scale"] * num_epochs * ipe)
+        warmup_steps = ckwargs["warmup"] * ipe
+        lr_start = ckwargs["lr_start"] * total_batch_size / 1024
+        lr_ref = ckwargs["lr_ref"] * total_batch_size / 1024
+        lr_final = ckwargs["lr_final"] * total_batch_size / 1024
+        schedulers.append(WarmupCosineLRSchedule(optimizer, T_max, warmup_steps, lr_start, lr_ref, lr_final))
+        wd_schedulers.append(
+            CosineWDSchedule(optimizer, T_max=T_max, wd_ref=ckwargs["wd_ref"], wd_final=ckwargs["wd_final"])
+        )
+        scalers.append(torch.amp.GradScaler("cuda") if use_bfloat16 else None)
+
+    # Mixup
+    mixup_fn = None
+    mixup_active = mixup > 0 or cutmix > 0.0
+    if mixup_active:
+        print("Mixup is activated!")
+        mixup_fn = Mixup(
+            mixup_alpha=mixup,
+            cutmix_alpha=cutmix,
+            prob=1.0,
+            switch_prob=0.5,
+            mode="batch",
+            label_smoothing=label_smoothing,
+            num_classes=num_classes,
+        )
+
+    if mixup_fn is not None:
+        # smoothing is handled with mixup label transform
+        criterion = SoftTargetCrossEntropy()
+    elif label_smoothing > 0.0:
+        criterion = LabelSmoothingCrossEntropy(smoothing=label_smoothing)
+    else:
+        criterion = torch.nn.CrossEntropyLoss()
 
     # -- log/checkpointing paths
-    folder = os.path.join(pretrain_folder, "image_classification_frozen/")
+    folder = os.path.join(pretrain_folder, "image_classification_finetune/")
     if eval_tag is not None:
         folder = os.path.join(folder, eval_tag)
     if not os.path.exists(folder):
@@ -322,9 +376,10 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
     start_epoch = 0
     wandb_run_id = None
     if resume_checkpoint:
-        classifiers, optimizers, scalers, start_epoch, wandb_run_id = load_checkpoint(
+        encoder, classifiers, optimizers, scalers, start_epoch, wandb_run_id = load_checkpoint(
             device=device,
             r_path=latest_path,
+            encoder=encoder,
             classifiers=classifiers,
             opt=optimizers,
             scalers=scalers,
@@ -342,18 +397,18 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
             wandb_run_id = os.environ.get("SLURM_JOB_ID", None)
             if wandb_run_id is not None and os.environ.get("SLURM_CLUSTER_NAME", "") != "":
                 wandb_run_id = os.environ["SLURM_CLUSTER_NAME"] + "." + wandb_run_id
-        tags = ["eval", "image_classification_frozen", "probe", f"{len(classifiers)}probe", eval_tag]
+        tags = ["eval", "image_classification_finetune", "finetune", eval_tag]
         if classifier_type != "_inconsistent":
-            tags.append(f"{classifier_type}_probe")
+            tags.append(f"{classifier_type}_finetune")
         if classifier_type_sh != "_inconsistent":
-            tags.append(f"{classifier_type_sh}_probe")
+            tags.append(f"{classifier_type_sh}_finetune")
         wandb_args = {
             "project": "xjepa",
             "name": wandb_run_name,
             "id": wandb_run_id,
             "config": dict(args_eval, pretrain_id=pretraining_info["run_id"], pretrain_epoch=pretraining_info["epoch"]),
             "dir": folder,
-            "job_type": "probe",
+            "job_type": "finetune",
             "tags": tags,
         }
         if start_epoch == 0:
@@ -378,6 +433,7 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
         all_opt_dicts = [o.state_dict() for o in optimizers]
 
         save_dict = {
+            "encoder": encoder.state_dict(),
             "classifiers": all_classifier_dicts,
             "opt": all_opt_dicts,
             "scaler": None if scalers is None else [s.state_dict() for s in scalers],
@@ -389,6 +445,9 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
         }
         if rank == 0:
             torch.save(save_dict, latest_path)
+
+    # Use DDP
+    encoder_ddp = DistributedDataParallel(encoder, static_graph=True)
 
     # TRAIN LOOP
     for epoch in range(start_epoch, num_epochs):
@@ -407,7 +466,7 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
         train_acc, total_batches = run_one_epoch(
             device=device,
             training=True,
-            encoder=encoder,
+            encoder=encoder_ddp,
             classifiers=classifiers,
             scalers=scalers,
             optimizers=optimizers,
@@ -415,16 +474,20 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
             wd_schedulers=wd_schedulers,
             data_loader=train_loader,
             use_bfloat16=use_bfloat16,
+            finetuning=True,
+            criterion=criterion,
+            mixup_fn=mixup_fn,
             epoch=epoch,
             num_epochs=num_epochs,
             use_wandb=use_wandb,
+            wandb_prefix="Finetune",
             classifiers_kwargs=classifiers_kwargs,
         )
 
         val_acc, _ = run_one_epoch(
             device=device,
             training=False,
-            encoder=encoder,
+            encoder=encoder_ddp,
             classifiers=classifiers,
             scalers=scalers,
             optimizers=optimizers,
@@ -432,10 +495,12 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
             wd_schedulers=wd_schedulers,
             data_loader=val_loader,
             use_bfloat16=use_bfloat16,
+            finetuning=False,
             epoch=epoch,
             num_epochs=num_epochs,
             use_wandb=use_wandb,
             total_batches=total_batches,
+            wandb_prefix="Finetune",
             classifiers_kwargs=classifiers_kwargs,
         )
 
@@ -472,235 +537,22 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
                 time.sleep(120)  # wait for the job to be requeued
 
 
-def run_one_epoch(
-    device,
-    training,
-    encoder,
-    classifiers,
-    scalers,
-    optimizers,
-    schedulers,
-    wd_schedulers,
-    data_loader,
-    use_bfloat16,
-    epoch=None,
-    num_epochs=None,
-    use_wandb=False,
-    total_batches=None,
-    wandb_prefix="Probe",
-    classifiers_kwargs=None,
-):
-    if use_wandb:
-        if epoch is None:
-            raise ValueError("Epoch must be provided when logging with wandb.")
-        if classifiers_kwargs is None:
-            raise ValueError("classifiers_kwargs must be provided when logging with wandb.")
-
-        import wandb
-
-        ipe = len(data_loader)
-
-    for c in classifiers:
-        c.train(mode=training)
-
-    world_size = torch.distributed.get_world_size() if torch.distributed.is_initialized() else 1
-    log_freq = 20
-    partition = "train" if training else "val"
-    criterion = torch.nn.CrossEntropyLoss()
-    top1_meters = [AverageMeter() for _ in classifiers]
-    loss_meters = [AverageMeter() for _ in classifiers]
-    time_meter = AverageMeter()
-    time_data = AverageMeter()
-    time_enc_meter = AverageMeter()
-    time_clf_meter = AverageMeter()
-    time_backward_meter = AverageMeter()
-    epoch_samples_seen = 0
-
-    # Initialize batch timer
-    t_start_epoch = t_end_batch = time.time()
-
-    for itr, data in enumerate(data_loader):
-
-        if itr == 0:
-            logger.info(f"imgs input shape...........: {data[0].shape}")
-            logger.info(f"targets shape..............: {data[1].shape}")
-
-        # Measure time taken to load the batch
-        etime_data = time.time() - t_end_batch
-        time_data.update(etime_data)
-
-        if training:
-            [s.step() for s in schedulers]
-            [wds.step() for wds in wd_schedulers]
-
-        with torch.amp.autocast("cuda", dtype=torch.float16, enabled=use_bfloat16):
-            imgs, labels = data[0].to(device), data[1].to(device)
-            with torch.no_grad():
-                start = torch.cuda.Event(enable_timing=True)
-                encoder_end = torch.cuda.Event(enable_timing=True)
-                classifier_end = torch.cuda.Event(enable_timing=True)
-                start.record()
-                outputs = encoder(imgs, remove_reg_tokens=False)
-                encoder_end.record()
-                torch.cuda.synchronize()
-                if itr == 0:
-                    logger.info(f"encoder output shape.......: {outputs.shape}")
-            with nullcontext() if training else torch.no_grad():
-                outputs = [c(outputs) for c in classifiers]
-                if itr == 0:
-                    logger.info(f"classifiers[0] output shape.: {outputs[0].shape}")
-
-        losses = [criterion(o, labels) for o in outputs]
-        top1_accs = [100.0 * o.max(dim=1).indices.eq(labels).sum() / len(imgs) for o in outputs]
-        top1_accs = [float(AllReduce.apply(t)) for t in top1_accs]
-        for t1m, t1a in zip(top1_meters, top1_accs):
-            t1m.update(t1a)
-        for lm, lv in zip(loss_meters, losses):
-            lm.update(float(lv))
-
-        classifier_end.record()
-        torch.cuda.synchronize()
-        etime_enc = start.elapsed_time(encoder_end)
-        etime_clf = encoder_end.elapsed_time(classifier_end)
-
-        if training:
-            backward_end = torch.cuda.Event(enable_timing=True)
-            if use_bfloat16:
-                [s.scale(l).backward() for s, l in zip(scalers, losses)]
-                [s.step(o) for s, o in zip(scalers, optimizers)]
-                [s.update() for s in scalers]
-            else:
-                [loss.backward() for loss in losses]
-                [o.step() for o in optimizers]
-            [o.zero_grad() for o in optimizers]
-            backward_end.record()
-            torch.cuda.synchronize()
-            time_backward_meter.update(encoder_end.elapsed_time(backward_end))
-            etime = start.elapsed_time(backward_end)
-        else:
-            etime = start.elapsed_time(classifier_end)
-
-        time_meter.update(etime)
-        time_enc_meter.update(etime_enc)
-        time_clf_meter.update(etime_clf)
-        epoch_samples_seen += len(imgs) * world_size
-
-        # -- Logging
-        if (itr % log_freq == 0) or itr == len(data_loader) - 1:
-            _agg_top1 = np.array([t1m.avg for t1m in top1_meters])
-            _agg_loss = np.array([lm.avg for lm in loss_meters])
-            logger.info(
-                "["
-                + (f"{epoch + 1}/{num_epochs}, " if epoch is not None else "")
-                + f"{itr + 1:5d}/{len(data_loader):5d}]"
-                + f" top1: {_agg_top1.max():7.3f} [{_agg_top1.mean():7.3f}, {_agg_top1.min():7.3f}]"
-                + f" loss: {_agg_loss.min():.3f} [{_agg_loss.mean():.3f}, {_agg_loss.max():.3f}]"
-                + f" [mem: {torch.cuda.max_memory_allocated() / 1024.**2:.2e} MB]"
-                + f" [lr[0][0]: {optimizers[0].param_groups[0]['lr']:.2e}]"
-                + f" [wd[0][0]: {optimizers[0].param_groups[0]['weight_decay']:.2e}]"
-            )
-            if use_wandb and training:
-                # Epoch progress interpolates smoothly between epochs
-                epoch_progress = epoch + (itr + 1) / ipe
-                # Throughput is the number of samples processed per second
-                batch_size_all = len(imgs) * world_size
-                throughput = batch_size_all / (time.time() - t_end_batch)
-                total_batches = epoch * ipe + itr + 1
-                n_samples_seen = epoch * ipe * batch_size_all + epoch_samples_seen
-                # Record the stats
-                log_dict = {
-                    f"{wandb_prefix}/stepwise/{partition}/epoch": epoch,
-                    f"{wandb_prefix}/stepwise/{partition}/epoch_progress": epoch_progress,
-                    f"{wandb_prefix}/stepwise/{partition}/n_samples_seen": n_samples_seen,
-                    f"{wandb_prefix}/stepwise/{partition}/throughput": throughput,
-                    f"{wandb_prefix}/stepwise/{partition}/duration/dataloader": etime_data,
-                    f"{wandb_prefix}/stepwise/{partition}/duration/model": etime / 1000,
-                    f"{wandb_prefix}/stepwise/{partition}/duration/encoder": etime_enc / 1000,
-                    f"{wandb_prefix}/stepwise/{partition}/duration/classifier": etime_clf / 1000,
-                    f"{wandb_prefix}/stepwise/{partition}/duration/backward": time_backward_meter.val / 1000,
-                    f"{wandb_prefix}/stepwise/{partition}/duration/overall": time.time() - t_end_batch,
-                }
-                for ckwargs, t1m, lm, opt in zip(classifiers_kwargs, top1_meters, loss_meters, optimizers):
-                    lr = opt.param_groups[0]["lr"]
-                    wd = opt.param_groups[0]["weight_decay"]
-                    log_dict[f"{wandb_prefix}/stepwise/{partition}/{ckwargs['classifier_code']}/lr"] = lr
-                    log_dict[f"{wandb_prefix}/stepwise/{partition}/{ckwargs['classifier_code']}/wd"] = wd
-                    log_dict[f"{wandb_prefix}/stepwise/{partition}/{ckwargs['classifier_code']}/loss"] = lm.val
-                    log_dict[f"{wandb_prefix}/stepwise/{partition}/{ckwargs['classifier_code']}/top1"] = t1m.val
-                # Send to wandb
-                wandb.log(log_dict, step=total_batches)
-
-        # Record the time when we finished this batch
-        t_end_batch = time.time()
-
-    if use_wandb:
-        # Throughput is the number of samples processed per second
-        batch_size_all = len(imgs) * world_size
-        throughput = epoch_samples_seen / (time.time() - t_start_epoch)
-        if training:
-            total_batches = epoch * ipe + itr + 1
-            n_samples_seen = epoch * ipe * batch_size_all + epoch_samples_seen
-        # Record the stats
-        log_dict = {
-            f"{wandb_prefix}/epochwise/epoch": epoch,
-            f"{wandb_prefix}/epochwise/{partition}/throughput": throughput,
-            f"{wandb_prefix}/epochwise/{partition}/duration/dataloader": time_data.sum,
-            f"{wandb_prefix}/epochwise/{partition}/duration/model": time_meter.sum / 1000,
-            f"{wandb_prefix}/epochwise/{partition}/duration/encoder": time_enc_meter.sum / 1000,
-            f"{wandb_prefix}/epochwise/{partition}/duration/classifier": time_clf_meter.sum / 1000,
-            f"{wandb_prefix}/epochwise/{partition}/duration/overall": time.time() - t_start_epoch,
-        }
-        top1_by_type = {}
-        name_top1_by_type = {}
-        loss_by_type = {}
-        name_loss_by_type = {}
-        for ckwargs, t1m, lm in zip(classifiers_kwargs, top1_meters, loss_meters):
-            log_dict[f"{wandb_prefix}/epochwise/{partition}/{ckwargs['classifier_code']}/top1"] = t1m.avg
-            log_dict[f"{wandb_prefix}/epochwise/{partition}/{ckwargs['classifier_code']}/loss"] = lm.avg
-            clf_type = ckwargs["classifier_type"]
-            if clf_type not in top1_by_type:
-                top1_by_type[clf_type] = t1m.avg
-                name_top1_by_type[clf_type] = ckwargs["classifier_code"]
-                loss_by_type[clf_type] = lm.avg
-                name_loss_by_type[clf_type] = ckwargs["classifier_code"]
-            else:
-                if t1m.avg > top1_by_type[clf_type]:
-                    top1_by_type[clf_type] = t1m.avg
-                    name_top1_by_type[clf_type] = ckwargs["classifier_code"]
-                if lm.avg < loss_by_type[clf_type]:
-                    loss_by_type[clf_type] = lm.avg
-                    name_loss_by_type[clf_type] = ckwargs["classifier_code"]
-        for clf_type, top1 in top1_by_type.items():
-            log_dict[f"{wandb_prefix}/epochwise/{partition}/best_{clf_type}/top1"] = top1
-            log_dict[f"{wandb_prefix}/epochwise/{partition}/best_{clf_type}/top1_name"] = name_top1_by_type[clf_type]
-        for clf_type, loss in loss_by_type.items():
-            log_dict[f"{wandb_prefix}/epochwise/{partition}/best_{clf_type}/loss"] = loss
-            log_dict[f"{wandb_prefix}/epochwise/{partition}/best_{clf_type}/loss_name"] = name_loss_by_type[clf_type]
-        if training:
-            log_dict[f"{wandb_prefix}/stepwise/{partition}/epoch"] = epoch
-            log_dict[f"{wandb_prefix}/stepwise/{partition}/epoch_progress"] = epoch + 1
-            log_dict[f"{wandb_prefix}/stepwise/{partition}/n_samples_seen"] = n_samples_seen
-            log_dict[f"{wandb_prefix}/epochwise/{partition}/n_samples_seen"] = n_samples_seen
-            log_dict[f"{wandb_prefix}/epochwise/{partition}/duration/backward"] = time_backward_meter.sum / 1000
-        # Send to wandb
-        wandb.log(log_dict, step=total_batches)
-
-    _agg_top1 = np.array([t1m.avg for t1m in top1_meters])
-    return _agg_top1.max(), total_batches
-
-
-def load_checkpoint(device, r_path, classifiers, opt, scalers, val_only=False):
+def load_checkpoint(device, r_path, encoder, classifiers, opt, scalers, val_only=False):
     checkpoint = torch.load(r_path, map_location=torch.device("cpu"))
     logger.info(f"read-path: {r_path}")
+    epoch = checkpoint["epoch"]
 
     # -- loading encoder
+    msg = encoder.load_state_dict(checkpoint["encoder"])
+    logger.info(f"loaded pretrained encoder from epoch {epoch} with msg: {msg}")
+
+    # -- loading classifier(s)
     msg = [c.load_state_dict(pd, strict=True) for c, pd in zip(classifiers, checkpoint["classifiers"])]
 
     if val_only:
-        logger.info(f"loaded pretrained classifier from epoch with msg: {msg}")
-        return classifiers, opt, scalers, 0
+        logger.info(f"loaded pretrained classifier from epoch {epoch} with msg: {msg}")
+        return encoder, classifiers, opt, scalers, 0
 
-    epoch = checkpoint["epoch"]
     run_id = checkpoint.get("run_id", None)
     logger.info(f"loaded pretrained classifier from epoch {epoch} with msg: {msg}")
 
@@ -711,188 +563,68 @@ def load_checkpoint(device, r_path, classifiers, opt, scalers, val_only=False):
         [s.load_state_dict(c) for s, c in zip(scalers, checkpoint["scaler"])]
     logger.info(f"loaded optimizers from epoch {epoch}")
 
-    return classifiers, opt, scalers, epoch, run_id
-
-
-def make_dataloader(
-    dataset_name,
-    root_path,
-    image_folder,
-    batch_size,
-    world_size,
-    rank,
-    num_workers=8,
-    resolution=224,
-    crop_scale=(0.08, 1.0),
-    auto_augment="original",
-    interpolation="bicubic",
-    re_prob=0.25,
-    training=False,
-    subset_file=None,
-    normalization=None,
-    use_multi_epochs_loader=False,
-):
-    if normalization is None:
-        normalization = DEFAULT_NORMALIZATION
-
-    if training:
-        logger.info("implementing auto-augment strategy")
-        transform = timm_make_transforms(
-            input_size=resolution,
-            is_training=training,
-            scale=crop_scale,
-            auto_augment=auto_augment,
-            interpolation=interpolation,
-            re_prob=re_prob,
-            re_mode="pixel",
-            re_count=1,
-            mean=normalization[0],
-            std=normalization[1],
-        )
-    else:
-        transform = transforms.Compose(
-            [
-                transforms.Resize(size=int(np.round(resolution * 256 / 224))),
-                transforms.CenterCrop(size=resolution),
-                transforms.ToTensor(),
-                transforms.Normalize(normalization[0], normalization[1]),
-            ]
-        )
-
-    _, data_loader, sampler = make_imagenet1k(
-        transform=transform,
-        batch_size=batch_size,
-        num_workers=num_workers,
-        world_size=world_size,
-        rank=rank,
-        root_path=root_path,
-        image_folder=image_folder,
-        training=training,
-        copy_data=False,
-        drop_last=None,
-        subset_file=subset_file,
-        use_multi_epochs_loader=use_multi_epochs_loader,
-    )
-    return data_loader
-
-
-def init_model(
-    device,
-    pretrained,
-    model_name,
-    patch_size=16,
-    crop_size=224,
-    cls_tokens=0,
-    reg_tokens=0,
-    # Video specific parameters
-    frames_per_clip=1,
-    tubelet_size=2,
-    use_sdpa=True,
-    use_SiLU=False,
-    tight_SiLU=True,
-    uniform_power=False,
-    checkpoint_key="target_encoder",
-):
-    encoder_args = {
-        "model_name": model_name,
-        "img_size": crop_size,
-        "patch_size": patch_size,
-        "cls_tokens": cls_tokens,
-        "reg_tokens": reg_tokens,
-        "use_sdpa": use_sdpa,
-        # "num_frames": frames_per_clip,
-        # "tubelet_size": tubelet_size,
-        # "uniform_power": uniform_power,
-        # "use_SiLU": use_SiLU,
-        # "tight_SiLU": tight_SiLU,
-    }
-    encoder, pretraining_info = load_pretrained(
-        pretrained=pretrained, encoder_args=encoder_args, checkpoint_key=checkpoint_key
-    )
-
-    if frames_per_clip > 1:
-
-        def forward_prehook(module, input):
-            input = input[0]  # [B, C, H, W]
-            input = input.unsqueeze(2).repeat(1, 1, frames_per_clip, 1, 1)
-            return input
-
-        encoder.register_forward_pre_hook(forward_prehook)
-
-    encoder.to(device)
-    return encoder, pretraining_info
-
-
-def init_opt(classifiers, iterations_per_epoch, opt_kwargs, num_epochs, use_bfloat16=False):
-    optimizers, schedulers, wd_schedulers, scalers = [], [], [], []
-    for c, kwargs in zip(classifiers, opt_kwargs):
-        param_groups = [
-            {
-                "params": (p for n, p in c.named_parameters()),
-                "mc_warmup_steps": int(kwargs.get("warmup") * iterations_per_epoch),
-                "mc_lr_start": kwargs.get("lr_start"),
-                "mc_lr_ref": kwargs.get("lr_ref"),
-                "mc_lr_final": kwargs.get("lr_final"),
-                "mc_wd_ref": kwargs.get("wd_ref"),
-                "mc_wd_final": kwargs.get("wd_final"),
-            }
-        ]
-        ipe_scale = kwargs.get("ipe_scale", 1.0)
-        logger.info("Using AdamW")
-        optimizers.append(torch.optim.AdamW(param_groups))
-        schedulers.append(
-            WarmupCosineLRSchedule(optimizers[-1], T_max=int(ipe_scale * num_epochs * iterations_per_epoch))
-        )
-        wd_schedulers.append(CosineWDSchedule(optimizers[-1], T_max=int(ipe_scale * num_epochs * iterations_per_epoch)))
-        scalers.append(torch.amp.GradScaler("cuda") if use_bfloat16 else None)
-    return optimizers, scalers, schedulers, wd_schedulers
+    return encoder, classifiers, opt, scalers, epoch, run_id
 
 
 class WarmupCosineLRSchedule(object):
 
-    def __init__(self, optimizer, T_max, last_epoch=-1):
+    def __init__(self, optimizer, T_max, warmup_steps, lr_start, lr_ref, lr_final, last_epoch=-1):
         self.optimizer = optimizer
         self.T_max = T_max
+        self.warmup_steps = warmup_steps
+        self.lr_start = lr_start
+        self.lr_ref = lr_ref
+        self.lr_final = lr_final
         self._step = 0.0
 
     def step(self):
         self._step += 1
+
+        T_max = self.T_max - self.warmup_steps
+        if self._step < self.warmup_steps:
+            progress = float(self._step) / float(max(1, self.warmup_steps))
+            new_lr = self.lr_start + progress * (self.lr_ref - self.lr_start)
+        else:
+            # -- progress after warmup
+            progress = float(self._step - self.warmup_steps) / float(max(1, T_max))
+            new_lr = max(
+                self.lr_final,
+                self.lr_final + (self.lr_ref - self.lr_final) * 0.5 * (1.0 + math.cos(math.pi * progress)),
+            )
+
         for group in self.optimizer.param_groups:
-            lr_ref = group.get("mc_lr_ref")
-            lr_final = group.get("mc_lr_final")
-            lr_start = group.get("mc_lr_start")
-            warmup_steps = group.get("mc_warmup_steps")
-            T_max = self.T_max - warmup_steps
-            if self._step < warmup_steps:
-                progress = float(self._step) / float(max(1, warmup_steps))
-                new_lr = lr_start + progress * (lr_ref - lr_start)
-            else:
-                # -- progress after warmup
-                progress = float(self._step - warmup_steps) / float(max(1, T_max))
-                new_lr = max(
-                    lr_final,
-                    lr_final + (lr_ref - lr_final) * 0.5 * (1.0 + math.cos(math.pi * progress)),
-                )
-            group["lr"] = new_lr
+            lr_scale = group["lr_scale"]
+            group["lr"] = new_lr * lr_scale
+
+        return new_lr
 
 
 class CosineWDSchedule(object):
 
-    def __init__(self, optimizer, T_max):
+    def __init__(self, optimizer, T_max, wd_ref, wd_final):
         self.optimizer = optimizer
         self.T_max = T_max
+        self.wd_ref = wd_ref
+        self.wd_final = wd_final
         self._step = 0.0
 
     def step(self):
         self._step += 1
         progress = self._step / self.T_max
 
+        wd_ref = self.wd_ref
+        wd_final = self.wd_final
+
+        new_wd = wd_final + (wd_ref - wd_final) * 0.5 * (1.0 + math.cos(math.pi * progress))
+        if wd_final <= wd_ref:
+            new_wd = max(wd_final, new_wd)
+        else:
+            new_wd = min(wd_final, new_wd)
+
         for group in self.optimizer.param_groups:
-            wd_ref = group.get("mc_wd_ref")
-            wd_final = group.get("mc_wd_final")
-            new_wd = wd_final + (wd_ref - wd_final) * 0.5 * (1.0 + math.cos(math.pi * progress))
-            if wd_final <= wd_ref:
-                new_wd = max(wd_final, new_wd)
-            else:
-                new_wd = min(wd_final, new_wd)
+            if group.get("WD_exclude", False):
+                group["weight_decay"] = 0.0
+                continue
             group["weight_decay"] = new_wd
+
+        return new_wd
