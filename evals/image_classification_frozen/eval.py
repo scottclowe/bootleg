@@ -612,7 +612,8 @@ def run_one_epoch(
                 + f" top1: {_agg_top1.max():7.3f} [{_agg_top1.mean():7.3f}, {_agg_top1.min():7.3f}]"
                 + f" loss: {_agg_loss.min():.3f} [{_agg_loss.mean():.3f}, {_agg_loss.max():.3f}]"
                 + f" [mem: {torch.cuda.max_memory_allocated() / 1024.**2:.2e} MB]"
-                + f" [lr[0][0]: {optimizers[0].param_groups[0]['lr']:.2e}]"
+                + f" [lr[0][0]: {optimizers[0].param_groups[0]['lr']:.2e}"
+                + f" lr[0][-1]: {optimizers[0].param_groups[-1]['lr']:.2e}]"
                 + f" [wd[0][0]: {optimizers[0].param_groups[0]['weight_decay']:.2e}]"
             )
             if use_wandb and training:
@@ -637,7 +638,7 @@ def run_one_epoch(
                     f"{wandb_prefix}/stepwise/{partition}/duration/overall": time.time() - t_end_batch,
                 }
                 for ckwargs, t1m, lm, opt in zip(classifiers_kwargs, top1_meters, loss_meters, optimizers):
-                    lr = opt.param_groups[0]["lr"]
+                    lr = max(pg["lr"] for pg in opt.param_groups)
                     wd = opt.param_groups[0]["weight_decay"]
                     log_dict[f"{wandb_prefix}/stepwise/{partition}/{ckwargs['classifier_code']}/lr"] = lr
                     log_dict[f"{wandb_prefix}/stepwise/{partition}/{ckwargs['classifier_code']}/wd"] = wd
