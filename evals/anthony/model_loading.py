@@ -1,8 +1,9 @@
-import timm
-from mae_vit import vit_base_patch16
 import torch
-from einops import rearrange
 import torch.nn.functional as F
+from einops import rearrange
+
+from .mae_vit import vit_base_patch16
+
 
 def resample_abs_pos_embed(
     posemb,
@@ -18,12 +19,11 @@ def resample_abs_pos_embed(
 
     # do the interpolation
     posemb = rearrange(posemb, "b (h w) c -> b c h w", h=old_size[0], w=old_size[1])
-    posemb = F.interpolate(
-        posemb, size=new_size, mode=interpolation, antialias=antialias
-    )
+    posemb = F.interpolate(posemb, size=new_size, mode=interpolation, antialias=antialias)
     posemb = rearrange(posemb, "b c h w -> b (h w) c")
 
     return posemb
+
 
 def get_encoder(model_name):
     if model_name == "crossmae":
@@ -31,23 +31,19 @@ def get_encoder(model_name):
         weights = torch.load(
             "~/scott_weights/imagenet-mae-cross-vitb-pretrain-wfm-mr0.75-kmr0.75-dd12-ep800-ui.pth",
             weights_only=False,
-            map_location="cpu"
-        )['model']
+            map_location="cpu",
+        )["model"]
         cls_pos_embed = weights["pos_embed"][:, :1, :]
         weights["pos_embed"] = resample_abs_pos_embed(
             posemb=weights["pos_embed"][:, 1:, :],
             new_size=(32, 32),
             old_size=(14, 14),
         )  # weights of interpolated pos embeddings
-        weights["pos_embed"] = torch.cat([
-            cls_pos_embed,
-            weights["pos_embed"]
-        ], dim=1)
+        weights["pos_embed"] = torch.cat([cls_pos_embed, weights["pos_embed"]], dim=1)
         encoder.load_state_dict(weights, strict=False)
         num_prefix = 1  # only use a CLS token
     else:
         print(f"model name: {model_name} not implemented")
         exit()
-
 
     return encoder, num_prefix

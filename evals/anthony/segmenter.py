@@ -1,11 +1,8 @@
-import math
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from einops import rearrange
-
-from timm.models.layers import DropPath
-from timm.models.layers import trunc_normal_
+from timm.models.layers import DropPath, trunc_normal_
 
 
 def init_weights(m):
@@ -23,7 +20,7 @@ class Attention(nn.Module):
         super().__init__()
         self.heads = heads
         head_dim = dim // heads
-        self.scale = head_dim ** -0.5
+        self.scale = head_dim**-0.5
         self.attn = None
 
         self.qkv = nn.Linear(dim, dim * 3)
@@ -37,11 +34,7 @@ class Attention(nn.Module):
 
     def forward(self, x, mask=None):
         B, N, C = x.shape
-        qkv = (
-            self.qkv(x)
-            .reshape(B, N, 3, self.heads, C // self.heads)
-            .permute(2, 0, 3, 1, 4)
-        )
+        qkv = self.qkv(x).reshape(B, N, 3, self.heads, C // self.heads).permute(2, 0, 3, 1, 4)
         q, k, v = (
             qkv[0],
             qkv[1],
@@ -120,12 +113,10 @@ class MaskTransformer(nn.Module):
         self.n_cls = n_cls
         self.d_model = d_model
         self.d_ff = d_ff
-        self.scale = d_model ** -0.5
+        self.scale = d_model**-0.5
 
         dpr = [x.item() for x in torch.linspace(0, drop_path_rate, n_layers)]
-        self.blocks = nn.ModuleList(
-            [Block(d_model, n_heads, d_ff, dropout, dpr[i]) for i in range(n_layers)]
-        )
+        self.blocks = nn.ModuleList([Block(d_model, n_heads, d_ff, dropout, dpr[i]) for i in range(n_layers)])
 
         self.cls_emb = nn.Parameter(torch.randn(1, n_cls, d_model))
         self.proj_dec = nn.Linear(d_encoder, d_model)
@@ -212,7 +203,7 @@ class Segmenter(nn.Module):
             n_layers=4,
             n_heads=encoder.num_heads,
             d_model=encoder.embed_dim,
-            d_ff=int(4*encoder.embed_dim),
+            d_ff=int(4 * encoder.embed_dim),
             drop_path_rate=0.1,
             dropout=0.1,
         )
@@ -220,7 +211,7 @@ class Segmenter(nn.Module):
     @torch.jit.ignore
     def no_weight_decay(self):
         def append_prefix_no_weight_decay(prefix, module):
-            return set(map(lambda x: prefix + x, module.no_weight_decay()))
+            return {prefix + x for x in module.no_weight_decay()}
 
         nwd_params = append_prefix_no_weight_decay("encoder.", self.encoder).union(
             append_prefix_no_weight_decay("decoder.", self.decoder)

@@ -1,25 +1,22 @@
+import math
+
+import numpy as np
+import timm.optim
 import torch
 from torch.nn import CrossEntropyLoss
-import math
-import os
-import timm.optim
-import torch.nn.functional as F
-from einops import rearrange
-import numpy as np
 
-# custom
-from model_loading import get_encoder
-from segmenter import Segmenter
+from .model_loading import get_encoder
+from .segmenter import Segmenter
 
 
 class IoUMetric:
-    def __init__(self,num_class):
+    def __init__(self, num_class):
         self.num_class = num_class
         self.total_correct = 0
         self.total_label = 0
         self.total_inter = 0
         self.total_union = 0
-    
+
     def batch_pix_accuracy(self, predict, target, labeled):
         pixel_labeled = labeled.sum()
         pixel_correct = ((predict == target) * labeled).sum()
@@ -50,12 +47,8 @@ class IoUMetric:
         pixAcc = 1.0 * self.total_correct / (np.spacing(1) + self.total_label)
         IoU = 1.0 * self.total_inter / (np.spacing(1) + self.total_union)
         mIoU = IoU.mean()
-        return {
-            "Pixel_Accuracy": pixAcc,
-            "Mean_IoU": mIoU,
-            "Class_IoU": dict(zip(range(self.num_class), IoU))
-            }
-   
+        return {"Pixel_Accuracy": pixAcc, "Mean_IoU": mIoU, "Class_IoU": dict(zip(range(self.num_class), IoU))}
+
 
 def train_model(data_queue, gpu_id, gpu_config, total_epochs, lr):
     model_name = gpu_config["model_name"]
@@ -74,14 +67,13 @@ def train_model(data_queue, gpu_id, gpu_config, total_epochs, lr):
     }
 
     print(f"Total steps: {total_steps}, Warmup steps: {warmup_steps}")
-    print(f'GPU: {gpu_id}')
+    print(f"GPU: {gpu_id}")
 
     # initialize
     train_logging = {"losses": []}
     val_logging = {"predictions": [], "labels": [], "losses": []}
     iou_metric = IoUMetric(150)
     step_counter = 0
-    best_accuracy = 0
     ce_loss = CrossEntropyLoss(ignore_index=-1)
     mini_batch_size = 8
 
@@ -98,7 +90,7 @@ def train_model(data_queue, gpu_id, gpu_config, total_epochs, lr):
             batch_labels = batch_labels.to(gpu_id)
             gradient_accumulation = int(batch_images.shape[0] / mini_batch_size)
 
-            ### LOOP OVER ALL MINI BATCHES IN BATCH
+            # LOOP OVER ALL MINI BATCHES IN BATCH
             for mini_batch_idx in range(gradient_accumulation):
                 start_idx = int(mini_batch_idx * mini_batch_size)
                 end_idx = int(mini_batch_idx * mini_batch_size + mini_batch_size)
@@ -179,9 +171,7 @@ def adjust_learning_rate(step, sched_config):
     if step < sched_config["warmup_steps"]:
         lr = sched_config["max_lr"] * step / sched_config["warmup_steps"]
     else:
-        lr = sched_config["min_lr"] + (
-            sched_config["max_lr"] - sched_config["min_lr"]
-        ) * 0.5 * (
+        lr = sched_config["min_lr"] + (sched_config["max_lr"] - sched_config["min_lr"]) * 0.5 * (
             1.0
             + math.cos(
                 math.pi

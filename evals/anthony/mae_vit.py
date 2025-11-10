@@ -11,32 +11,29 @@
 
 from functools import partial
 
+import timm
+import timm.models.vision_transformer
 import torch
 import torch.nn as nn
 
-import timm
-import timm.models.vision_transformer
 
 class VisionTransformer(timm.models.vision_transformer.VisionTransformer):
-    """ Vision Transformer with support for global average pooling
-    """
+    """Vision Transformer with support for global average pooling"""
+
     def __init__(self, global_pool=False, **kwargs):
         global_pool = "avg" if global_pool else "token"
-        super(VisionTransformer, self).__init__(
-            global_pool=global_pool,
-            **kwargs
-        )
+        super(VisionTransformer, self).__init__(global_pool=global_pool, **kwargs)
 
         if global_pool == "avg":
-            norm_layer = kwargs['norm_layer']
-            embed_dim = kwargs['embed_dim']
+            norm_layer = kwargs["norm_layer"]
+            embed_dim = kwargs["embed_dim"]
             self.fc_norm = norm_layer(embed_dim)
 
             self.norm = nn.Identity()  # remove the original norm
 
-        self.num_heads = kwargs.get('num_heads', self.blocks[0].attn.num_heads)
+        self.num_heads = kwargs.get("num_heads", self.blocks[0].attn.num_heads)
 
-    def forward_features(self, x):             
+    def forward_features(self, x):
         B = x.shape[0]
         x = self.patch_embed(x)
 
@@ -53,13 +50,27 @@ class VisionTransformer(timm.models.vision_transformer.VisionTransformer):
 
 def vit_small_patch16(**kwargs):
     model = VisionTransformer(
-        patch_size=16, embed_dim=384, depth=12, num_heads=6, mlp_ratio=4, qkv_bias=True,
-        norm_layer=partial(nn.LayerNorm, eps=1e-6), **kwargs)
+        patch_size=16,
+        embed_dim=384,
+        depth=12,
+        num_heads=6,
+        mlp_ratio=4,
+        qkv_bias=True,
+        norm_layer=partial(nn.LayerNorm, eps=1e-6),
+        **kwargs,
+    )
     return model
 
 
 def vit_base_patch16(**kwargs):
     model = VisionTransformer(
-        patch_size=16, embed_dim=768, depth=12, num_heads=12, mlp_ratio=4, qkv_bias=True,
-        norm_layer=partial(nn.LayerNorm, eps=1e-6), **kwargs)
+        patch_size=16,
+        embed_dim=768,
+        depth=12,
+        num_heads=12,
+        mlp_ratio=4,
+        qkv_bias=True,
+        norm_layer=partial(nn.LayerNorm, eps=1e-6),
+        **kwargs,
+    )
     return model
