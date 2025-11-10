@@ -32,8 +32,8 @@ import torchvision.transforms as transforms
 from timm.data import create_transform as timm_make_transforms
 from torch.nn.parallel import DistributedDataParallel
 
-import src.models.vision_transformer as vit
 from src.datasets.imagenet1k import make_imagenet1k
+from src.helper import load_pretrained
 from src.models.classifiers import make_classifier_head
 from src.utils.distributed import AllReduce, init_distributed
 from src.utils.logging import AverageMeter, CSVLogger
@@ -712,59 +712,6 @@ def load_checkpoint(device, r_path, classifiers, opt, scalers, val_only=False):
     logger.info(f"loaded optimizers from epoch {epoch}")
 
     return classifiers, opt, scalers, epoch, run_id
-
-
-def load_pretrained(pretrained, encoder=None, encoder_args=None, checkpoint_key="target_encoder"):
-    logger.info(f"Loading pretrained model from {pretrained}")
-    checkpoint = torch.load(pretrained, map_location="cpu")
-    pretrained_dict = checkpoint[checkpoint_key]
-
-    if encoder is None:
-        if encoder_args is None and "config" not in checkpoint:
-            raise ValueError("Encoder arguments must be provided if 'config' is not in the pretrained dictionary.")
-        if encoder_args is None:
-            encoder_args = {}
-        auto_encoder_args = {}
-        if "config" in checkpoint:
-            auto_encoder_args["model_name"] = checkpoint["config"]["meta"]["model_name"]
-            auto_encoder_args["img_size"] = checkpoint["config"]["data"]["crop_size"]
-            auto_encoder_args["patch_size"] = checkpoint["config"]["mask"]["patch_size"]
-            auto_encoder_args["cls_tokens"] = checkpoint["config"]["meta"].get("cls_tokens", 0)
-            auto_encoder_args["reg_tokens"] = checkpoint["config"]["meta"].get("reg_tokens", 0)
-            auto_encoder_args["use_rope"] = checkpoint["config"]["meta"].get("use_rope", False)
-            auto_encoder_args["use_layer_scale"] = checkpoint["config"]["meta"].get("use_layer_scale", False)
-            auto_encoder_args["use_sdpa"] = checkpoint["config"]["meta"].get("use_sdpa", True)
-            for k in auto_encoder_args:
-                if k not in encoder_args or encoder_args[k] is None:
-                    encoder_args[k] = auto_encoder_args[k]
-                elif k not in {"img_size", "use_sdpa"}:
-                    if encoder_args[k] != auto_encoder_args[k]:
-                        raise ValueError(
-                            f"Conflicting encoder architecture key found: '{k}'"
-                            f" {encoder_args[k]} (ours) vs {auto_encoder_args[k]} (checkpoint)"
-                        )
-        model_name = encoder_args.pop("model_name")
-        encoder = vit.__dict__[model_name](**encoder_args)
-
-    pretrained_dict = {k.replace("module.", ""): v for k, v in pretrained_dict.items()}
-    pretrained_dict = {k.replace("backbone.", ""): v for k, v in pretrained_dict.items()}
-    for k, v in encoder.state_dict().items():
-        if k not in pretrained_dict:
-            logger.info(f'key "{k}" could not be found in loaded state dict')
-        elif pretrained_dict[k].shape != v.shape:
-            logger.info(f'key "{k}" is of different shape in model and loaded state dict')
-            pretrained_dict[k] = v
-    msg = encoder.load_state_dict(pretrained_dict, strict=True)
-    print(encoder)
-    logger.info(f"loaded pretrained model with msg: {msg}")
-    logger.info(f'loaded pretrained encoder from epoch: {checkpoint["epoch"]}\n path: {pretrained}')
-    pretraining_info = {
-        "epoch": checkpoint["epoch"],
-        "config": checkpoint.get("config", None),
-        "run_id": checkpoint.get("run_id", None),
-    }
-    del checkpoint
-    return encoder, pretraining_info
 
 
 def make_dataloader(
