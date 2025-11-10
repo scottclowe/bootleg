@@ -86,6 +86,9 @@ def make_classifier_head(classifier_type, ckwargs, encoder, num_cls_tokens=None,
         if ckwargs["batchnorm_after_average"]:
             layers.insert(1, torch.nn.BatchNorm1d(encoder.embed_dim, affine=False))
             classifier_type_sh = "ABLinP"
+        if ckwargs.get("layernorm_after_average", False):
+            layers.insert(1, torch.nn.LayerNorm(encoder.embed_dim, elementwise_affine=False))
+            classifier_type_sh = classifier_type_sh[0] + "N" + classifier_type_sh[1:]
         if ckwargs["batchnorm_before_average"]:
             layers.insert(0, TransformerBatchNorm(encoder.embed_dim, affine=False))
             classifier_type_sh = "B" + classifier_type_sh
