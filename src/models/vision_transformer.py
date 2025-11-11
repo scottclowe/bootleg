@@ -71,7 +71,7 @@ class VisionTransformerPredictor(nn.Module):
         learnable_pos_emb=False,
         use_layer_scale=False,
         layer_scale_init_values=1e-5,
-        use_sdpa=False,
+        use_sdpa=True,
     ):
         super().__init__()
         self.embed_dim = embed_dim
@@ -334,7 +334,7 @@ class VisionTransformerPredictorCrossAttention(nn.Module):
         learnable_pos_emb=False,
         use_layer_scale=False,
         layer_scale_init_values=1e-5,
-        use_sdpa=False,
+        use_sdpa=True,
         self_attn="none",
         weight_fm=0,  # Number of encoder feature maps to use
     ):
@@ -627,7 +627,7 @@ class VisionTransformer(nn.Module):
         learnable_pos_emb=False,
         use_layer_scale=False,
         layer_scale_init_values=1e-5,
-        use_sdpa=False,
+        use_sdpa=True,
     ):
         super().__init__()
         self.num_features = self.embed_dim = embed_dim

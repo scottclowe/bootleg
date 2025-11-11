@@ -140,7 +140,7 @@ def init_model(
     zero_init_mask_tokens=False,
     use_rope=False,
     learnable_pos_emb=False,
-    use_sdpa=False,
+    use_sdpa=True,
     use_layer_scale=False,
     layer_scale_init_values=1e-5,
 ):
