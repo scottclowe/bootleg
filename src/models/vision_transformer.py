@@ -866,6 +866,9 @@ class VisionTransformer(nn.Module):
 
         return x
 
+    def forward_features(self, *args, remove_cls_tokens=False, remove_reg_tokens=False, **kwargs):
+        return self.forward(*args, remove_cls_tokens=remove_cls_tokens, remove_reg_tokens=remove_reg_tokens, **kwargs)
+
     def forward_targets(self, imgs, masks=None, target_names=None, remove_cls_tokens=True, remove_reg_tokens=True):
         if masks is not None and not isinstance(masks, list):
             masks = [masks]
