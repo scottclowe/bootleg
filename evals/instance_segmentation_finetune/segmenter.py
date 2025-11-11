@@ -2,7 +2,9 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from einops import rearrange
-from timm.models.layers import DropPath, trunc_normal_
+from timm.models.layers import trunc_normal_
+
+from src.models.utils.modules import Block
 
 
 def init_weights(m):
@@ -15,84 +17,6 @@ def init_weights(m):
         nn.init.constant_(m.weight, 1.0)
 
 
-class Attention(nn.Module):
-    def __init__(self, dim, heads, dropout):
-        super().__init__()
-        self.heads = heads
-        head_dim = dim // heads
-        self.scale = head_dim**-0.5
-        self.attn = None
-
-        self.qkv = nn.Linear(dim, dim * 3)
-        self.attn_drop = nn.Dropout(dropout)
-        self.proj = nn.Linear(dim, dim)
-        self.proj_drop = nn.Dropout(dropout)
-
-    @property
-    def unwrapped(self):
-        return self
-
-    def forward(self, x, mask=None):
-        B, N, C = x.shape
-        qkv = self.qkv(x).reshape(B, N, 3, self.heads, C // self.heads).permute(2, 0, 3, 1, 4)
-        q, k, v = (
-            qkv[0],
-            qkv[1],
-            qkv[2],
-        )
-
-        attn = (q @ k.transpose(-2, -1)) * self.scale
-        attn = attn.softmax(dim=-1)
-        attn = self.attn_drop(attn)
-
-        x = (attn @ v).transpose(1, 2).reshape(B, N, C)
-        x = self.proj(x)
-        x = self.proj_drop(x)
-
-        return x, attn
-
-
-class FeedForward(nn.Module):
-    def __init__(self, dim, hidden_dim, dropout, out_dim=None):
-        super().__init__()
-        self.fc1 = nn.Linear(dim, hidden_dim)
-        self.act = nn.GELU()
-        if out_dim is None:
-            out_dim = dim
-        self.fc2 = nn.Linear(hidden_dim, out_dim)
-        self.drop = nn.Dropout(dropout)
-
-    @property
-    def unwrapped(self):
-        return self
-
-    def forward(self, x):
-        x = self.fc1(x)
-        x = self.act(x)
-        x = self.drop(x)
-        x = self.fc2(x)
-        x = self.drop(x)
-        return x
-
-
-class Block(nn.Module):
-    def __init__(self, dim, heads, mlp_dim, dropout, drop_path):
-        super().__init__()
-        self.norm1 = nn.LayerNorm(dim)
-        self.norm2 = nn.LayerNorm(dim)
-        self.attn = Attention(dim, heads, dropout)
-        self.mlp = FeedForward(dim, mlp_dim, dropout)
-        self.drop_path = DropPath(drop_path) if drop_path > 0.0 else nn.Identity()
-
-    def forward(self, x, mask=None, return_attention=False):
-        y, attn = self.attn(self.norm1(x), mask)
-        if return_attention:
-            return attn
-        x = x + self.drop_path(y)
-        x = x + self.drop_path(self.mlp(self.norm2(x)))
-        return x
-
-
 class MaskTransformer(nn.Module):
     def __init__(
         self,
@@ -100,11 +24,11 @@ class MaskTransformer(nn.Module):
         patch_size,
         d_encoder,
         n_layers,
-        n_heads,
+        num_heads,
         d_model,
-        d_ff,
-        drop_path_rate,
-        dropout,
+        mlp_ratio=4.0,
+        drop_path_rate=0.0,
+        dropout=0.0,
     ):
         super().__init__()
         self.d_encoder = d_encoder
@@ -112,11 +36,16 @@ class MaskTransformer(nn.Module):
         self.n_layers = n_layers
         self.n_cls = n_cls
         self.d_model = d_model
-        self.d_ff = d_ff
+        self.mlp_ratio = mlp_ratio
         self.scale = d_model**-0.5
 
         dpr = [x.item() for x in torch.linspace(0, drop_path_rate, n_layers)]
-        self.blocks = nn.ModuleList([Block(d_model, n_heads, d_ff, dropout, dpr[i]) for i in range(n_layers)])
+        self.blocks = nn.ModuleList(
+            [
+                Block(d_model, num_heads, mlp_ratio=mlp_ratio, drop=dropout, attn_drop=dropout, drop_path=dpr[i])
+                for i in range(n_layers)
+            ]
+        )
 
         self.cls_emb = nn.Parameter(torch.randn(1, n_cls, d_model))
         self.proj_dec = nn.Linear(d_encoder, d_model)
@@ -201,9 +130,9 @@ class Segmenter(nn.Module):
             patch_size=self.patch_size,
             d_encoder=encoder.embed_dim,
             n_layers=4,
-            n_heads=encoder.num_heads,
+            num_heads=encoder.num_heads,
             d_model=encoder.embed_dim,
-            d_ff=int(4 * encoder.embed_dim),
+            mlp_ratio=4.0,
             drop_path_rate=0.1,
             dropout=0.1,
         )

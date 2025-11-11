@@ -1,0 +1,107 @@
+import random
+
+import torch
+from torch.utils.data import DataLoader, Dataset
+from torchvision.transforms import (
+    CenterCrop,
+    ColorJitter,
+    Compose,
+    Normalize,
+    PILToTensor,
+    RandomChoice,
+    RandomHorizontalFlip,
+    ToTensor,
+)
+
+from datasets import load_dataset
+
+from .augment import GaussianBlur, ResizeSmall, Solarization, gray_scale
+
+mean, std = [0.485, 0.456, 0.406], [0.229, 0.224, 0.225]
+
+
+class ADE(Dataset):
+    def __init__(self, split, img_size=518, patch_size=16):
+
+        self.dataset = load_dataset("dankyr/ade20k", split=split)
+        self.patch_size = patch_size
+        self.split = split
+        small_size = img_size
+
+        if split == "train":
+            self.transform_img = Compose(
+                [
+                    RandomChoice([gray_scale(p=1.0), Solarization(p=1.0), GaussianBlur(p=1.0)]),
+                    ColorJitter(0.3, 0.3, 0.3),
+                    ToTensor(),
+                    ResizeSmall(small_size, is_annotation=False),
+                    CenterCrop((img_size, img_size)),
+                    Normalize(mean=torch.tensor(mean), std=torch.tensor(std)),
+                ]
+            )
+        else:
+            self.transform_img = Compose(
+                [
+                    ToTensor(),
+                    ResizeSmall(small_size, is_annotation=False),
+                    CenterCrop((img_size, img_size)),
+                    Normalize(mean=torch.tensor(mean), std=torch.tensor(std)),
+                ]
+            )
+        self.transform_seg = Compose(
+            [
+                PILToTensor(),
+                ResizeSmall(img_size, is_annotation=True),
+                CenterCrop((img_size, img_size)),
+            ]
+        )
+        self.crop_scale = (0.3, 1.0)
+
+    def __len__(self):
+        return len(self.dataset)
+
+    def __getitem__(self, index):
+        image = self.dataset[index]["image"].convert("RGB")
+        segmentation = self.dataset[index]["label"]
+
+        # Apply random cropping in training mode (before other transforms)
+        if self.split == "train" and random.random() < 0.5:
+            # Get original size
+            w, h = image.size
+
+            # Random crop scale
+            scale = random.uniform(self.crop_scale[0], self.crop_scale[1])
+            crop_h = int(h * scale)
+            crop_w = int(w * scale)
+
+            # Random position
+            i = random.randint(0, max(0, h - crop_h))
+            j = random.randint(0, max(0, w - crop_w))
+
+            # Apply same crop to both
+            image = image.crop((j, i, j + crop_w, i + crop_h))
+            segmentation = segmentation.crop((j, i, j + crop_w, i + crop_h))
+
+        image = self.transform_img(image)
+        segmentation = self.transform_seg(segmentation).long()
+        segmentation = segmentation - 1  # -1 to 149
+
+        if self.split == "train":
+            if random.random() < 0.5:
+                image = RandomHorizontalFlip(p=1.0)(image)
+                segmentation = RandomHorizontalFlip(p=1.0)(segmentation)
+
+        return (image, segmentation.squeeze(dim=0))
+
+
+def get_ADE(is_train=True, batch_size=32, num_workers=8, img_size=512):
+    split = "train" if is_train else "validation"
+    dataset = ADE(split, img_size=img_size)
+
+    return DataLoader(
+        dataset,
+        batch_size=batch_size,
+        shuffle=True if is_train else False,
+        num_workers=num_workers,
+        pin_memory=True,
+    )
