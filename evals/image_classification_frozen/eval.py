@@ -556,13 +556,13 @@ def run_one_epoch(
                 encoder_end = torch.cuda.Event(enable_timing=True)
                 classifier_end = torch.cuda.Event(enable_timing=True)
                 start.record()
-                outputs = encoder(imgs, remove_reg_tokens=False)
+                features = encoder(imgs, remove_reg_tokens=False)
                 encoder_end.record()
                 torch.cuda.synchronize()
                 if itr == 0:
-                    logger.info(f"encoder output shape.......: {outputs.shape}")
+                    logger.info(f"encoder output shape.......: {features.shape}")
             with nullcontext() if training else torch.no_grad():
-                outputs = [c(outputs) for c in classifiers]
+                outputs = [c(features) for c in classifiers]
                 if itr == 0:
                     logger.info(f"classifiers[0] output shape.: {outputs[0].shape}")
 
