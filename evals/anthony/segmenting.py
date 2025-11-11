@@ -5,7 +5,7 @@ import torch
 from torch.nn import CrossEntropyLoss
 
 from evals.instance_segmentation_finetune.metrics import IoUMetric
-from evals.instance_segmentation_finetune.segmenter import Segmenter
+from evals.instance_segmentation_finetune.segmentation import Segmenter
 
 from .model_loading import get_encoder
 
@@ -13,7 +13,7 @@ from .model_loading import get_encoder
 def train_model(data_queue, gpu_id, gpu_config, total_epochs, lr):
     model_name = gpu_config["model_name"]
     encoder, num_prefix = get_encoder(model_name)
-    model = Segmenter(encoder=encoder).to(gpu_id)
+    model = Segmenter(encoder=encoder, num_prefix=num_prefix).to(gpu_id)
     optimizer = timm.optim.AdamW(model.parameters(), weight_decay=0.01)
 
     # lr
@@ -58,7 +58,7 @@ def train_model(data_queue, gpu_id, gpu_config, total_epochs, lr):
                 mini_batch_labels = batch_labels[start_idx:end_idx]
 
                 with torch.amp.autocast("cuda", dtype=torch.bfloat16):
-                    logits = model(im=mini_batch_images, num_prefix=num_prefix)
+                    logits = model(im=mini_batch_images)
                     loss = ce_loss(logits, mini_batch_labels)
 
                 (loss / gradient_accumulation).backward()

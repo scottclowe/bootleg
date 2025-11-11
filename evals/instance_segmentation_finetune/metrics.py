@@ -16,7 +16,7 @@ class IoUMetric:
 
     def batch_pix_accuracy(self, predict, target, labeled):
         pixel_labeled = labeled.sum()
-        pixel_correct = ((predict == target) * labeled).sum()
+        pixel_correct = ((predict == target) & labeled).sum()
         assert pixel_correct <= pixel_labeled, "Correct area should be smaller than Labeled"
         return pixel_correct, pixel_labeled
 

@@ -399,7 +399,7 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
             wandb_run_id = os.environ.get("SLURM_JOB_ID", None)
             if wandb_run_id is not None and os.environ.get("SLURM_CLUSTER_NAME", "") != "":
                 wandb_run_id = os.environ["SLURM_CLUSTER_NAME"] + "." + wandb_run_id
-        tags = ["eval", "image_classification_finetune", "finetune", eval_tag]
+        tags = ["eval", "image_classification", "image_classification_finetune", "finetune", eval_tag]
         if classifier_type != "_inconsistent":
             tags.append(f"{classifier_type}_finetune")
         if classifier_type_sh != "_inconsistent":

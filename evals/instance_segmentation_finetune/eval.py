@@ -1,0 +1,792 @@
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+# All rights reserved.
+#
+# This source code is licensed under the license found in the
+# LICENSE file in the root directory of this source tree.
+#
+
+import os
+import random
+import time
+from contextlib import nullcontext
+
+_GLOBAL_T0 = time.time()
+
+# -- FOR DISTRIBUTED TRAINING ENSURE ONLY 1 DEVICE VISIBLE PER PROCESS
+try:
+    # -- WARNING: IF DOING DISTRIBUTED TRAINING ON A NON-SLURM CLUSTER, MAKE
+    # --          SURE TO UPDATE THIS TO GET LOCAL-RANK ON NODE, OR ENSURE
+    # --          THAT YOUR JOBS ARE LAUNCHED WITH ONLY 1 DEVICE VISIBLE
+    # --          TO EACH PROCESS
+    os.environ["CUDA_VISIBLE_DEVICES"] = os.environ["SLURM_LOCALID"]
+except Exception:
+    pass
+
+import logging
+import pprint
+
+import numpy as np
+import torch
+import torch.multiprocessing as mp
+from torch.nn import functional as F
+from torch.nn.parallel import DistributedDataParallel
+
+from evals._common import lr_decay
+from evals._common.helper import init_model, load_checkpoint
+from evals.image_classification_finetune.eval import (
+    CosineWDSchedule,
+    WarmupCosineLRSchedule,
+)
+from src.utils.distributed import AllReduce, init_distributed
+from src.utils.logging import AverageMeter, CSVLogger
+
+from . import segmentation
+from .ade20k import get_ADE
+from .metrics import IoUMetric
+from .utils import resample_abs_pos_embed
+
+logging.basicConfig()
+logger = logging.getLogger()
+logger.setLevel(logging.INFO)
+
+pp = pprint.PrettyPrinter(indent=4)
+
+
+def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=None):
+
+    if pretrained_checkpoint is not None:
+        logger.info(f"Using pretrained checkpoint override: {pretrained_checkpoint}")
+        pretrain_folder, ckp_fname = os.path.split(pretrained_checkpoint)
+        args_eval["pretrain"]["folder"] = pretrain_folder
+        args_eval["pretrain"]["checkpoint"] = ckp_fname
+
+    # ----------------------------------------------------------------------- #
+    #  PASSED IN PARAMS FROM CONFIG FILE
+    # ----------------------------------------------------------------------- #
+
+    # -- PRETRAIN
+    args_pretrain = args_eval["pretrain"]
+    checkpoint_key = args_pretrain["checkpoint_key"] = args_pretrain.get("checkpoint_key", "target_encoder")
+    model_name = args_pretrain.get("model_name", None)
+    patch_size = args_pretrain.get("patch_size", None)
+    cls_tokens = args_pretrain.get("cls_tokens", None)
+    reg_tokens = args_pretrain.get("reg_tokens", None)
+    pretrain_folder = args_pretrain["folder"]
+    ckp_fname = args_pretrain["checkpoint"]
+    use_sdpa = args_pretrain["use_sdpa"] = args_pretrain.get("use_sdpa", True)
+    # use_SiLU = args_pretrain.get('use_silu', False)
+    # tight_SiLU = args_pretrain.get('tight_silu', True)
+    # uniform_power = args_pretrain.get('uniform_power', False)
+    pretrained_path = os.path.join(pretrain_folder, ckp_fname)
+    # Optional [for Video model]:
+    # tubelet_size = args_pretrain.get('tubelet_size', 2)
+    # frames_per_clip = args_pretrain.get('frames_per_clip', 1)
+
+    # -- DATA
+    args_data = args_eval["data"]
+    num_workers = args_data["num_workers"]
+    dataset_name = args_data["dataset_name"] = args_data.get("dataset_name", "ADE20k")
+    if dataset_name.lower() != "ade20k":
+        raise ValueError(
+            f"Only ADE20k dataset is supported for instance segmentation finetuning, but {dataset_name} was requested."
+        )
+    num_classes = args_data["num_classes"] = args_data.get("num_classes", 150)
+    resolution = args_data["resolution"] = args_data.get("resolution", args_data.get("crop_size", 512))
+    use_multi_epochs_loader = args_data["use_multi_epochs_loader"] = args_data.get("use_multi_epochs_loader", True)
+
+    # -- OPTIMIZATION
+    args_opt = args_eval["optimization"]
+    total_batch_size = args_opt["batch_size"]
+    num_epochs = args_opt["num_epochs"]
+    use_bfloat16 = args_opt["use_bfloat16"]
+    if use_bfloat16:
+        # Use bfloat16, not float16
+        use_bfloat16 = args_opt["use_bfloat16"] = torch.bfloat16
+    lr_layer_decay = args_opt["lr_layer_decay"]
+    use_grad_clipping = args_opt["use_grad_clipping"] = args_opt.get("use_grad_clipping", False)
+    classifiers_kwargs = args_eval["classifiers"] = args_eval.get("classifiers", args_opt.get("multihead_kwargs"))
+
+    # -- ENCODER OVERWRITE ARGS
+    drop_path_rate = args_eval["encoder"]["drop_path_rate"]
+    remove_final_norm = args_eval["encoder"]["remove_final_norm"]
+
+    # seed each GPU worker with the same seed, so we generate the same initial parameters (reseeded later)
+    global_seed = args_eval.get("seed", 0)
+    np.random.seed(global_seed)
+    torch.manual_seed(global_seed)
+    torch.backends.cudnn.benchmark = True
+
+    # -- EXPERIMENT-ID/TAG (optional)
+    resume_checkpoint = args_eval.get("resume_checkpoint", False) or resume_preempt
+    r_file = args_eval.get("read_checkpoint", None)
+
+    # -- LOGGING
+    args_logging = args_eval["logging"]
+    eval_tag = args_logging["tag"] = args_logging.get("tag", args_eval.get("tag", None))
+    write_tag = "finetune"
+    use_wandb = args_logging["wandb"] = args_logging.get("use_wandb", False)
+
+    if eval_tag is not None:
+        pass
+    elif args_eval.get("config_file") is not None:
+        config_filename = os.path.splitext(os.path.basename(args_eval["config_file"]))[0]
+        eval_tag = args_logging["tag"] = config_filename
+
+    # ----------------------------------------------------------------------- #
+
+    try:
+        mp.set_start_method("spawn")
+    except Exception:
+        pass
+
+    if not torch.cuda.is_available():
+        device = torch.device("cpu")
+    else:
+        device = torch.device("cuda:0")
+        torch.cuda.set_device(device)
+
+    world_size, rank = init_distributed()
+    if total_batch_size % world_size != 0:
+        raise ValueError(f"Total batch size {total_batch_size} must be divisible by world size {world_size}")
+    batch_size = total_batch_size // world_size
+    args_eval["data"]["world_size"] = world_size
+    logger.info(f"Initialized (rank/world-size) {rank}/{world_size}")
+    if rank > 0:
+        logger.setLevel(logging.ERROR)
+        use_wandb = False
+
+    # Initialize model
+
+    # -- pretrained encoder
+    encoder, pretraining_info = init_model(
+        crop_size=resolution,
+        device=device,
+        pretrained=pretrained_path,
+        model_name=model_name,
+        patch_size=patch_size,
+        cls_tokens=cls_tokens,
+        reg_tokens=reg_tokens,
+        drop_path_rate=drop_path_rate,
+        remove_final_norm=remove_final_norm,
+        # frames_per_clip=frames_per_clip,
+        # tubelet_size=tubelet_size,
+        # uniform_power=uniform_power,
+        checkpoint_key=checkpoint_key,
+        # use_SiLU=use_SiLU,
+        # tight_SiLU=tight_SiLU,
+        use_sdpa=use_sdpa,
+    )
+    # Interpolate pos embeddings
+    patch_size = args_eval["pretrain"]["patch_size"] = encoder.patch_size
+    grid_size = (resolution // patch_size, resolution // patch_size)
+    encoder.pos_embed = resample_abs_pos_embed(posemb=encoder.pos_embed, old_size=encoder.grid_size, new_size=grid_size)
+    encoder.grid_size = grid_size
+
+    if model_name is None:
+        model_name = args_eval["pretrain"]["model_name"] = pretraining_info["config"]["meta"]["model_name"]
+    if cls_tokens is None:
+        cls_tokens = args_eval["pretrain"]["cls_tokens"] = pretraining_info["config"]["meta"].get("cls_tokens", 0)
+    if reg_tokens is None:
+        reg_tokens = args_eval["pretrain"]["reg_tokens"] = pretraining_info["config"]["meta"].get("reg_tokens", 0)
+    args_eval["pretrain"]["use_rope"] = pretraining_info["config"]["meta"].get("use_rope", False)
+    args_eval["pretrain"]["use_layer_scale"] = pretraining_info["config"]["meta"].get("use_layer_scale", False)
+    args_eval["pretrain"]["epoch"] = pretraining_info["epoch"]
+    if pretraining_info["config"] is None:
+        pass
+    elif "dataset_name" in pretraining_info["config"]["data"]:
+        args_eval["pretrain"]["dataset_name"] = pretraining_info["config"]["data"]["dataset_name"]
+    elif pretraining_info["config"]["data"]["image_folder"] == "imagenet/":
+        args_eval["pretrain"]["dataset_name"] = "ImageNet-1k"
+
+    # -- init decoder
+    classifiers = []
+    classifier_type = None
+    classifier_type_sh = None
+    classifiers_kwargs_use = []
+    assert len(classifiers_kwargs) == 1
+
+    for ckwargs in classifiers_kwargs:
+        decoder_num_heads = ckwargs.get("decoder_num_heads", None)
+        if decoder_num_heads is None:
+            decoder_num_heads = encoder.num_heads
+        decoder_emb_dim = ckwargs.get("decoder_emb_dim", None)
+        if decoder_emb_dim is None:
+            decoder_emb_dim = encoder.embed_dim
+        classifier = segmentation.MaskTransformer(
+            n_cls=num_classes,
+            patch_size=patch_size,
+            d_encoder=encoder.embed_dim,
+            n_layers=ckwargs["decoder_depth"],
+            num_heads=decoder_num_heads,
+            d_model=decoder_emb_dim,
+            mlp_ratio=ckwargs.get("decoder_mlp_ratio", 4.0),
+            drop_path_rate=ckwargs["decoder_drop_path_rate"],
+            dropout=ckwargs["decoder_dropout"],
+            num_prefix=cls_tokens + reg_tokens,
+            remove_prefix_first=ckwargs["remove_prefix_first"],
+        )
+
+        classifier_code = f"MT{ckwargs['decoder_depth']}x{decoder_emb_dim}"
+        ckwargs["classifier_type"] = "MT"
+        ckwargs["classifier_type_sh"] = "MT"
+
+        classifier = classifier.to(device)
+        classifier = DistributedDataParallel(classifier, static_graph=True)
+        classifiers.append(classifier)
+
+        lr_code = f"{ckwargs['lr_ref']}"
+        if ckwargs.get("lr_start") is not None and ckwargs["lr_start"] != ckwargs["lr_ref"]:
+            lr_code = f"{ckwargs['lr_start']},{lr_code}"
+        if ckwargs.get("lr_final") is not None and ckwargs["lr_final"] != ckwargs["lr_ref"]:
+            lr_code = f"{lr_code},{ckwargs['lr_final']}"
+        wd_code = f"{ckwargs['wd_ref']}"
+        if ckwargs.get("start_wd") is not None and ckwargs["start_wd"] != ckwargs["wd_ref"]:
+            wd_code = f"{ckwargs['start_wd']},{wd_code}"
+        if ckwargs.get("wd_final") is not None and ckwargs["wd_final"] != ckwargs["wd_ref"]:
+            wd_code = f"{wd_code},{ckwargs['wd_final']}"
+        classifier_code = f"{classifier_code}_lr{lr_code}_wd{wd_code}_wu{ckwargs['warmup']}"
+
+        ckwargs["classifier_code"] = classifier_code
+
+        if classifier_type is None:
+            classifier_type = ckwargs["classifier_type"]
+        elif classifier_type != ckwargs["classifier_type"]:
+            classifier_type = "_inconsistent"
+
+        if classifier_type_sh is None:
+            classifier_type_sh = ckwargs["classifier_type_sh"]
+        elif classifier_type_sh != ckwargs["classifier_type_sh"]:
+            classifier_type_sh = "_inconsistent"
+
+        classifiers_kwargs_use.append(ckwargs)
+
+    classifiers_kwargs = classifiers_kwargs_use
+
+    # -- seed each GPU worker with a different seed, to remove correlated randomness
+    random.seed(global_seed + rank)
+    np.random.seed(global_seed + rank)
+    torch.manual_seed(global_seed + rank)
+
+    # -- init data-loaders/samplers
+    train_loader = get_ADE(
+        is_train=True,
+        img_size=resolution,
+        patch_size=patch_size,
+        batch_size=batch_size,
+        num_workers=num_workers,
+        world_size=world_size,
+        rank=rank,
+        use_multi_epochs_loader=use_multi_epochs_loader,
+    )
+    val_loader = get_ADE(
+        is_train=False,
+        img_size=resolution,
+        patch_size=patch_size,
+        batch_size=batch_size,
+        num_workers=num_workers,
+        world_size=world_size,
+        rank=rank,
+        use_multi_epochs_loader=use_multi_epochs_loader,
+    )
+    ipe = len(train_loader)
+    logger.info(f"Dataloader created... iterations per epoch: {ipe}")
+
+    # Build optimizer with layer-wise lr decay (lrd)
+    param_groups = lr_decay.param_groups_lrd(
+        encoder,
+        weight_decay=classifiers_kwargs[0]["wd_ref"],
+        layer_decay=lr_layer_decay,
+        verbose=True,
+    )
+    for classifier, ckwargs in zip(classifiers, classifiers_kwargs):
+        param_groups += lr_decay.param_groups_lrd(
+            classifier, weight_decay=ckwargs["wd_ref"], layer_decay=1.0, verbose=True
+        )
+
+    lr_start = classifiers_kwargs[0]["lr_start"] * total_batch_size / 1024
+    optimizer = torch.optim.AdamW(param_groups, lr=lr_start)
+    optimizers = [optimizer]
+
+    schedulers = []
+    wd_schedulers = []
+    scalers = []
+    for ckwargs in classifiers_kwargs:
+        T_max = int(ckwargs["ipe_scale"] * num_epochs * ipe)
+        warmup_steps = ckwargs["warmup"] * ipe
+        lr_start = ckwargs["lr_start"] * total_batch_size / 1024
+        lr_ref = ckwargs["lr_ref"] * total_batch_size / 1024
+        lr_final = ckwargs["lr_final"] * total_batch_size / 1024
+        schedulers.append(WarmupCosineLRSchedule(optimizer, T_max, warmup_steps, lr_start, lr_ref, lr_final))
+        wd_schedulers.append(
+            CosineWDSchedule(optimizer, T_max=T_max, wd_ref=ckwargs["wd_ref"], wd_final=ckwargs["wd_final"])
+        )
+        scalers.append(torch.amp.GradScaler("cuda") if use_bfloat16 else None)
+
+    criterion = torch.nn.CrossEntropyLoss(ignore_index=-1)
+
+    # -- log/checkpointing paths
+    folder = os.path.join(pretrain_folder, "instance_segmentation_finetune/")
+    if eval_tag is not None:
+        folder = os.path.join(folder, eval_tag)
+    if not os.path.exists(folder):
+        os.makedirs(folder, exist_ok=True)
+    log_file = os.path.join(folder, f"{write_tag}_r{rank}.csv")
+    latest_path = os.path.join(folder, f"{write_tag}-latest.pth.tar")
+    load_path = None
+    if resume_checkpoint:
+        load_path = os.path.join(folder, r_file) if r_file is not None else latest_path
+        if os.path.exists(load_path):
+            if r_file is not None:
+                logger.info(f"Will load checkpoint from {load_path}")
+            else:
+                logger.info(f"Will load latest checkpoint from {load_path}")
+            pass
+        elif os.path.exists(resume_checkpoint) and str(resume_checkpoint) != "True":
+            load_path = resume_checkpoint
+            logger.info(f"Loading initial checkpoint from {load_path}")
+        else:
+            logger.info(f"Checkpoint not found at {load_path}")
+            resume_checkpoint = False
+
+    # -- make csv_logger
+    if rank == 0:
+        csv_logger = CSVLogger(log_file, ("%d", "epoch"), ("%.5f", "loss"), ("%.5f", "acc"))
+
+    # -- load training checkpoint
+    start_epoch = 0
+    wandb_run_id = None
+    if resume_checkpoint:
+        encoder, classifiers, optimizers, scalers, start_epoch, wandb_run_id = load_checkpoint(
+            r_path=latest_path,
+            encoder=encoder,
+            classifiers=classifiers,
+            opt=optimizers,
+            scaler=scalers,
+            frozen_encoder=False,
+        )
+        for _ in range(start_epoch * ipe):
+            [s.step() for s in schedulers]
+            [wds.step() for wds in wd_schedulers]
+
+    # -- make wandb logger
+    if use_wandb:
+        import wandb
+
+        wandb_run_name = f"{eval_tag}__" + os.path.basename(pretrain_folder.strip("/"))
+        if wandb_run_id is None:
+            wandb_run_id = os.environ.get("SLURM_JOB_ID", None)
+            if wandb_run_id is not None and os.environ.get("SLURM_CLUSTER_NAME", "") != "":
+                wandb_run_id = os.environ["SLURM_CLUSTER_NAME"] + "." + wandb_run_id
+        tags = ["eval", "instance_segmentation", "instance_segmentation_finetune", "finetune", eval_tag]
+
+        wandb_args = {
+            "project": "xjepa",
+            "name": wandb_run_name,
+            "id": wandb_run_id,
+            "config": dict(args_eval, pretrain_id=pretraining_info["run_id"], pretrain_epoch=pretraining_info["epoch"]),
+            "dir": folder,
+            "job_type": "finetune",
+            "tags": tags,
+        }
+        if start_epoch == 0:
+            wandb_args["resume"] = "never"
+        elif wandb_run_id is not None:
+            total_batches = start_epoch * ipe
+            # wandb_args["resume_from"] = f"{wandb_run_id}?_step={total_batches}"
+            wandb_args["resume"] = "must"
+        try:
+            wandb.init(**wandb_args)
+        except Exception as e:
+            logger.info(f"Failed to initialize wandb: {e}\nWhile using arguments: {wandb_args}")
+            if "resume_from" in wandb_args:
+                logger.info("Falling back to allow resuming from the latest run, instead of using resume_from.")
+                wandb_args.pop("resume_from")
+                wandb_args["resume"] = "allow"
+                logger.info(f"Reinitializing wandb using arguments: {wandb_args}")
+            wandb.init(**wandb_args)
+
+    def save_checkpoint(epoch):
+        all_classifier_dicts = [c.state_dict() for c in classifiers]
+        all_opt_dicts = [o.state_dict() for o in optimizers]
+
+        save_dict = {
+            "encoder": encoder.state_dict(),
+            "classifiers": all_classifier_dicts,
+            "opt": all_opt_dicts,
+            "scaler": None if scalers is None else [s.state_dict() for s in scalers],
+            "epoch": epoch,
+            "batch_size": batch_size,
+            "world_size": world_size,
+            "config": args_eval,
+            "run_id": wandb_run_id,
+        }
+        if rank == 0:
+            torch.save(save_dict, latest_path)
+
+    # Use DDP
+    encoder_ddp = DistributedDataParallel(encoder, static_graph=True)
+
+    # TRAIN LOOP
+    for epoch in range(start_epoch, num_epochs):
+        # Initialize epoch timer
+        t_start_epoch = time.time()
+
+        logger.info("Epoch %d" % (epoch + 1))
+        # -- update distributed-data-loader epoch
+        if hasattr(train_loader.sampler, "set_epoch"):
+            train_loader.sampler.set_epoch(epoch)
+        # -- seed each GPU worker's RNG with a seed based on the epoch number
+        #    to ensure stability in augmentations even in the event of preemption
+        np.random.seed(global_seed + rank + epoch * world_size)
+        torch.manual_seed(global_seed + rank + epoch * world_size)
+
+        wandb_prefix = "InstSegFinetune"
+        train_acc, _, total_batches = run_one_epoch(
+            device=device,
+            training=True,
+            encoder=encoder_ddp,
+            classifiers=classifiers,
+            scalers=scalers,
+            optimizers=optimizers,
+            schedulers=schedulers,
+            wd_schedulers=wd_schedulers,
+            data_loader=train_loader,
+            use_bfloat16=use_bfloat16,
+            finetuning=True,
+            criterion=criterion,
+            use_grad_clipping=use_grad_clipping,
+            epoch=epoch,
+            num_epochs=num_epochs,
+            use_wandb=use_wandb,
+            wandb_prefix=wandb_prefix,
+            classifiers_kwargs=classifiers_kwargs,
+        )
+
+        val_acc, val_iou_score, _ = run_one_epoch(
+            device=device,
+            training=False,
+            encoder=encoder_ddp,
+            classifiers=classifiers,
+            scalers=scalers,
+            optimizers=optimizers,
+            schedulers=schedulers,
+            wd_schedulers=wd_schedulers,
+            data_loader=val_loader,
+            use_bfloat16=use_bfloat16,
+            finetuning=True,
+            criterion=criterion,
+            epoch=epoch,
+            num_epochs=num_epochs,
+            use_wandb=use_wandb,
+            total_batches=total_batches,
+            wandb_prefix=wandb_prefix,
+            classifiers_kwargs=classifiers_kwargs,
+        )
+
+        logger.info(
+            "[%5d] train: %.3f%% test: %.3f%% test IoU: %.3f%%" % (epoch + 1, train_acc, val_acc, val_iou_score)
+        )
+        if rank == 0:
+            csv_logger.log(epoch + 1, train_acc, val_acc)
+        save_checkpoint(epoch + 1)
+
+        if epoch + 1 < num_epochs and timeout is not None:
+            logger.info("Checking whether there is enough time for another epoch...")
+            # If this isn't the last epoch, check to see if we have time to do another epoch
+            # Time elapsed since the start of the epoch
+            time_epoch = time.time() - t_start_epoch
+            # Time elapsed since the job was launched
+            time_elapsed = time.time() - _GLOBAL_T0 + 5
+            # timeout is in minutes, so we have to convert it to seconds
+            time_remaining = (timeout - 2) * 60 - time_elapsed
+            if time_epoch * 1.05 > time_remaining:
+                logger.info(
+                    f"Only {time_remaining / 60:.1f} minutes remaining for the job,"
+                    f" but an epoch takes {time_epoch / 60:.1f} minutes."
+                )
+                if rank != 0:
+                    pass
+                elif "SLURM_JOB_ID" not in os.environ:
+                    logger.info("Not running on SLURM, so can not requeue.")
+                else:
+                    SLURM_JOB_ID = os.environ["SLURM_JOB_ID"]
+                    logger.info(f"Requeuing job {SLURM_JOB_ID}...")
+                    import subprocess
+
+                    subprocess.run(["scontrol", "requeue", SLURM_JOB_ID], check=True)
+                    logger.info("Waiting for job to be requeued.")
+                time.sleep(120)  # wait for the job to be requeued
+
+
+def run_one_epoch(
+    device,
+    training,
+    encoder,
+    classifiers,
+    scalers,
+    optimizers,
+    schedulers,
+    wd_schedulers,
+    data_loader,
+    use_bfloat16,
+    finetuning,
+    criterion=None,
+    use_grad_clipping=False,
+    epoch=None,
+    num_epochs=None,
+    use_wandb=False,
+    total_batches=None,
+    wandb_prefix="InstSeg",
+    classifiers_kwargs=None,
+):
+    if use_wandb:
+        if epoch is None:
+            raise ValueError("Epoch must be provided when logging with wandb.")
+        if classifiers_kwargs is None:
+            raise ValueError("classifiers_kwargs must be provided when logging with wandb.")
+
+        import wandb
+
+        ipe = len(data_loader)
+
+    encoder.train(mode=training and finetuning)
+    for c in classifiers:
+        c.train(mode=training)
+
+    patch_size = getattr(encoder, "patch_size", encoder.module.patch_size)
+
+    if criterion is None:
+        criterion = torch.nn.CrossEntropyLoss(ignore_index=-1)
+
+    world_size = torch.distributed.get_world_size() if torch.distributed.is_initialized() else 1
+    log_freq = 20
+    partition = "train" if training else "val"
+    top1_meters = [AverageMeter() for _ in classifiers]
+    loss_meters = [AverageMeter() for _ in classifiers]
+    time_meter = AverageMeter()
+    time_data = AverageMeter()
+    time_enc_meter = AverageMeter()
+    time_clf_meter = AverageMeter()
+    time_backward_meter = AverageMeter()
+    epoch_samples_seen = 0
+
+    all_predictions = []
+    all_labels = []
+
+    # Initialize batch timer
+    t_start_epoch = t_end_batch = time.time()
+
+    for itr, data in enumerate(data_loader):
+
+        if itr == 0:
+            logger.info(f"imgs input shape...........: {data[0].shape}")
+            logger.info(f"targets shape..............: {data[1].shape}")
+
+        # Measure time taken to load the batch
+        etime_data = time.time() - t_end_batch
+        time_data.update(etime_data)
+
+        if training:
+            [s.step() for s in schedulers]
+            [wds.step() for wds in wd_schedulers]
+        else:
+            all_labels.append(data[1].cpu())
+
+        with torch.amp.autocast("cuda", dtype=use_bfloat16, enabled=bool(use_bfloat16)):
+            imgs, labels = data[0].to(device, non_blocking=True), data[1].to(device, non_blocking=True)
+
+            H_ori, W_ori = imgs.size(2), imgs.size(3)
+            imgs = segmentation.padding(imgs, patch_size)
+            H, W = imgs.size(2), imgs.size(3)
+
+            with nullcontext() if training and finetuning else torch.no_grad():
+                start = torch.cuda.Event(enable_timing=True)
+                encoder_end = torch.cuda.Event(enable_timing=True)
+                classifier_end = torch.cuda.Event(enable_timing=True)
+                start.record()
+                features = encoder(imgs, remove_reg_tokens=False)
+                encoder_end.record()
+                torch.cuda.synchronize()
+                if itr == 0:
+                    logger.info(f"encoder output shape.......: {features.shape}")
+
+            with nullcontext() if training else torch.no_grad():
+                masks = [c(features, (H, W)) for c in classifiers]
+                masks = [F.interpolate(m, size=(H, W), mode="bilinear") for m in masks]
+                logits = [segmentation.unpadding(m, (H_ori, W_ori)) for m in masks]
+                if itr == 0:
+                    logger.info(f"classifiers[0] output shape.: {logits[0].shape}")
+
+        losses = [criterion(o, labels) for o in logits]
+        top1_accs = [100.0 * o.max(dim=1).indices.eq(labels).sum() / (labels >= 0).sum() for o in logits]
+        top1_accs = [float(AllReduce.apply(t)) for t in top1_accs]
+        for t1m, t1a in zip(top1_meters, top1_accs):
+            t1m.update(t1a)
+        for lm, lv in zip(loss_meters, losses):
+            lm.update(float(lv))
+
+        classifier_end.record()
+        torch.cuda.synchronize()
+        etime_enc = start.elapsed_time(encoder_end)
+        etime_clf = encoder_end.elapsed_time(classifier_end)
+
+        if training:
+            if use_grad_clipping:
+                if finetuning:
+                    torch.nn.utils.clip_grad_norm_(encoder.parameters(), 1.0)
+                [torch.nn.utils.clip_grad_norm_(classifier.parameters(), 1.0) for classifier in classifiers]
+            backward_end = torch.cuda.Event(enable_timing=True)
+            if use_bfloat16:
+                [s.scale(l).backward() for s, l in zip(scalers, losses)]
+                [s.step(o) for s, o in zip(scalers, optimizers)]
+                [s.update() for s in scalers]
+            else:
+                [loss.backward() for loss in losses]
+                [o.step() for o in optimizers]
+            [o.zero_grad() for o in optimizers]
+            backward_end.record()
+            torch.cuda.synchronize()
+            time_backward_meter.update(encoder_end.elapsed_time(backward_end))
+            etime = start.elapsed_time(backward_end)
+        else:
+            all_predictions.append(torch.stack([o.argmax(dim=1).cpu() for o in logits]))  # (n_clf, B, 518, 518)
+            etime = start.elapsed_time(classifier_end)
+
+        time_meter.update(etime)
+        time_enc_meter.update(etime_enc)
+        time_clf_meter.update(etime_clf)
+        epoch_samples_seen += len(imgs) * world_size
+
+        # -- Logging
+        if (itr % log_freq == 0) or itr == len(data_loader) - 1:
+            _agg_top1 = np.array([t1m.avg for t1m in top1_meters])
+            _agg_loss = np.array([lm.avg for lm in loss_meters])
+            logger.info(
+                "["
+                + (f"{epoch + 1}/{num_epochs}, " if epoch is not None else "")
+                + f"{itr + 1:5d}/{len(data_loader):5d}]"
+                + f" top1: {_agg_top1.max():7.3f} [{_agg_top1.mean():7.3f}, {_agg_top1.min():7.3f}]"
+                + f" loss: {_agg_loss.min():.3f} [{_agg_loss.mean():.3f}, {_agg_loss.max():.3f}]"
+                + f" [mem: {torch.cuda.max_memory_allocated() / 1024.**2:.2e} MB]"
+                + f" [lr[0][0]: {optimizers[0].param_groups[0]['lr']:.2e}"
+                + f" lr[0][-1]: {optimizers[0].param_groups[-1]['lr']:.2e}]"
+                + f" [wd[0][0]: {optimizers[0].param_groups[0]['weight_decay']:.2e}]"
+            )
+            if use_wandb and training:
+                # Epoch progress interpolates smoothly between epochs
+                epoch_progress = epoch + (itr + 1) / ipe
+                # Throughput is the number of samples processed per second
+                batch_size_all = len(imgs) * world_size
+                throughput = batch_size_all / (time.time() - t_end_batch)
+                total_batches = epoch * ipe + itr + 1
+                n_samples_seen = epoch * ipe * batch_size_all + epoch_samples_seen
+                # Record the stats
+                log_dict = {
+                    f"{wandb_prefix}/stepwise/{partition}/epoch": epoch,
+                    f"{wandb_prefix}/stepwise/{partition}/epoch_progress": epoch_progress,
+                    f"{wandb_prefix}/stepwise/{partition}/n_samples_seen": n_samples_seen,
+                    f"{wandb_prefix}/stepwise/{partition}/throughput": throughput,
+                    f"{wandb_prefix}/stepwise/{partition}/duration/dataloader": etime_data,
+                    f"{wandb_prefix}/stepwise/{partition}/duration/model": etime / 1000,
+                    f"{wandb_prefix}/stepwise/{partition}/duration/encoder": etime_enc / 1000,
+                    f"{wandb_prefix}/stepwise/{partition}/duration/classifier": etime_clf / 1000,
+                    f"{wandb_prefix}/stepwise/{partition}/duration/backward": time_backward_meter.val / 1000,
+                    f"{wandb_prefix}/stepwise/{partition}/duration/overall": time.time() - t_end_batch,
+                }
+                for ckwargs, t1m, lm, opt in zip(classifiers_kwargs, top1_meters, loss_meters, optimizers):
+                    lr = max(pg["lr"] for pg in opt.param_groups)
+                    wd = opt.param_groups[0]["weight_decay"]
+                    maybe_code = "" if len(classifiers_kwargs) == 1 else f"/{ckwargs['classifier_code']}"
+                    log_dict[f"{wandb_prefix}/stepwise/{partition}{maybe_code}/lr"] = lr
+                    log_dict[f"{wandb_prefix}/stepwise/{partition}{maybe_code}/wd"] = wd
+                    log_dict[f"{wandb_prefix}/stepwise/{partition}{maybe_code}/loss"] = lm.val
+                    log_dict[f"{wandb_prefix}/stepwise/{partition}{maybe_code}/top1"] = t1m.val
+                # Send to wandb
+                wandb.log(log_dict, step=total_batches)
+
+        # Record the time when we finished this batch
+        t_end_batch = time.time()
+
+    if not training:
+        all_predictions = torch.cat(all_predictions, dim=1) + 1
+        all_labels = torch.cat(all_labels, dim=0) + 1
+        iou_scores = []
+        for clf_predictions in all_predictions:
+            iou_metric = IoUMetric(150)
+            iou_metric.process(clf_predictions, all_labels)
+            iou_score = iou_metric.get_seg_metrics()["Mean_IoU"]
+            iou_scores.append(iou_score)
+        best_iou_score = max(iou_scores)
+        logger.info(f"{partition} best IoU score: {best_iou_score:.3f}")
+    else:
+        iou_scores = [None for _ in classifiers]
+        best_iou_score = None
+
+    if use_wandb:
+        # Throughput is the number of samples processed per second
+        batch_size_all = len(imgs) * world_size
+        throughput = epoch_samples_seen / (time.time() - t_start_epoch)
+        if training:
+            total_batches = epoch * ipe + itr + 1
+            n_samples_seen = epoch * ipe * batch_size_all + epoch_samples_seen
+        # Record the stats
+        log_dict = {
+            f"{wandb_prefix}/epochwise/epoch": epoch,
+            f"{wandb_prefix}/epochwise/{partition}/throughput": throughput,
+            f"{wandb_prefix}/epochwise/{partition}/duration/dataloader": time_data.sum,
+            f"{wandb_prefix}/epochwise/{partition}/duration/model": time_meter.sum / 1000,
+            f"{wandb_prefix}/epochwise/{partition}/duration/encoder": time_enc_meter.sum / 1000,
+            f"{wandb_prefix}/epochwise/{partition}/duration/classifier": time_clf_meter.sum / 1000,
+            f"{wandb_prefix}/epochwise/{partition}/duration/overall": time.time() - t_start_epoch,
+        }
+        top1_by_type = {}
+        name_top1_by_type = {}
+        loss_by_type = {}
+        name_loss_by_type = {}
+        iou_by_type = {}
+        name_iou_by_type = {}
+        for ckwargs, t1m, lm, iou in zip(classifiers_kwargs, top1_meters, loss_meters, iou_scores):
+            maybe_code = "" if len(classifiers_kwargs) == 1 else f"/{ckwargs['classifier_code']}"
+            log_dict[f"{wandb_prefix}/epochwise/{partition}{maybe_code}/top1"] = t1m.avg
+            log_dict[f"{wandb_prefix}/epochwise/{partition}{maybe_code}/loss"] = lm.avg
+            if iou is not None:
+                log_dict[f"{wandb_prefix}/epochwise/{partition}{maybe_code}/iou"] = iou
+            clf_type = ckwargs["classifier_type"]
+            if clf_type not in top1_by_type:
+                top1_by_type[clf_type] = t1m.avg
+                name_top1_by_type[clf_type] = ckwargs["classifier_code"]
+                loss_by_type[clf_type] = lm.avg
+                name_loss_by_type[clf_type] = ckwargs["classifier_code"]
+                iou_by_type[clf_type] = iou
+                name_iou_by_type[clf_type] = ckwargs["classifier_code"]
+            else:
+                if t1m.avg > top1_by_type[clf_type]:
+                    top1_by_type[clf_type] = t1m.avg
+                    name_top1_by_type[clf_type] = ckwargs["classifier_code"]
+                if lm.avg < loss_by_type[clf_type]:
+                    loss_by_type[clf_type] = lm.avg
+                    name_loss_by_type[clf_type] = ckwargs["classifier_code"]
+                if iou is not None and (iou_by_type[clf_type] is None or iou > iou_by_type[clf_type]):
+                    iou_by_type[clf_type] = iou
+                    name_iou_by_type[clf_type] = ckwargs["classifier_code"]
+        for clf_type, top1 in top1_by_type.items():
+            log_dict[f"{wandb_prefix}/epochwise/{partition}/best_{clf_type}/top1"] = top1
+            log_dict[f"{wandb_prefix}/epochwise/{partition}/best_{clf_type}/top1_name"] = name_top1_by_type[clf_type]
+        for clf_type, loss in loss_by_type.items():
+            log_dict[f"{wandb_prefix}/epochwise/{partition}/best_{clf_type}/loss"] = loss
+            log_dict[f"{wandb_prefix}/epochwise/{partition}/best_{clf_type}/loss_name"] = name_loss_by_type[clf_type]
+        for clf_type, iou in iou_by_type.items():
+            if iou is not None:
+                log_dict[f"{wandb_prefix}/epochwise/{partition}/best_{clf_type}/iou"] = iou
+                log_dict[f"{wandb_prefix}/epochwise/{partition}/best_{clf_type}/iou_name"] = name_iou_by_type[clf_type]
+        if training:
+            log_dict[f"{wandb_prefix}/stepwise/{partition}/epoch"] = epoch
+            log_dict[f"{wandb_prefix}/stepwise/{partition}/epoch_progress"] = epoch + 1
+            log_dict[f"{wandb_prefix}/stepwise/{partition}/n_samples_seen"] = n_samples_seen
+            log_dict[f"{wandb_prefix}/epochwise/{partition}/n_samples_seen"] = n_samples_seen
+            log_dict[f"{wandb_prefix}/epochwise/{partition}/duration/backward"] = time_backward_meter.sum / 1000
+        # Send to wandb
+        wandb.log(log_dict, step=total_batches)
+
+    _agg_top1 = np.array([t1m.avg for t1m in top1_meters])
+    return _agg_top1.max(), best_iou_score, total_batches

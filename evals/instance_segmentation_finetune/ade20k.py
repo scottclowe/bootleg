@@ -1,7 +1,8 @@
 import random
 
 import torch
-from torch.utils.data import DataLoader, Dataset
+from timm.data.loader import MultiEpochsDataLoader
+from torch.utils.data import Dataset
 from torchvision.transforms import (
     CenterCrop,
     ColorJitter,
@@ -14,14 +15,17 @@ from torchvision.transforms import (
 )
 
 from datasets import load_dataset
+from src.datasets.imagenet1k import worker_seed_fn
 
 from .augment import GaussianBlur, ResizeSmall, Solarization, gray_scale
 
-mean, std = [0.485, 0.456, 0.406], [0.229, 0.224, 0.225]
+DEFAULT_NORMALIZATION = ((0.485, 0.456, 0.406), (0.229, 0.224, 0.225))
 
 
 class ADE(Dataset):
     def __init__(self, split, img_size=518, patch_size=16):
+
+        mean, std = DEFAULT_NORMALIZATION
 
         self.dataset = load_dataset("dankyr/ade20k", split=split)
         self.patch_size = patch_size
@@ -94,14 +98,35 @@ class ADE(Dataset):
         return (image, segmentation.squeeze(dim=0))
 
 
-def get_ADE(is_train=True, batch_size=32, num_workers=8, img_size=512):
-    split = "train" if is_train else "validation"
-    dataset = ADE(split, img_size=img_size)
+def get_ADE(
+    is_train=True,
+    batch_size=32,
+    num_workers=8,
+    img_size=512,
+    patch_size=16,
+    world_size=1,
+    rank=0,
+    pin_mem=True,
+    drop_last=None,
+    use_multi_epochs_loader=False,
+):
+    if drop_last is None:
+        drop_last = is_train
 
-    return DataLoader(
+    split = "train" if is_train else "validation"
+    dataset = ADE(split, img_size=img_size, patch_size=patch_size)
+
+    dist_sampler = torch.utils.data.distributed.DistributedSampler(
+        dataset=dataset, num_replicas=world_size, rank=rank, shuffle=bool(is_train), drop_last=drop_last
+    )
+    loader_class = MultiEpochsDataLoader if use_multi_epochs_loader else torch.utils.data.DataLoader
+    return loader_class(
         dataset,
+        sampler=dist_sampler,
         batch_size=batch_size,
-        shuffle=True if is_train else False,
+        drop_last=drop_last,
         num_workers=num_workers,
-        pin_memory=True,
+        persistent_workers=True,
+        pin_memory=pin_mem,
+        worker_init_fn=worker_seed_fn,
     )

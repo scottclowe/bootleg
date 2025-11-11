@@ -29,6 +29,8 @@ class MaskTransformer(nn.Module):
         mlp_ratio=4.0,
         drop_path_rate=0.0,
         dropout=0.0,
+        num_prefix=1,
+        remove_prefix_first=True,
     ):
         super().__init__()
         self.d_encoder = d_encoder
@@ -38,6 +40,8 @@ class MaskTransformer(nn.Module):
         self.d_model = d_model
         self.mlp_ratio = mlp_ratio
         self.scale = d_model**-0.5
+        self.num_prefix = num_prefix
+        self.remove_prefix_first = remove_prefix_first
 
         dpr = [x.item() for x in torch.linspace(0, drop_path_rate, n_layers)]
         self.blocks = nn.ModuleList(
@@ -67,11 +71,18 @@ class MaskTransformer(nn.Module):
         H, W = im_size
         GS = H // self.patch_size
 
+        if self.num_prefix and self.remove_prefix_first:
+            x = x[:, self.num_prefix :]
+
         x = self.proj_dec(x)
         cls_emb = self.cls_emb.expand(x.size(0), -1, -1)
         x = torch.cat((x, cls_emb), 1)
         for blk in self.blocks:
             x = blk(x)
+
+        if self.num_prefix and not self.remove_prefix_first:
+            x = x[:, self.num_prefix :]
+
         x = self.decoder_norm(x)
 
         patches, cls_seg_feat = x[:, : -self.n_cls], x[:, -self.n_cls :]
@@ -119,23 +130,32 @@ class Segmenter(nn.Module):
     def __init__(
         self,
         encoder,
+        decoder=None,
         n_cls=150,
+        patch_size=16,
+        num_prefix=1,
+        remove_prefix_first=True,
     ):
         super().__init__()
         self.n_cls = n_cls
-        self.patch_size = 16
+        self.patch_size = patch_size
+        self.num_prefix = num_prefix
         self.encoder = encoder
-        self.decoder = MaskTransformer(
-            n_cls=n_cls,
-            patch_size=self.patch_size,
-            d_encoder=encoder.embed_dim,
-            n_layers=4,
-            num_heads=encoder.num_heads,
-            d_model=encoder.embed_dim,
-            mlp_ratio=4.0,
-            drop_path_rate=0.1,
-            dropout=0.1,
-        )
+        if decoder is None:
+            decoder = MaskTransformer(
+                n_cls=n_cls,
+                patch_size=patch_size,
+                d_encoder=encoder.embed_dim,
+                n_layers=4,
+                num_heads=encoder.num_heads,
+                d_model=encoder.embed_dim,
+                mlp_ratio=4.0,
+                drop_path_rate=0.1,
+                dropout=0.1,
+                num_prefix=num_prefix,
+                remove_prefix_first=remove_prefix_first,
+            )
+        self.decoder = decoder
 
     @torch.jit.ignore
     def no_weight_decay(self):
@@ -147,19 +167,12 @@ class Segmenter(nn.Module):
         )
         return nwd_params
 
-    def forward(self, im, num_prefix):
+    def forward(self, im):
         H_ori, W_ori = im.size(2), im.size(3)
         im = padding(im, self.patch_size)
         H, W = im.size(2), im.size(3)
 
-        # x = self.encoder(im, return_features=True)
-
-        # # remove CLS/DIST tokens for decoding
-        # num_extra_tokens = 1 + self.encoder.distilled
-        # x = x[:, num_extra_tokens:]
-
         x = self.encoder.forward_features(im)
-        x = x[:, num_prefix:, :]
 
         masks = self.decoder(x, (H, W))
 

@@ -1,3 +1,5 @@
+datasets<4
+einops
 filelock
 numpy
 opencv-python

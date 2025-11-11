@@ -1,6 +1,6 @@
 from multiprocessing import Process, Queue
 
-import torch.multiprocessing as multiprocessing
+import torch.multiprocessing
 
 from evals.instance_segmentation_finetune.ade20k import get_ADE
 
@@ -9,7 +9,7 @@ from .segmenting import train_model
 
 def main(model_name, lrs):
     max_size = 10
-    multiprocessing.set_sharing_strategy("file_system")
+    torch.multiprocessing.set_sharing_strategy("file_system")
     bsz = 16
     train_loader = get_ADE(is_train=True, img_size=512, batch_size=bsz)
     val_loader = get_ADE(is_train=False, img_size=512, batch_size=bsz)
