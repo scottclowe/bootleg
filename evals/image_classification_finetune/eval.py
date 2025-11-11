@@ -31,16 +31,12 @@ from timm.data.mixup import Mixup
 from timm.loss import LabelSmoothingCrossEntropy, SoftTargetCrossEntropy
 from torch.nn.parallel import DistributedDataParallel
 
-from evals.image_classification_frozen.eval import (
-    init_model,
-    make_dataloader,
-    run_one_epoch,
-)
+from evals._common import lr_decay
+from evals._common.helper import init_model, load_checkpoint
+from evals.image_classification_frozen.eval import make_dataloader, run_one_epoch
 from src.models.classifiers import make_classifier_head
 from src.utils.distributed import init_distributed
 from src.utils.logging import CSVLogger
-
-from .utils import lr_decay
 
 logging.basicConfig()
 logger = logging.getLogger()
@@ -383,12 +379,12 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
     wandb_run_id = None
     if resume_checkpoint:
         encoder, classifiers, optimizers, scalers, start_epoch, wandb_run_id = load_checkpoint(
-            device=device,
             r_path=latest_path,
             encoder=encoder,
             classifiers=classifiers,
             opt=optimizers,
             scalers=scalers,
+            frozen_encoder=False,
         )
         for _ in range(start_epoch * ipe):
             [s.step() for s in schedulers]
@@ -541,35 +537,6 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
                     subprocess.run(["scontrol", "requeue", SLURM_JOB_ID], check=True)
                     logger.info("Waiting for job to be requeued.")
                 time.sleep(120)  # wait for the job to be requeued
-
-
-def load_checkpoint(device, r_path, encoder, classifiers, opt, scalers, val_only=False):
-    checkpoint = torch.load(r_path, map_location=torch.device("cpu"))
-    logger.info(f"read-path: {r_path}")
-    epoch = checkpoint["epoch"]
-
-    # -- loading encoder
-    msg = encoder.load_state_dict(checkpoint["encoder"])
-    logger.info(f"loaded pretrained encoder from epoch {epoch} with msg: {msg}")
-
-    # -- loading classifier(s)
-    msg = [c.load_state_dict(pd, strict=True) for c, pd in zip(classifiers, checkpoint["classifiers"])]
-
-    if val_only:
-        logger.info(f"loaded pretrained classifier from epoch {epoch} with msg: {msg}")
-        return encoder, classifiers, opt, scalers, 0
-
-    run_id = checkpoint.get("run_id", None)
-    logger.info(f"loaded pretrained classifier from epoch {epoch} with msg: {msg}")
-
-    # -- loading optimizers
-    [o.load_state_dict(c) for o, c in zip(opt, checkpoint["opt"])]
-
-    if scalers is not None:
-        [s.load_state_dict(c) for s, c in zip(scalers, checkpoint["scaler"])]
-    logger.info(f"loaded optimizers from epoch {epoch}")
-
-    return encoder, classifiers, opt, scalers, epoch, run_id
 
 
 class WarmupCosineLRSchedule(object):

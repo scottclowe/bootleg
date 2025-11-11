@@ -32,8 +32,8 @@ import torchvision.transforms as transforms
 from timm.data import create_transform as timm_make_transforms
 from torch.nn.parallel import DistributedDataParallel
 
+from evals._common.helper import init_model, load_checkpoint
 from src.datasets.imagenet1k import make_imagenet1k
-from src.helper import load_pretrained
 from src.models.classifiers import make_classifier_head
 from src.utils.distributed import AllReduce, init_distributed
 from src.utils.logging import AverageMeter, CSVLogger
@@ -327,9 +327,9 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
     start_epoch = 0
     wandb_run_id = None
     if resume_checkpoint:
-        classifiers, optimizers, scalers, start_epoch, wandb_run_id = load_checkpoint(
-            device=device,
+        _, classifiers, optimizers, scalers, start_epoch, wandb_run_id = load_checkpoint(
             r_path=latest_path,
+            encoder=None,
             classifiers=classifiers,
             opt=optimizers,
             scalers=scalers,
@@ -711,31 +711,6 @@ def run_one_epoch(
     return _agg_top1.max(), total_batches
 
 
-def load_checkpoint(device, r_path, classifiers, opt, scalers, val_only=False):
-    checkpoint = torch.load(r_path, map_location=torch.device("cpu"))
-    logger.info(f"read-path: {r_path}")
-    epoch = checkpoint["epoch"]
-
-    # -- loading classifiers
-    msg = [c.load_state_dict(pd, strict=True) for c, pd in zip(classifiers, checkpoint["classifiers"])]
-
-    if val_only:
-        logger.info(f"loaded pretrained classifier from epoch {epoch} with msg: {msg}")
-        return classifiers, opt, scalers, 0
-
-    run_id = checkpoint.get("run_id", None)
-    logger.info(f"loaded pretrained classifier from epoch {epoch} with msg: {msg}")
-
-    # -- loading optimizers
-    [o.load_state_dict(c) for o, c in zip(opt, checkpoint["opt"])]
-
-    if scalers is not None:
-        [s.load_state_dict(c) for s, c in zip(scalers, checkpoint["scaler"])]
-    logger.info(f"loaded optimizers from epoch {epoch}")
-
-    return classifiers, opt, scalers, epoch, run_id
-
-
 def make_dataloader(
     dataset_name,
     root_path,
@@ -796,58 +771,6 @@ def make_dataloader(
         use_multi_epochs_loader=use_multi_epochs_loader,
     )
     return data_loader
-
-
-def init_model(
-    device,
-    pretrained,
-    model_name,
-    patch_size=16,
-    crop_size=224,
-    cls_tokens=0,
-    reg_tokens=0,
-    drop_path_rate=0.0,
-    remove_final_norm=False,
-    # Video specific parameters
-    frames_per_clip=1,
-    tubelet_size=2,
-    use_sdpa=True,
-    use_SiLU=False,
-    tight_SiLU=True,
-    uniform_power=False,
-    checkpoint_key="target_encoder",
-):
-    encoder_args = {
-        "model_name": model_name,
-        "img_size": crop_size,
-        "patch_size": patch_size,
-        "cls_tokens": cls_tokens,
-        "reg_tokens": reg_tokens,
-        "use_sdpa": use_sdpa,
-        "drop_path_rate": drop_path_rate,
-        # "num_frames": frames_per_clip,
-        # "tubelet_size": tubelet_size,
-        # "uniform_power": uniform_power,
-        # "use_SiLU": use_SiLU,
-        # "tight_SiLU": tight_SiLU,
-    }
-    encoder, pretraining_info = load_pretrained(
-        pretrained=pretrained, encoder_args=encoder_args, checkpoint_key=checkpoint_key
-    )
-    if remove_final_norm:
-        encoder.norm = torch.nn.Identity()
-
-    if frames_per_clip > 1:
-
-        def forward_prehook(module, input):
-            input = input[0]  # [B, C, H, W]
-            input = input.unsqueeze(2).repeat(1, 1, frames_per_clip, 1, 1)
-            return input
-
-        encoder.register_forward_pre_hook(forward_prehook)
-
-    encoder.to(device)
-    return encoder, pretraining_info
 
 
 def init_opt(classifiers, iterations_per_epoch, opt_kwargs, num_epochs, use_bfloat16=False):
