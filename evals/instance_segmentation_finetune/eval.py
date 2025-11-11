@@ -360,7 +360,7 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
             encoder=encoder,
             classifiers=classifiers,
             opt=optimizers,
-            scaler=scalers,
+            scalers=scalers,
             frozen_encoder=False,
         )
         for _ in range(start_epoch * ipe):
