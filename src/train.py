@@ -577,7 +577,7 @@ def main(args, resume_preempt=False, timeout=None):
         reduction = "none" if compute_components else "mean"
         dummy_loss = None
         if loss_name == "mse_loss_no_forward":
-            dummy_loss = MSELossNoForward.apply(z, h, reduction="mean")
+            dummy_loss = MSELossNoForward.apply(z, h)
             if dist.is_initialized() and world_size > 1:
                 dummy_loss = dummy_loss / world_size
             if compute_components:
