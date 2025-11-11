@@ -510,6 +510,7 @@ def run_one_epoch(
 
         ipe = len(data_loader)
 
+    encoder.train(mode=training and finetuning)
     for c in classifiers:
         c.train(mode=training)
 
