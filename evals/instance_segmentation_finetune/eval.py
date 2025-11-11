@@ -27,6 +27,7 @@ import pprint
 
 import numpy as np
 import torch
+import torch.distributed as dist
 import torch.multiprocessing as mp
 from torch.nn import functional as F
 from torch.nn.parallel import DistributedDataParallel
@@ -42,7 +43,6 @@ from src.utils.logging import AverageMeter, CSVLogger
 
 from . import segmentation
 from .ade20k import get_ADE
-from .metrics import IoUMetric
 from .utils import resample_abs_pos_embed
 
 logging.basicConfig()
@@ -231,7 +231,6 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
         ckwargs["classifier_type_sh"] = "MT"
 
         classifier = classifier.to(device)
-        classifier = DistributedDataParallel(classifier, static_graph=True)
         classifiers.append(classifier)
 
         lr_code = f"{ckwargs['lr_ref']}"
@@ -425,6 +424,7 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
 
     # Use DDP
     encoder_ddp = DistributedDataParallel(encoder, static_graph=True)
+    classifiers_ddp = [DistributedDataParallel(classifier, static_graph=True) for classifier in classifiers]
 
     # TRAIN LOOP
     for epoch in range(start_epoch, num_epochs):
@@ -445,7 +445,7 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
             device=device,
             training=True,
             encoder=encoder_ddp,
-            classifiers=classifiers,
+            classifiers=classifiers_ddp,
             scalers=scalers,
             optimizers=optimizers,
             schedulers=schedulers,
@@ -466,7 +466,7 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
             device=device,
             training=False,
             encoder=encoder_ddp,
-            classifiers=classifiers,
+            classifiers=classifiers_ddp,
             scalers=scalers,
             optimizers=optimizers,
             schedulers=schedulers,
@@ -534,6 +534,7 @@ def run_one_epoch(
     use_grad_clipping=False,
     epoch=None,
     num_epochs=None,
+    num_class=150,
     use_wandb=False,
     total_batches=None,
     wandb_prefix="InstSeg",
@@ -563,6 +564,7 @@ def run_one_epoch(
     partition = "train" if training else "val"
     top1_meters = [AverageMeter() for _ in classifiers]
     loss_meters = [AverageMeter() for _ in classifiers]
+    iou_meters = [AverageMeter() for _ in classifiers]
     time_meter = AverageMeter()
     time_data = AverageMeter()
     time_enc_meter = AverageMeter()
@@ -570,8 +572,11 @@ def run_one_epoch(
     time_backward_meter = AverageMeter()
     epoch_samples_seen = 0
 
-    all_predictions = []
-    all_labels = []
+    # Tracking mask predictions and labels for IoU calculation
+    total_labelled = 0
+    total_correct = [0 for _ in classifiers]
+    total_intersection = [torch.zeros(num_class, device="cpu") for _ in classifiers]
+    total_union = [torch.zeros(num_class, device="cpu") for _ in classifiers]
 
     # Initialize batch timer
     t_start_epoch = t_end_batch = time.time()
@@ -589,8 +594,6 @@ def run_one_epoch(
         if training:
             [s.step() for s in schedulers]
             [wds.step() for wds in wd_schedulers]
-        else:
-            all_labels.append(data[1].cpu())
 
         with torch.amp.autocast("cuda", dtype=use_bfloat16, enabled=bool(use_bfloat16)):
             imgs, labels = data[0].to(device, non_blocking=True), data[1].to(device, non_blocking=True)
@@ -618,12 +621,44 @@ def run_one_epoch(
                     logger.info(f"classifiers[0] output shape.: {logits[0].shape}")
 
         losses = [criterion(o, labels) for o in logits]
-        top1_accs = [100.0 * o.max(dim=1).indices.eq(labels).sum() / (labels >= 0).sum() for o in logits]
-        top1_accs = [float(AllReduce.apply(t)) for t in top1_accs]
+        with torch.no_grad():
+            top1_accs = [100.0 * o.max(dim=1).indices.eq(labels).sum() / (labels >= 0).sum() for o in logits]
+            top1_accs = [float(AllReduce.apply(t)) for t in top1_accs]
+
+            # Compute and update IoU metrics
+            is_labelled = (labels >= 0) & (labels < num_class)
+            n_labelled = is_labelled.sum()
+            dist.reduce(n_labelled, dst=0, async_op=True)
+            iou_scores = []
+            for i, o in enumerate(logits):
+                preds = o.argmax(dim=1)
+                n_correct = ((preds == labels) & is_labelled).sum()
+                dist.reduce(n_correct, dst=0, async_op=True)
+                preds = preds * is_labelled
+                intersection = preds * (preds == labels)
+
+                area_inter = torch.histc(intersection.float(), bins=num_class, max=num_class, min=1)
+                area_pred = torch.histc(preds.float(), bins=num_class, max=num_class, min=1)
+                area_lab = torch.histc(labels.float(), bins=num_class, max=num_class, min=1)
+                area_union = area_pred + area_lab - area_inter
+                dist.reduce(area_inter, dst=0, async_op=True)
+                dist.reduce(area_union, dst=0, async_op=True)
+
+                total_correct[i] += n_correct.item()
+                total_intersection[i] += area_inter.cpu()
+                total_union[i] += area_union.cpu()
+
+                iou_score = (area_inter / (area_union + 1e-9)).mean() * 100.0
+                iou_scores.append(iou_score)
+
+            total_labelled += n_labelled.item()
+
         for t1m, t1a in zip(top1_meters, top1_accs):
             t1m.update(t1a)
         for lm, lv in zip(loss_meters, losses):
             lm.update(float(lv))
+        for ioum, iou in zip(iou_meters, iou_scores):
+            ioum.update(float(iou))
 
         classifier_end.record()
         torch.cuda.synchronize()
@@ -649,7 +684,6 @@ def run_one_epoch(
             time_backward_meter.update(encoder_end.elapsed_time(backward_end))
             etime = start.elapsed_time(backward_end)
         else:
-            all_predictions.append(torch.stack([o.argmax(dim=1).cpu() for o in logits]))  # (n_clf, B, 518, 518)
             etime = start.elapsed_time(classifier_end)
 
         time_meter.update(etime)
@@ -661,11 +695,13 @@ def run_one_epoch(
         if (itr % log_freq == 0) or itr == len(data_loader) - 1:
             _agg_top1 = np.array([t1m.avg for t1m in top1_meters])
             _agg_loss = np.array([lm.avg for lm in loss_meters])
+            _agg_iou = np.array([ioum.avg for ioum in iou_meters])
             logger.info(
                 "["
                 + (f"{epoch + 1}/{num_epochs}, " if epoch is not None else "")
                 + f"{itr + 1:5d}/{len(data_loader):5d}]"
                 + f" top1: {_agg_top1.max():7.3f} [{_agg_top1.mean():7.3f}, {_agg_top1.min():7.3f}]"
+                + f" iou: {_agg_iou.max():7.3f} [{_agg_iou.mean():7.3f}, {_agg_iou.min():7.3f}]"
                 + f" loss: {_agg_loss.min():.3f} [{_agg_loss.mean():.3f}, {_agg_loss.max():.3f}]"
                 + f" [mem: {torch.cuda.max_memory_allocated() / 1024.**2:.2e} MB]"
                 + f" [lr[0][0]: {optimizers[0].param_groups[0]['lr']:.2e}"
@@ -693,7 +729,9 @@ def run_one_epoch(
                     f"{wandb_prefix}/stepwise/{partition}/duration/backward": time_backward_meter.val / 1000,
                     f"{wandb_prefix}/stepwise/{partition}/duration/overall": time.time() - t_end_batch,
                 }
-                for ckwargs, t1m, lm, opt in zip(classifiers_kwargs, top1_meters, loss_meters, optimizers):
+                for ckwargs, t1m, lm, ioum, opt in zip(
+                    classifiers_kwargs, top1_meters, loss_meters, iou_meters, optimizers
+                ):
                     lr = max(pg["lr"] for pg in opt.param_groups)
                     wd = opt.param_groups[0]["weight_decay"]
                     maybe_code = "" if len(classifiers_kwargs) == 1 else f"/{ckwargs['classifier_code']}"
@@ -701,26 +739,23 @@ def run_one_epoch(
                     log_dict[f"{wandb_prefix}/stepwise/{partition}{maybe_code}/wd"] = wd
                     log_dict[f"{wandb_prefix}/stepwise/{partition}{maybe_code}/loss"] = lm.val
                     log_dict[f"{wandb_prefix}/stepwise/{partition}{maybe_code}/top1"] = t1m.val
+                    log_dict[f"{wandb_prefix}/stepwise/{partition}{maybe_code}/iou"] = ioum.val
                 # Send to wandb
                 wandb.log(log_dict, step=total_batches)
 
         # Record the time when we finished this batch
         t_end_batch = time.time()
 
-    if not training:
-        all_predictions = torch.cat(all_predictions, dim=1) + 1
-        all_labels = torch.cat(all_labels, dim=0) + 1
-        iou_scores = []
-        for clf_predictions in all_predictions:
-            iou_metric = IoUMetric(150)
-            iou_metric.process(clf_predictions, all_labels)
-            iou_score = iou_metric.get_seg_metrics()["Mean_IoU"]
-            iou_scores.append(iou_score)
-        best_iou_score = max(iou_scores)
-        logger.info(f"{partition} best IoU score: {best_iou_score:.3f}")
-    else:
-        iou_scores = [None for _ in classifiers]
-        best_iou_score = None
+    # Overall IoU calculation for the epoch
+    pixaccs = []
+    iou_scores = []
+    for i in range(len(classifiers)):
+        pixacc = 100.0 * total_correct[i] / (total_labelled + 1e-9)
+        pixaccs.append(pixacc)
+        iou_score = (total_intersection[i] / (total_union[i] + 1e-9)).mean() * 100.0
+        iou_scores.append(iou_score)
+
+    best_iou_score = max(iou_scores)
 
     if use_wandb:
         # Throughput is the number of samples processed per second
@@ -743,20 +778,24 @@ def run_one_epoch(
         name_top1_by_type = {}
         loss_by_type = {}
         name_loss_by_type = {}
+        pixacc_by_type = {}
+        name_pixacc_by_type = {}
         iou_by_type = {}
         name_iou_by_type = {}
-        for ckwargs, t1m, lm, iou in zip(classifiers_kwargs, top1_meters, loss_meters, iou_scores):
+        for ckwargs, t1m, lm, pixacc, iou in zip(classifiers_kwargs, top1_meters, loss_meters, pixaccs, iou_scores):
             maybe_code = "" if len(classifiers_kwargs) == 1 else f"/{ckwargs['classifier_code']}"
             log_dict[f"{wandb_prefix}/epochwise/{partition}{maybe_code}/top1"] = t1m.avg
             log_dict[f"{wandb_prefix}/epochwise/{partition}{maybe_code}/loss"] = lm.avg
-            if iou is not None:
-                log_dict[f"{wandb_prefix}/epochwise/{partition}{maybe_code}/iou"] = iou
+            log_dict[f"{wandb_prefix}/epochwise/{partition}{maybe_code}/pixacc"] = pixacc
+            log_dict[f"{wandb_prefix}/epochwise/{partition}{maybe_code}/iou"] = iou
             clf_type = ckwargs["classifier_type"]
             if clf_type not in top1_by_type:
                 top1_by_type[clf_type] = t1m.avg
                 name_top1_by_type[clf_type] = ckwargs["classifier_code"]
                 loss_by_type[clf_type] = lm.avg
                 name_loss_by_type[clf_type] = ckwargs["classifier_code"]
+                pixacc_by_type[clf_type] = pixacc
+                name_pixacc_by_type[clf_type] = ckwargs["classifier_code"]
                 iou_by_type[clf_type] = iou
                 name_iou_by_type[clf_type] = ckwargs["classifier_code"]
             else:
@@ -766,7 +805,10 @@ def run_one_epoch(
                 if lm.avg < loss_by_type[clf_type]:
                     loss_by_type[clf_type] = lm.avg
                     name_loss_by_type[clf_type] = ckwargs["classifier_code"]
-                if iou is not None and (iou_by_type[clf_type] is None or iou > iou_by_type[clf_type]):
+                if pixacc > pixacc_by_type[clf_type]:
+                    pixacc_by_type[clf_type] = pixacc
+                    name_pixacc_by_type[clf_type] = ckwargs["classifier_code"]
+                if iou > iou_by_type[clf_type]:
                     iou_by_type[clf_type] = iou
                     name_iou_by_type[clf_type] = ckwargs["classifier_code"]
         for clf_type, top1 in top1_by_type.items():
@@ -775,10 +817,14 @@ def run_one_epoch(
         for clf_type, loss in loss_by_type.items():
             log_dict[f"{wandb_prefix}/epochwise/{partition}/best_{clf_type}/loss"] = loss
             log_dict[f"{wandb_prefix}/epochwise/{partition}/best_{clf_type}/loss_name"] = name_loss_by_type[clf_type]
+        for clf_type, pixacc in pixacc_by_type.items():
+            log_dict[f"{wandb_prefix}/epochwise/{partition}/best_{clf_type}/pixacc"] = pixacc
+            log_dict[f"{wandb_prefix}/epochwise/{partition}/best_{clf_type}/pixacc_name"] = name_pixacc_by_type[
+                clf_type
+            ]
         for clf_type, iou in iou_by_type.items():
-            if iou is not None:
-                log_dict[f"{wandb_prefix}/epochwise/{partition}/best_{clf_type}/iou"] = iou
-                log_dict[f"{wandb_prefix}/epochwise/{partition}/best_{clf_type}/iou_name"] = name_iou_by_type[clf_type]
+            log_dict[f"{wandb_prefix}/epochwise/{partition}/best_{clf_type}/iou"] = iou
+            log_dict[f"{wandb_prefix}/epochwise/{partition}/best_{clf_type}/iou_name"] = name_iou_by_type[clf_type]
         if training:
             log_dict[f"{wandb_prefix}/stepwise/{partition}/epoch"] = epoch
             log_dict[f"{wandb_prefix}/stepwise/{partition}/epoch_progress"] = epoch + 1
