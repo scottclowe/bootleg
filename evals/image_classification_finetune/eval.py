@@ -105,13 +105,13 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
     mixup = args_opt["mixup"]
     cutmix = args_opt["cutmix"]
     classifiers_kwargs = args_eval["classifiers"] = args_eval.get("classifiers", args_opt.get("multihead_kwargs"))
-    global_seed = args_eval.get("seed", 0)
 
     # -- ENCODER OVERWRITE ARGS
     drop_path_rate = args_eval["encoder"]["drop_path_rate"]
     remove_final_norm = args_eval["encoder"]["remove_final_norm"]
 
     # seed each GPU worker with the same seed, so we generate the same initial parameters (reseeded later)
+    global_seed = args_eval.get("seed", 0)
     np.random.seed(global_seed)
     torch.manual_seed(global_seed)
     torch.backends.cudnn.benchmark = True

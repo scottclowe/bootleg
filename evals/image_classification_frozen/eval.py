@@ -102,9 +102,9 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
         # https://github.com/facebookresearch/vjepa2/blob/c2963a4/evals/image_classification_frozen/eval.py#L286
         use_bfloat16 = args_opt["use_bfloat16"] = torch.float16
     classifiers_kwargs = args_eval["classifiers"] = args_eval.get("classifiers", args_opt.get("multihead_kwargs"))
-    global_seed = args_eval.get("seed", 0)
 
     # seed each GPU worker with the same seed, so we generate the same initial parameters (reseeded later)
+    global_seed = args_eval.get("seed", 0)
     np.random.seed(global_seed)
     torch.manual_seed(global_seed)
     torch.backends.cudnn.benchmark = True
