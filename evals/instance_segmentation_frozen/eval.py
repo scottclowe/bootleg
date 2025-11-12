@@ -245,7 +245,10 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
             wd_code = f"{ckwargs['start_wd']},{wd_code}"
         if ckwargs.get("wd_final") is not None and ckwargs["wd_final"] != ckwargs["wd_ref"]:
             wd_code = f"{wd_code},{ckwargs['wd_final']}"
-        classifier_code = f"{classifier_code}_lr{lr_code}_wd{wd_code}_wu{ckwargs['warmup']}"
+        dpr_code = f"{ckwargs['decoder_drop_path_rate']}"
+        dout_code = f"{ckwargs['decoder_dropout']}"
+
+        classifier_code = f"{classifier_code}_lr{lr_code}_wd{wd_code}_wu{ckwargs['warmup']}_dpr{dpr_code}_do{dout_code}"
 
         ckwargs["classifier_code"] = classifier_code
 
