@@ -226,7 +226,9 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
             remove_prefix_first=ckwargs["remove_prefix_first"],
         )
 
-        classifier_code = f"MT{ckwargs['decoder_depth']}x{decoder_emb_dim}"
+        extra = ""
+        extra += "," + ("pfx" if not ckwargs["remove_prefix_first"] else "nopfx")
+        classifier_code = f"MT({ckwargs['decoder_depth']}x{decoder_emb_dim},h{decoder_num_heads}{extra})"
         ckwargs["classifier_type"] = "MT"
         ckwargs["classifier_type_sh"] = "MT"
 
