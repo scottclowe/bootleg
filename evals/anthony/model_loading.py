@@ -2,7 +2,7 @@ import torch
 
 from evals.instance_segmentation_finetune.utils import resample_abs_pos_embed
 
-from .mae_vit import vit_base_patch16
+from .._common.mae.models_vit import vit_base_patch16
 
 
 def get_encoder(model_name):
