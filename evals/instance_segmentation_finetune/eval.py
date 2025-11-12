@@ -556,7 +556,13 @@ def run_one_epoch(
     for c in classifiers:
         c.train(mode=training)
 
-    patch_size = getattr(encoder, "patch_size", encoder.module.patch_size)
+    patch_size = None
+    if hasattr(encoder, "patch_size"):
+        patch_size = encoder.patch_size
+    elif hasattr(encoder, "module") and hasattr(encoder.module, "patch_size"):
+        patch_size = encoder.module.patch_size
+    else:
+        raise ValueError("Encoder does not have attribute 'patch_size'.")
 
     if criterion is None:
         criterion = torch.nn.CrossEntropyLoss(ignore_index=-1)
