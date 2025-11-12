@@ -4,15 +4,20 @@ from inspect import getsourcefile
 
 import torch
 
+from ..utils import resample_abs_pos_embed
 from . import models_vit
 
 model_name_to_url = {
-    "pretrain_vit_base": "https://dl.fbaipublicfiles.com/mae/pretrain/mae_pretrain_vit_base.pth",
-    "pretrain_vit_large": "https://dl.fbaipublicfiles.com/mae/pretrain/mae_pretrain_vit_large.pth",
-    "pretrain_vit_huge": "https://dl.fbaipublicfiles.com/mae/pretrain/mae_pretrain_vit_huge.pth",
-    "finetuned_vit_base": "https://dl.fbaipublicfiles.com/mae/finetune/mae_finetuned_vit_base.pth",
-    "finetuned_vit_large": "https://dl.fbaipublicfiles.com/mae/finetune/mae_finetuned_vit_large.pth",
-    "finetuned_vit_huge": "https://dl.fbaipublicfiles.com/mae/finetune/mae_finetuned_vit_huge.pth",
+    "mae_pretrain_vit_base": "https://dl.fbaipublicfiles.com/mae/pretrain/mae_pretrain_vit_base.pth",
+    "mae_pretrain_vit_large": "https://dl.fbaipublicfiles.com/mae/pretrain/mae_pretrain_vit_large.pth",
+    "mae_pretrain_vit_huge": "https://dl.fbaipublicfiles.com/mae/pretrain/mae_pretrain_vit_huge.pth",
+    "mae_finetuned_vit_base": "https://dl.fbaipublicfiles.com/mae/finetune/mae_finetuned_vit_base.pth",
+    "mae_finetuned_vit_large": "https://dl.fbaipublicfiles.com/mae/finetune/mae_finetuned_vit_large.pth",
+    "mae_finetuned_vit_huge": "https://dl.fbaipublicfiles.com/mae/finetune/mae_finetuned_vit_huge.pth",
+    "imagenet-mae-cross-vits-pretrain-wfm-mr0.75-kmr0.75-dd12-ep800-ui": "https://huggingface.co/longlian/CrossMAE/resolve/main/vits-mr0.75-kmr0.75-dd12/imagenet-mae-cross-vits-pretrain-wfm-mr0.75-kmr0.75-dd12-ep800-ui.pth",
+    "imagenet-mae-cross-vitb-pretrain-wfm-mr0.75-kmr0.75-dd12-ep800-ui": "https://huggingface.co/longlian/CrossMAE/resolve/main/vitb-mr0.75-kmr0.75-dd12/imagenet-mae-cross-vitb-pretrain-wfm-mr0.75-kmr0.75-dd12-ep800-ui.pth",
+    "imagenet-mae-cross-vitl-finetune-wfm-mr0.75-kmr0.75-dd12-ep800-ui": "https://huggingface.co/longlian/CrossMAE/resolve/main/vitl-mr0.75-kmr0.75-dd12/imagenet-mae-cross-vitl-finetune-wfm-mr0.75-kmr0.75-dd12-ep800-ui.pth",
+    "imagenet-mae-cross-vith-pretrain-wfm-mr0.75-kmr0.25-dd12-ep800-ui": "https://huggingface.co/longlian/CrossMAE/resolve/main/vith-mr0.75-kmr0.25-dd12/imagenet-mae-cross-vith-pretrain-wfm-mr0.75-kmr0.25-dd12-ep800-ui.pth",
 }
 model_name_to_weights = {k: v.split("/")[-1] for k, v in model_name_to_url.items()}
 
@@ -26,6 +31,8 @@ def load_pretrained_model(
     download=True,
     drop_path=0.0,
     global_pool=None,
+    img_size=224,
+    device=None,
 ):
     # Default with the SSL pretrained model
     if model_name.startswith("vit_"):
@@ -39,7 +46,7 @@ def load_pretrained_model(
         global_pool = False
         model_name = model_name[:-4]
     if global_pool is None:
-        global_pool = "pretrain" in model_name
+        global_pool = False
         print(f"Automatically selecting global_pool={global_pool}")
 
     model_name = model_name.replace("_base_patch16", "_base")
@@ -52,21 +59,31 @@ def load_pretrained_model(
         )
 
     print(f"Loading MAE model '{model_name}', with global_pool={global_pool}")
-    if "vit_base" in model_name:
+    if "vit_small" in model_name or "vits" in model_name:
+        model = models_vit.vit_small_patch16(
+            num_classes=0,
+            img_size=img_size,
+            drop_path_rate=drop_path,
+            global_pool=global_pool,
+        )
+    elif "vit_base" in model_name or "vitb" in model_name:
         model = models_vit.vit_base_patch16(
             num_classes=0,
+            img_size=img_size,
             drop_path_rate=drop_path,
             global_pool=global_pool,
         )
-    elif "vit_large" in model_name:
+    elif "vit_large" in model_name or "vitl" in model_name:
         model = models_vit.vit_large_patch16(
             num_classes=0,
+            img_size=img_size,
             drop_path_rate=drop_path,
             global_pool=global_pool,
         )
-    elif "vit_huge" in model_name:
+    elif "vit_huge" in model_name or "vith" in model_name:
         model = models_vit.vit_huge_patch14(
             num_classes=0,
+            img_size=img_size,
             drop_path_rate=drop_path,
             global_pool=global_pool,
         )
@@ -83,11 +100,27 @@ def load_pretrained_model(
     assert os.path.isfile(weight_path)
 
     print(f"=> loading checkpoint '{weight_path}'")
-    checkpoint = torch.load(weight_path, map_location="cpu")
+    checkpoint = torch.load(weight_path, weights_only=False, map_location="cpu")
 
     # rename moco pre-trained keys
     state_dict = checkpoint["model"]
     state_dict = {k: v for (k, v) in state_dict.items() if not k.startswith("head.")}
+
+    patch_size = 16
+    grid_size = (14, 14)
+
+    # Handle changes in pos_embed size
+    if img_size != 224:
+        new_grid_size = (img_size // patch_size, img_size // patch_size)
+        cls_pos_embed = state_dict["pos_embed"][:, :1]
+        new_pos_embed = resample_abs_pos_embed(
+            posemb=state_dict["pos_embed"][:, 1:],
+            new_size=new_grid_size,
+            old_size=grid_size,
+        )  # weights of interpolated pos embeddings
+        new_pos_embed = torch.cat([cls_pos_embed, new_pos_embed], dim=1)
+        state_dict["pos_embed"] = new_pos_embed
+        grid_size = new_grid_size
 
     msg = model.load_state_dict(state_dict, strict=False)
     print(msg)
@@ -105,4 +138,18 @@ def load_pretrained_model(
 
     print("=> loaded pre-trained model '{}'".format(weight_path))
 
-    return model
+    model.patch_size = patch_size
+    model.grid_size = grid_size
+    config = {
+        "model_name": model_name,
+        "patch_size": patch_size,
+        "cls_tokens": 0 if model.cls_token is None else model.cls_token.shape[1],
+        "reg_tokens": 0 if model.reg_token is None else model.reg_token.shape[1],
+        "use_rope": False,
+        "use_layer_scale": False,
+        "dataset_name": "ImageNet-1k",
+    }
+
+    if device is not None:
+        model = model.to(device)
+    return model, config

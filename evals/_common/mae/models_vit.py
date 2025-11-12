@@ -30,6 +30,8 @@ class VisionTransformer(timm.models.vision_transformer.VisionTransformer):
             self.fc_norm = norm_layer(embed_dim)
 
             self.norm = nn.Identity()  # remove the original norm
+        else:
+            self.fc_norm = nn.Identity()
 
         self.num_heads = kwargs.get("num_heads", self.blocks[0].attn.num_heads)
 
@@ -46,6 +48,9 @@ class VisionTransformer(timm.models.vision_transformer.VisionTransformer):
             x = blk(x)
 
         return self.norm(x)
+
+    def forward(self, x, *args, **kwargs):
+        return self.forward_features(x, *args, **kwargs)
 
 
 def vit_small_patch16(**kwargs):

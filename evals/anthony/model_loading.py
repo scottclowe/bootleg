@@ -1,6 +1,6 @@
 import torch
 
-from evals.instance_segmentation_finetune.utils import resample_abs_pos_embed
+from evals._common.utils import resample_abs_pos_embed
 
 from .._common.mae.models_vit import vit_base_patch16
 

@@ -33,6 +33,7 @@ from torch.nn.parallel import DistributedDataParallel
 
 from evals._common import lr_decay
 from evals._common.helper import init_model, load_checkpoint
+from evals._common.mae.api import load_pretrained_model as load_pretrained_mae_model
 from evals.image_classification_frozen.eval import make_dataloader, run_one_epoch
 from src.models.classifiers import make_classifier_head
 from src.utils.distributed import init_distributed
@@ -47,9 +48,15 @@ pp = pprint.PrettyPrinter(indent=4)
 DEFAULT_NORMALIZATION = ((0.485, 0.456, 0.406), (0.229, 0.224, 0.225))
 
 
-def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=None):
+def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=None, third_party_checkpoint=None):
 
-    if pretrained_checkpoint is not None:
+    if third_party_checkpoint is not None:
+        logger.info(
+            f"Using third-party checkpoint override: {third_party_checkpoint} with checkpoint {pretrained_checkpoint}"
+        )
+        args_eval["pretrain"]["folder"] = os.path.join(str(third_party_checkpoint), pretrained_checkpoint)
+        args_eval["pretrain"]["checkpoint"] = pretrained_checkpoint
+    elif pretrained_checkpoint is not None:
         logger.info(f"Using pretrained checkpoint override: {pretrained_checkpoint}")
         pretrain_folder, ckp_fname = os.path.split(pretrained_checkpoint)
         args_eval["pretrain"]["folder"] = pretrain_folder
@@ -158,24 +165,34 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
     # Initialize model
 
     # -- pretrained encoder
-    encoder, pretraining_info = init_model(
-        crop_size=resolution,
-        device=device,
-        pretrained=pretrained_path,
-        model_name=model_name,
-        patch_size=patch_size,
-        cls_tokens=cls_tokens,
-        reg_tokens=reg_tokens,
-        drop_path_rate=drop_path_rate,
-        remove_final_norm=remove_final_norm,
-        # frames_per_clip=frames_per_clip,
-        # tubelet_size=tubelet_size,
-        # uniform_power=uniform_power,
-        checkpoint_key=checkpoint_key,
-        # use_SiLU=use_SiLU,
-        # tight_SiLU=tight_SiLU,
-        use_sdpa=use_sdpa,
-    )
+    if third_party_checkpoint is not None:
+        encoder, config = load_pretrained_mae_model(pretrained_checkpoint, img_size=resolution, device=device)
+        pretraining_info = {
+            "config": {
+                "meta": config,
+                "mask": {"patch_size": config["patch_size"]},
+                "data": {"dataset_name": config["dataset_name"]},
+            }
+        }
+    else:
+        encoder, pretraining_info = init_model(
+            crop_size=resolution,
+            device=device,
+            pretrained=pretrained_path,
+            model_name=model_name,
+            patch_size=patch_size,
+            cls_tokens=cls_tokens,
+            reg_tokens=reg_tokens,
+            drop_path_rate=drop_path_rate,
+            remove_final_norm=remove_final_norm,
+            # frames_per_clip=frames_per_clip,
+            # tubelet_size=tubelet_size,
+            # uniform_power=uniform_power,
+            checkpoint_key=checkpoint_key,
+            # use_SiLU=use_SiLU,
+            # tight_SiLU=tight_SiLU,
+            use_sdpa=use_sdpa,
+        )
 
     if model_name is None:
         model_name = args_eval["pretrain"]["model_name"] = pretraining_info["config"]["meta"]["model_name"]
@@ -187,7 +204,8 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
         reg_tokens = args_eval["pretrain"]["reg_tokens"] = pretraining_info["config"]["meta"].get("reg_tokens", 0)
     args_eval["pretrain"]["use_rope"] = pretraining_info["config"]["meta"].get("use_rope", False)
     args_eval["pretrain"]["use_layer_scale"] = pretraining_info["config"]["meta"].get("use_layer_scale", False)
-    args_eval["pretrain"]["epoch"] = pretraining_info["epoch"]
+    if "epoch" in pretraining_info:
+        args_eval["pretrain"]["epoch"] = pretraining_info["epoch"]
     if pretraining_info["config"] is None:
         pass
     elif "dataset_name" in pretraining_info["config"]["data"]:
@@ -404,11 +422,17 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
             tags.append(f"{classifier_type}_finetune")
         if classifier_type_sh != "_inconsistent":
             tags.append(f"{classifier_type_sh}_finetune")
+        extra_config = {}
+        if pretraining_info is not None:
+            if "run_id" in pretraining_info:
+                extra_config["pretrain_id"] = pretraining_info["run_id"]
+            if "epoch" in pretraining_info:
+                extra_config["pretrain_epoch"] = pretraining_info["epoch"]
         wandb_args = {
             "project": "xjepa",
             "name": wandb_run_name,
             "id": wandb_run_id,
-            "config": dict(args_eval, pretrain_id=pretraining_info["run_id"], pretrain_epoch=pretraining_info["epoch"]),
+            "config": dict(args_eval, **extra_config),
             "dir": folder,
             "job_type": "finetune",
             "tags": tags,

@@ -34,6 +34,7 @@ from torch.nn.parallel import DistributedDataParallel
 
 from evals._common import lr_decay
 from evals._common.helper import init_model, load_checkpoint
+from evals._common.mae.api import load_pretrained_model as load_pretrained_mae_model
 from evals.image_classification_finetune.eval import (
     CosineWDSchedule,
     WarmupCosineLRSchedule,
@@ -41,9 +42,9 @@ from evals.image_classification_finetune.eval import (
 from src.utils.distributed import AllReduce, init_distributed
 from src.utils.logging import AverageMeter, CSVLogger
 
+from .._common.utils import resample_abs_pos_embed
 from . import segmentation
 from .ade20k import get_ADE
-from .utils import resample_abs_pos_embed
 
 logging.basicConfig()
 logger = logging.getLogger()
@@ -52,9 +53,15 @@ logger.setLevel(logging.INFO)
 pp = pprint.PrettyPrinter(indent=4)
 
 
-def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=None):
+def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=None, third_party_checkpoint=None):
 
-    if pretrained_checkpoint is not None:
+    if third_party_checkpoint is not None:
+        logger.info(
+            f"Using third-party checkpoint override: {third_party_checkpoint} with checkpoint {pretrained_checkpoint}"
+        )
+        args_eval["pretrain"]["folder"] = os.path.join(str(third_party_checkpoint), pretrained_checkpoint)
+        args_eval["pretrain"]["checkpoint"] = pretrained_checkpoint
+    elif pretrained_checkpoint is not None:
         logger.info(f"Using pretrained checkpoint override: {pretrained_checkpoint}")
         pretrain_folder, ckp_fname = os.path.split(pretrained_checkpoint)
         args_eval["pretrain"]["folder"] = pretrain_folder
@@ -158,29 +165,43 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
     # Initialize model
 
     # -- pretrained encoder
-    encoder, pretraining_info = init_model(
-        crop_size=resolution,
-        device=device,
-        pretrained=pretrained_path,
-        model_name=model_name,
-        patch_size=patch_size,
-        cls_tokens=cls_tokens,
-        reg_tokens=reg_tokens,
-        drop_path_rate=drop_path_rate,
-        remove_final_norm=remove_final_norm,
-        # frames_per_clip=frames_per_clip,
-        # tubelet_size=tubelet_size,
-        # uniform_power=uniform_power,
-        checkpoint_key=checkpoint_key,
-        # use_SiLU=use_SiLU,
-        # tight_SiLU=tight_SiLU,
-        use_sdpa=use_sdpa,
-    )
-    # Interpolate pos embeddings
-    patch_size = args_eval["pretrain"]["patch_size"] = encoder.patch_size
-    grid_size = (resolution // patch_size, resolution // patch_size)
-    encoder.pos_embed = resample_abs_pos_embed(posemb=encoder.pos_embed, old_size=encoder.grid_size, new_size=grid_size)
-    encoder.grid_size = grid_size
+    if third_party_checkpoint is not None:
+        encoder, config = load_pretrained_mae_model(pretrained_checkpoint, img_size=resolution, device=device)
+        pretraining_info = {
+            "config": {
+                "meta": config,
+                "mask": {"patch_size": config["patch_size"]},
+                "data": {"dataset_name": config["dataset_name"]},
+            }
+        }
+        patch_size = encoder.patch_size
+        grid_size = encoder.grid_size
+    else:
+        encoder, pretraining_info = init_model(
+            crop_size=resolution,
+            device=device,
+            pretrained=pretrained_path,
+            model_name=model_name,
+            patch_size=patch_size,
+            cls_tokens=cls_tokens,
+            reg_tokens=reg_tokens,
+            drop_path_rate=drop_path_rate,
+            remove_final_norm=remove_final_norm,
+            # frames_per_clip=frames_per_clip,
+            # tubelet_size=tubelet_size,
+            # uniform_power=uniform_power,
+            checkpoint_key=checkpoint_key,
+            # use_SiLU=use_SiLU,
+            # tight_SiLU=tight_SiLU,
+            use_sdpa=use_sdpa,
+        )
+        # Interpolate pos embeddings
+        patch_size = args_eval["pretrain"]["patch_size"] = encoder.patch_size
+        grid_size = (resolution // patch_size, resolution // patch_size)
+        encoder.pos_embed = resample_abs_pos_embed(
+            posemb=encoder.pos_embed, old_size=encoder.grid_size, new_size=grid_size
+        )
+        encoder.grid_size = grid_size
 
     if model_name is None:
         model_name = args_eval["pretrain"]["model_name"] = pretraining_info["config"]["meta"]["model_name"]
@@ -190,7 +211,8 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
         reg_tokens = args_eval["pretrain"]["reg_tokens"] = pretraining_info["config"]["meta"].get("reg_tokens", 0)
     args_eval["pretrain"]["use_rope"] = pretraining_info["config"]["meta"].get("use_rope", False)
     args_eval["pretrain"]["use_layer_scale"] = pretraining_info["config"]["meta"].get("use_layer_scale", False)
-    args_eval["pretrain"]["epoch"] = pretraining_info["epoch"]
+    if "epoch" in pretraining_info:
+        args_eval["pretrain"]["epoch"] = pretraining_info["epoch"]
     if pretraining_info["config"] is None:
         pass
     elif "dataset_name" in pretraining_info["config"]["data"]:
@@ -384,11 +406,17 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
                 wandb_run_id = os.environ["SLURM_CLUSTER_NAME"] + "." + wandb_run_id
         tags = ["eval", "instance_segmentation", "instance_segmentation_finetune", "finetune", eval_tag]
 
+        extra_config = {}
+        if pretraining_info is not None:
+            if "run_id" in pretraining_info:
+                extra_config["pretrain_id"] = pretraining_info["run_id"]
+            if "epoch" in pretraining_info:
+                extra_config["pretrain_epoch"] = pretraining_info["epoch"]
         wandb_args = {
             "project": "xjepa",
             "name": wandb_run_name,
             "id": wandb_run_id,
-            "config": dict(args_eval, pretrain_id=pretraining_info["run_id"], pretrain_epoch=pretraining_info["epoch"]),
+            "config": dict(args_eval, **extra_config),
             "dir": folder,
             "job_type": "finetune",
             "tags": tags,
@@ -590,6 +618,10 @@ def run_one_epoch(
     total_intersection = [torch.zeros(num_class, device="cpu") for _ in classifiers]
     total_union = [torch.zeros(num_class, device="cpu") for _ in classifiers]
 
+    encoder_kwargs = {}
+    if hasattr(encoder, "module") and hasattr(encoder.module, "reg_tokens") or hasattr(encoder, "reg_tokens"):
+        encoder_kwargs["remove_reg_tokens"] = False
+
     # Initialize batch timer
     t_start_epoch = t_end_batch = time.time()
 
@@ -619,7 +651,7 @@ def run_one_epoch(
                 encoder_end = torch.cuda.Event(enable_timing=True)
                 classifier_end = torch.cuda.Event(enable_timing=True)
                 start.record()
-                features = encoder(imgs, remove_reg_tokens=False)
+                features = encoder(imgs, **encoder_kwargs)
                 encoder_end.record()
                 torch.cuda.synchronize()
                 if itr == 0:
