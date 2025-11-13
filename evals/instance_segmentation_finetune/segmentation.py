@@ -60,18 +60,21 @@ class MaskTransformer(nn.Module):
         self.decoder_norm = nn.LayerNorm(d_model)
         self.mask_norm = nn.LayerNorm(n_cls)
 
-        self.apply(init_weights)
-        trunc_normal_(self.cls_emb, std=0.02)
+        self.init_weights()
 
     @torch.jit.ignore
     def no_weight_decay(self):
         return {"cls_emb"}
 
+    def init_weights(self):
+        self.apply(init_weights)
+        trunc_normal_(self.cls_emb, std=0.02)
+
     def forward(self, x, im_size):
         H, W = im_size
         GS = H // self.patch_size
 
-        if self.num_prefix and self.remove_prefix_first:
+        if self.num_prefix > 0 and self.remove_prefix_first:
             x = x[:, self.num_prefix :]
 
         x = self.proj_dec(x)
@@ -80,7 +83,7 @@ class MaskTransformer(nn.Module):
         for blk in self.blocks:
             x = blk(x)
 
-        if self.num_prefix and not self.remove_prefix_first:
+        if self.num_prefix > 0 and not self.remove_prefix_first:
             x = x[:, self.num_prefix :]
 
         x = self.decoder_norm(x)
