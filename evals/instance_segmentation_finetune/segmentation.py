@@ -5,7 +5,6 @@ from einops import rearrange
 from timm.models.layers import trunc_normal_
 
 from src.models.utils.modules import Block
-from src.models.utils.pos_embs import get_2d_sincos_pos_embed
 
 
 def init_weights(m):
@@ -30,10 +29,8 @@ class MaskTransformer(nn.Module):
         mlp_ratio=4.0,
         drop_path_rate=0.0,
         dropout=0.0,
-        grid_size=(32, 32),
         num_prefix=1,
         remove_prefix_first=True,
-        use_pos_embed=False,
     ):
         super().__init__()
         self.d_encoder = d_encoder
@@ -43,19 +40,8 @@ class MaskTransformer(nn.Module):
         self.d_model = d_model
         self.mlp_ratio = mlp_ratio
         self.scale = d_model**-0.5
-        self.grid_size = grid_size
         self.num_prefix = num_prefix
         self.remove_prefix_first = remove_prefix_first
-
-        self.proj_dec = nn.Linear(d_encoder, d_model)
-
-        if use_pos_embed:
-            num_patches = grid_size[0] * grid_size[1]
-            self.pos_embed = nn.Parameter(torch.zeros(1, num_patches, d_model), requires_grad=False)
-        else:
-            self.pos_embed = None
-
-        self.cls_emb = nn.Parameter(torch.randn(1, n_cls, d_model))
 
         dpr = [x.item() for x in torch.linspace(0, drop_path_rate, n_layers)]
         self.blocks = nn.ModuleList(
@@ -64,6 +50,9 @@ class MaskTransformer(nn.Module):
                 for i in range(n_layers)
             ]
         )
+
+        self.cls_emb = nn.Parameter(torch.randn(1, n_cls, d_model))
+        self.proj_dec = nn.Linear(d_encoder, d_model)
 
         self.proj_patch = nn.Parameter(self.scale * torch.randn(d_model, d_model))
         self.proj_classes = nn.Parameter(self.scale * torch.randn(d_model, d_model))
@@ -80,40 +69,21 @@ class MaskTransformer(nn.Module):
     def init_weights(self):
         self.apply(init_weights)
         trunc_normal_(self.cls_emb, std=0.02)
-        if self.pos_embed is not None:
-            self._init_pos_embed(self.pos_embed.data)  # sincos pos-embed
-
-    def _init_pos_embed(self, pos_embed):
-        embed_dim = pos_embed.size(-1)
-        grid_size = self.grid_size[0]
-        sincos = get_2d_sincos_pos_embed(embed_dim, grid_size, cls_token=False)
-        pos_embed.copy_(torch.from_numpy(sincos).float().unsqueeze(0))
 
     def forward(self, x, im_size):
         H, W = im_size
         GS = H // self.patch_size
 
-        removed_prefix = False
         if self.num_prefix > 0 and self.remove_prefix_first:
             x = x[:, self.num_prefix :]
-            removed_prefix = True
 
         x = self.proj_dec(x)
-
-        if self.pos_embed is not None:
-            if self.num_prefix > 0 and not removed_prefix:
-                x_prefix = x[:, : self.num_prefix]
-                x = x[:, self.num_prefix :]
-            x += self.pos_embed
-            if self.num_prefix > 0 and not removed_prefix:
-                x = torch.cat((x_prefix, x), 1)
-
         cls_emb = self.cls_emb.expand(x.size(0), -1, -1)
         x = torch.cat((x, cls_emb), 1)
         for blk in self.blocks:
             x = blk(x)
 
-        if self.num_prefix > 0 and not removed_prefix:
+        if self.num_prefix > 0 and not self.remove_prefix_first:
             x = x[:, self.num_prefix :]
 
         x = self.decoder_norm(x)

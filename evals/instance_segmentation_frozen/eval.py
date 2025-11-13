@@ -234,7 +234,6 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
         decoder_emb_dim = ckwargs.get("decoder_emb_dim", None)
         if decoder_emb_dim is None:
             decoder_emb_dim = encoder.embed_dim
-        ckwargs["use_pos_embed"] = ckwargs.get("use_pos_embed", False)
         classifier = segmentation.MaskTransformer(
             n_cls=num_classes,
             patch_size=patch_size,
@@ -245,15 +244,12 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
             mlp_ratio=ckwargs.get("decoder_mlp_ratio", 4.0),
             drop_path_rate=ckwargs["decoder_drop_path_rate"],
             dropout=ckwargs["decoder_dropout"],
-            grid_size=grid_size,
             num_prefix=cls_tokens + reg_tokens,
             remove_prefix_first=ckwargs["remove_prefix_first"],
-            use_pos_embed=ckwargs["use_pos_embed"],
         )
 
         extra = ""
         extra += "," + ("pfx" if not ckwargs["remove_prefix_first"] else "nopfx")
-        extra += ",pos" if ckwargs["use_pos_embed"] else ""
         classifier_code = f"MT({ckwargs['decoder_depth']}x{decoder_emb_dim},h{decoder_num_heads}{extra})"
         ckwargs["classifier_type"] = "MT"
         ckwargs["classifier_type_sh"] = "MT"
