@@ -66,7 +66,12 @@ def make_imagenet1k(
     if subset_file is not None:
         dataset = ImageNetSubset(dataset, subset_file)
     logger.info("ImageNet dataset created")
-    dist_sampler = torch.utils.data.distributed.DistributedSampler(dataset=dataset, num_replicas=world_size, rank=rank)
+    dist_sampler = torch.utils.data.distributed.DistributedSampler(
+        dataset=dataset,
+        num_replicas=world_size,
+        rank=rank,
+        drop_last=drop_last,
+    )
     loader_class = MultiEpochsDataLoader if use_multi_epochs_loader else torch.utils.data.DataLoader
     data_loader = loader_class(
         dataset,
