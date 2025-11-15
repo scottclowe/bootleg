@@ -377,7 +377,7 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
             if "epoch" in pretraining_info:
                 extra_config["pretrain_epoch"] = pretraining_info["epoch"]
         wandb_args = {
-            "project": "xjepa",
+            "project": "bootleg",
             "name": wandb_run_name,
             "id": wandb_run_id,
             "config": dict(args_eval, **extra_config),

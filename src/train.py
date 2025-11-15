@@ -443,7 +443,7 @@ def main(args, resume_preempt=False, timeout=None):
             if wandb_run_id is not None and os.environ.get("SLURM_CLUSTER_NAME", "") != "":
                 wandb_run_id = os.environ["SLURM_CLUSTER_NAME"] + "." + wandb_run_id
         wandb_args = {
-            "project": "xjepa",
+            "project": "bootleg",
             "name": wandb_run_name,
             "id": wandb_run_id,
             "config": args,
