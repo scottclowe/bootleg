@@ -178,6 +178,7 @@ def main(args, resume_preempt=False, timeout=None):
     debias_ema = args["optimization"]["debias_ema"] = args["optimization"].get(
         "debias_ema", False
     )  # whether to debias the EMA for target_encoder
+    ema_scale_bs = args["optimization"].get("ema_scale_bs", False)  # Whether to scale EMA for batch size vs 2048
     opt_name = args["optimization"]["optimizer"] = args["optimization"].get("optimizer", "AdamW")
     opt_betas = args["optimization"]["optimizer_betas"] = args["optimization"].get("optimizer_betas", (0.9, 0.999))
     ipe_scale = args["optimization"]["ipe_scale"]  # scheduler scale factor (def: 1.0)
@@ -224,6 +225,9 @@ def main(args, resume_preempt=False, timeout=None):
 
     if num_enc_masks > 1 and num_target_groups > 1:
         raise NotImplementedError("Masking with multiple encoder masks and multiple target groups is not supported.")
+
+    if ema_scale_bs:
+        ema = [x ** (total_batch_size / 2048) for x in ema]
 
     try:
         mp.set_start_method("spawn")
