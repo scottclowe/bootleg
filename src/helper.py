@@ -245,6 +245,7 @@ def init_opt(
     use_grad_scaler=False,
     ipe_scale=1.25,
     total_batch_size=2048,
+    opt_betas_scale_bs=False,
 ):
     param_groups = [
         {"params": (p for n, p in encoder.named_parameters() if ("bias" not in n) and (len(p.shape) != 1))},
@@ -264,6 +265,8 @@ def init_opt(
     if opt_name != "AdamW":
         raise ValueError(f"Unsupported optimizer: {opt_name}")
     logger.info("Using AdamW")
+    if opt_betas_scale_bs:
+        opt_betas = tuple(beta ** (total_batch_size / 2048) for beta in opt_betas)
     optimizer = torch.optim.AdamW(param_groups, betas=opt_betas)
     scheduler = WarmupCosineSchedule(
         optimizer,

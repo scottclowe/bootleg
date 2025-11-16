@@ -181,6 +181,7 @@ def main(args, resume_preempt=False, timeout=None):
     ema_scale_bs = args["optimization"].get("ema_scale_bs", False)  # Whether to scale EMA for batch size vs 2048
     opt_name = args["optimization"]["optimizer"] = args["optimization"].get("optimizer", "AdamW")
     opt_betas = args["optimization"]["optimizer_betas"] = args["optimization"].get("optimizer_betas", (0.9, 0.999))
+    opt_betas_scale_bs = args["optimization"].get("optimizer_betas_scale_bs", False)  # scale opt betas for batch size
     ipe_scale = args["optimization"]["ipe_scale"]  # scheduler scale factor (def: 1.0)
     wd = float(args["optimization"]["weight_decay"])
     final_wd = float(args["optimization"]["final_weight_decay"])
@@ -402,6 +403,7 @@ def main(args, resume_preempt=False, timeout=None):
         ipe_scale=ipe_scale,
         use_grad_scaler=use_grad_scaler,
         total_batch_size=total_batch_size,
+        opt_betas_scale_bs=opt_betas_scale_bs,
     )
     # Because we used CUDA_VISIBLE_DEVICES to restrict the visible devices to only a
     # single GPU, this GPU worker's device index is always 0, no matter its global rank.
