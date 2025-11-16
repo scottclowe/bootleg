@@ -677,7 +677,7 @@ def run_one_epoch(
             for i, o in enumerate(logits):
                 preds = o.argmax(dim=1)
                 n_correct = ((preds == labels) & is_labelled).sum()
-                dist.reduce(n_correct, dst=0, async_op=True)
+                h = dist.reduce(n_correct, dst=0, async_op=True)
                 preds = preds * is_labelled
                 intersection = preds * (preds == labels)
 
@@ -685,9 +685,9 @@ def run_one_epoch(
                 area_pred = torch.histc(preds.float(), bins=num_class, max=num_class, min=1)
                 area_lab = torch.histc(labels.float(), bins=num_class, max=num_class, min=1)
                 area_union = area_pred + area_lab - area_inter
-                dist.reduce(area_inter, dst=0, async_op=True)
-                dist.reduce(area_union, dst=0, async_op=True)
-
+                dist.reduce(area_inter, dst=0)
+                dist.reduce(area_union, dst=0)
+                h.wait()  # area_union was synchronous, so shouldn't have to wait, but just in case
                 total_correct[i] += n_correct.item()
                 total_intersection[i] += area_inter.cpu()
                 total_union[i] += area_union.cpu()
