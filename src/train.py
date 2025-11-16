@@ -594,6 +594,7 @@ def main(args, resume_preempt=False, timeout=None):
             loss = 0.5 * (F.l1_loss(z, h, reduction=reduction) + F.mse_loss(z, h, reduction=reduction))
         else:
             raise ValueError(f"Unknown loss function: {loss_name}")
+        async_handles = []
         if compute_components:
             # Reshape loss to (num_target_groups, num_pred_masks_per_target_group, batch, tokens, feature)
             if not stack_pred_masks:
@@ -607,7 +608,7 @@ def main(args, resume_preempt=False, timeout=None):
                 loss_components = split_into_target_components(loss.detach().clone())
             if dist.is_initialized() and world_size > 1:
                 loss_components /= world_size
-                dist.reduce(loss_components, dst=0, async_op=True)
+                async_handles.append(dist.reduce(loss_components, dst=0, async_op=True))
             loss = loss.mean()  # Mean over feature dim
         else:
             loss_components = None
@@ -615,6 +616,7 @@ def main(args, resume_preempt=False, timeout=None):
             loss = AllReduce.apply(loss)
         if dummy_loss is None:
             dummy_loss = loss
+        [h.wait() for h in async_handles]
         return dummy_loss, loss, loss_components
 
     loss_fn = partial(generalized_loss_fn, loss_name=loss_name)
