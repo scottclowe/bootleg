@@ -2,7 +2,6 @@
 Instance segmentation metrics.
 """
 
-import numpy as np
 import torch
 
 
@@ -41,7 +40,7 @@ class IoUMetric:
         self.total_union += union
 
     def get_seg_metrics(self):
-        pixAcc = 1.0 * self.total_correct / (np.spacing(1) + self.total_label)
-        IoU = 1.0 * self.total_inter / (np.spacing(1) + self.total_union)
+        pixAcc = 1.0 * self.total_correct / torch.max(torch.tensor(1), self.total_label)
+        IoU = 1.0 * self.total_inter / torch.max(torch.tensor(1), self.total_union)
         mIoU = IoU.mean()
         return {"Pixel_Accuracy": pixAcc, "Mean_IoU": mIoU, "Class_IoU": dict(zip(range(self.num_class), IoU))}

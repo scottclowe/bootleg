@@ -692,7 +692,7 @@ def run_one_epoch(
                 total_intersection[i] += area_inter.cpu()
                 total_union[i] += area_union.cpu()
 
-                iou_score = (area_inter / (area_union + 1e-9)).mean() * 100.0
+                iou_score = (area_inter / torch.max(torch.tensor(1), area_union)).mean() * 100.0
                 iou_scores.append(iou_score)
 
             total_labelled += n_labelled.item()
@@ -794,9 +794,9 @@ def run_one_epoch(
     pixaccs = []
     iou_scores = []
     for i in range(len(classifiers)):
-        pixacc = 100.0 * total_correct[i] / (total_labelled + 1e-9)
+        pixacc = 100.0 * total_correct[i] / torch.max(torch.tensor(1), total_labelled)
         pixaccs.append(pixacc)
-        iou_score = (total_intersection[i] / (total_union[i] + 1e-9)).mean() * 100.0
+        iou_score = (total_intersection[i] / torch.max(torch.tensor(1), total_union[i])).mean() * 100.0
         iou_scores.append(iou_score)
 
     best_iou_score = max(iou_scores)
