@@ -59,7 +59,7 @@ logging.basicConfig(stream=sys.stdout, level=logging.INFO)
 logger = logging.getLogger()
 
 
-def main(args, resume_preempt=False, timeout=None):
+def main(args, resume_preempt=False, timeout=None, fork_path=None):
 
     # ----------------------------------------------------------------------- #
     #  PASSED IN PARAMS FROM CONFIG FILE
@@ -250,21 +250,32 @@ def main(args, resume_preempt=False, timeout=None):
     log_file = os.path.join(folder, f"{tag}_r{rank}.csv")
     save_path = os.path.join(folder, f"{tag}" r"-ep{epoch}.pth.tar")
     latest_path = os.path.join(folder, f"{tag}-latest.pth.tar")
-    load_path = None
+    possible_ckpt_paths = []
     if load_model:
-        load_path = os.path.join(folder, r_file) if r_file is not None else latest_path
-        if os.path.exists(load_path):
-            if r_file is not None:
-                logger.info(f"Will load checkpoint from {load_path}")
-            else:
-                logger.info(f"Will load latest checkpoint from {load_path}")
-            pass
-        elif os.path.exists(load_model) and str(load_model) != "True":
-            load_path = load_model
-            logger.info(f"Loading initial checkpoint from {load_path}")
-        else:
-            logger.info(f"Checkpoint not found at {load_path}")
-            load_model = False
+        possible_ckpt_paths.append(latest_path)
+    if r_file is not None:
+        r_file = os.path.join(folder, r_file)
+        possible_ckpt_paths.append(r_file)
+    if str(load_model) not in {"True", "False"}:
+        possible_ckpt_paths.append(load_model)
+    if fork_path is not None:
+        if os.path.abspath(fork_path) == os.path.abspath(latest_path):
+            raise ValueError(
+                "Fork path can not be the same as the resume latest path:\n"
+                f"  fork_path:{fork_path}\n  latest_path:{latest_path}"
+            )
+        possible_ckpt_paths.append(fork_path)
+    load_model = False
+    load_path = None
+    for possible_ckpt_path in possible_ckpt_paths:
+        if os.path.exists(possible_ckpt_path):
+            load_model = True
+            load_path = possible_ckpt_path
+            logger.info(f"Will load checkpoint from {possible_ckpt_path}")
+            break
+    else:
+        if len(possible_ckpt_paths) > 0:
+            logger.info(f"Checkpoint not found at {possible_ckpt_paths}")
 
     # -- make csv_logger
     csv_logger = CSVLogger(
@@ -444,6 +455,11 @@ def main(args, resume_preempt=False, timeout=None):
         import wandb
 
         wandb_run_name = os.path.basename(folder.strip("/"))
+        if load_path == fork_path:
+            resume_wandb_run_id = wandb_run_id
+            wandb_run_id = None
+        else:
+            resume_wandb_run_id = None
         if wandb_run_id is None:
             wandb_run_id = os.environ.get("SLURM_JOB_ID", None)
             if wandb_run_id is not None and os.environ.get("SLURM_CLUSTER_NAME", "") != "":
@@ -459,6 +475,9 @@ def main(args, resume_preempt=False, timeout=None):
         }
         if start_epoch == 0:
             wandb_args["resume"] = "never"
+        elif load_path == fork_path:
+            total_batches = start_epoch * ipe
+            wandb_args["fork_from"] = f"{resume_wandb_run_id}?_step={total_batches}"
         elif wandb_run_id is not None:
             total_batches = start_epoch * ipe
             # wandb_args["resume_from"] = f"{wandb_run_id}?_step={total_batches}"

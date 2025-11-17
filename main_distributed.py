@@ -46,6 +46,7 @@ parser.add_argument(
     "--exclude", type=str, help="Explicitly exclude certain nodes from the resources granted to the job."
 )
 parser.add_argument("--resume-from", type=str, help="path to checkpoint to resume from")
+parser.add_argument("--fork-from", type=str, help="path to checkpoint to resume from")
 parser.add_argument("--replace", type=str, help="ID of job(s) to replace in the queue")
 
 
@@ -57,12 +58,14 @@ class Trainer:
         load_model=None,
         cpus_per_task=8,
         timeout=None,
+        fork_path=None,
         replace=None,
     ):
         self.fname = fname
         self.load_model = load_model
         self.cpus_per_task = cpus_per_task
         self.timeout = timeout
+        self.fork_path = fork_path
         self.replace = replace
 
         # Initialize node tracker
@@ -109,7 +112,7 @@ class Trainer:
 
         try:
             # Run training
-            app_main(args=params, resume_preempt=resume_preempt, timeout=self.timeout)
+            app_main(args=params, resume_preempt=resume_preempt, timeout=self.timeout, fork_path=self.fork_path)
 
             # Success! Clear failure records
             logger.info("Training completed successfully!")
@@ -212,6 +215,7 @@ def launch():
                 args.resume_from,
                 cpus_per_task=args.cpus_per_task,
                 timeout=args.time,
+                fork_path=args.fork_from,
                 replace=args.replace,
             )
             job = executor.submit(
