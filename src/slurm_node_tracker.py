@@ -9,8 +9,10 @@ Thread-safe and multi-process safe using filelock.
 import json
 import logging
 import os
+import random
 import re
 import socket
+import string
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Dict, List, Optional
@@ -205,6 +207,8 @@ class NodeFailureTracker:
         """
         Record a successful run for the current node(s), clearing failures if configured.
         """
+        # Don't do anything on a  success
+        return
         current_nodes = self.get_current_nodes()
         if not current_nodes:
             logger.warning("No current nodes to record success for")
@@ -492,9 +496,10 @@ class NodeFailureTracker:
         """
         self.state_file.parent.mkdir(parents=True, exist_ok=True)
 
+        # Write to temporary file first, in case of collision with other workers
+        salt = "".join(random.choices(string.ascii_letters + string.digits, k=8))
+        temp_file = self.state_file.with_suffix(salt + ".tmp")
         try:
-            # Write to temporary file first (atomic write)
-            temp_file = self.state_file.with_suffix(".tmp")
             with open(temp_file, "w") as f:
                 json.dump(data, f, indent=2)
 
@@ -504,7 +509,6 @@ class NodeFailureTracker:
         except Exception as e:
             logger.error(f"Error saving state file: {e}")
             # Clean up temp file if it exists
-            temp_file = self.state_file.with_suffix(".tmp")
             if temp_file.exists():
                 try:
                     temp_file.unlink()

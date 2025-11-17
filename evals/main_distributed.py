@@ -129,7 +129,7 @@ class Trainer:
             error_type = type(e).__name__
 
             # Clean up old data
-            self.node_tracker.cleanup_old_data()
+            # self.node_tracker.cleanup_old_data()
 
             if is_recoverable_error(e):
                 logger.error(f"Recoverable error detected ({error_type}): {e}")
