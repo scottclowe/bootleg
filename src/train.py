@@ -267,6 +267,8 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
         possible_ckpt_paths.append(fork_path)
     load_model = False
     load_path = None
+    if len(possible_ckpt_paths) > 0:
+        logger.info("Looking for checkpoints in:\n  " + "\n  ".join(possible_ckpt_paths))
     for possible_ckpt_path in possible_ckpt_paths:
         if os.path.exists(possible_ckpt_path):
             load_model = True

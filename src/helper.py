@@ -28,6 +28,7 @@ def load_checkpoint(
     scaler,
     strict=True,
 ):
+    logger.info(f"Loading checkpoint from {r_path}")
     try:
         checkpoint = torch.load(r_path, map_location=torch.device("cpu"))
         epoch = checkpoint["epoch"]
