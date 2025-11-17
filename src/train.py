@@ -587,7 +587,8 @@ def main(args, resume_preempt=False, timeout=None):
             if dist.is_initialized() and world_size > 1:
                 dummy_loss = dummy_loss / world_size
             if compute_components:
-                loss = F.mse_loss(z, h, reduction=reduction)
+                with torch.no_grad():
+                    loss = F.mse_loss(z, h, reduction=reduction)
             else:
                 loss = None
         elif hasattr(F, loss_name):
