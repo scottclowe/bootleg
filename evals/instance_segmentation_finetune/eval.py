@@ -613,10 +613,10 @@ def run_one_epoch(
     epoch_samples_seen = 0
 
     # Tracking mask predictions and labels for IoU calculation
-    total_labelled = 0
-    total_correct = [0 for _ in classifiers]
-    total_intersection = [torch.zeros(num_class, device="cpu") for _ in classifiers]
-    total_union = [torch.zeros(num_class, device="cpu") for _ in classifiers]
+    total_labelled = torch.tensor(0, dtype=torch.long, device="cpu")
+    total_correct = torch.zeros(len(classifiers), dtype=torch.long, device="cpu")
+    total_intersection = [torch.zeros(num_class, dtype=torch.float32, device="cpu") for _ in classifiers]
+    total_union = [torch.zeros(num_class, dtype=torch.float32, device="cpu") for _ in classifiers]
 
     encoder_kwargs = {}
     if hasattr(encoder, "module") and hasattr(encoder.module, "reg_tokens") or hasattr(encoder, "reg_tokens"):
@@ -673,6 +673,7 @@ def run_one_epoch(
             is_labelled = (labels >= 0) & (labels < num_class)
             n_labelled = is_labelled.sum()
             dist.reduce(n_labelled, dst=0, async_op=True)
+            one_t = torch.tensor(1, device=n_labelled.device)
             iou_scores = []
             for i, o in enumerate(logits):
                 preds = o.argmax(dim=1)
@@ -688,14 +689,14 @@ def run_one_epoch(
                 dist.reduce(area_inter, dst=0)
                 dist.reduce(area_union, dst=0)
                 h.wait()  # area_union was synchronous, so shouldn't have to wait, but just in case
-                total_correct[i] += n_correct.item()
+                total_correct[i] += n_correct.cpu()
                 total_intersection[i] += area_inter.cpu()
                 total_union[i] += area_union.cpu()
 
-                iou_score = (area_inter / torch.max(torch.tensor(1), area_union)).mean() * 100.0
+                iou_score = (area_inter / torch.max(one_t, area_union)).mean() * 100.0
                 iou_scores.append(iou_score)
 
-            total_labelled += n_labelled.item()
+            total_labelled += n_labelled.cpu()
 
         for t1m, t1a in zip(top1_meters, top1_accs):
             t1m.update(t1a)
@@ -793,10 +794,11 @@ def run_one_epoch(
     # Overall IoU calculation for the epoch
     pixaccs = []
     iou_scores = []
+    one_t = torch.tensor(1, dtype=torch.long, device=total_labelled.device)
     for i in range(len(classifiers)):
-        pixacc = 100.0 * total_correct[i] / torch.max(torch.tensor(1), total_labelled)
+        pixacc = 100.0 * total_correct[i].float() / torch.max(one_t, total_labelled).float()
         pixaccs.append(pixacc)
-        iou_score = (total_intersection[i] / torch.max(torch.tensor(1), total_union[i])).mean() * 100.0
+        iou_score = (total_intersection[i].float() / torch.max(one_t, total_union[i]).float()).mean() * 100.0
         iou_scores.append(iou_score)
 
     best_iou_score = max(iou_scores)
