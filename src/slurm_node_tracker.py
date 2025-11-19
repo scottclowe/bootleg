@@ -498,7 +498,7 @@ class NodeFailureTracker:
 
         # Write to temporary file first, in case of collision with other workers
         salt = "".join(random.choices(string.ascii_letters + string.digits, k=8))
-        temp_file = self.state_file.with_suffix(salt + ".tmp")
+        temp_file = str(self.state_file) + salt + ".tmp"
         try:
             with open(temp_file, "w") as f:
                 json.dump(data, f, indent=2)
@@ -509,7 +509,7 @@ class NodeFailureTracker:
         except Exception as e:
             logger.error(f"Error saving state file: {e}")
             # Clean up temp file if it exists
-            if temp_file.exists():
+            if os.path.exists(temp_file):
                 try:
                     temp_file.unlink()
                 except Exception:
