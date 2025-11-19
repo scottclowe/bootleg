@@ -197,6 +197,7 @@ def launch_evals_with_parsed_args(
     executor = submitit.AutoExecutor(folder=os.path.join(submitit_folder, "job_%j"), slurm_max_num_timeout=20)
     executor.update_parameters(
         timeout_min=timeout,
+        slurm_additional_parameters={"requeue": True},
         **kwargs,
     )
     if mem_per_node is not None:

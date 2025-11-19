@@ -200,6 +200,7 @@ def launch():
         slurm_qos=args.qos,
         slurm_account=args.account,
         slurm_exclude=args.exclude,
+        slurm_additional_parameters={"requeue": True},
     )
     if args.mem is not None:
         executor.update_parameters(slurm_mem=args.mem)
