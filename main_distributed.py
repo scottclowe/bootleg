@@ -45,6 +45,12 @@ parser.add_argument("--account", type=str, help="account to use for job")
 parser.add_argument(
     "--exclude", type=str, help="Explicitly exclude certain nodes from the resources granted to the job."
 )
+parser.add_argument(
+    "--dependency",
+    type=str,
+    default=None,
+    help="job id to depend on, e.g. afterok:1234",
+)
 parser.add_argument("--resume-from", type=str, help="path to checkpoint to resume from")
 parser.add_argument("--fork-from", type=str, help="path to checkpoint to resume from")
 parser.add_argument("--replace", type=str, help="ID of job(s) to replace in the queue")
@@ -200,6 +206,7 @@ def launch():
         slurm_qos=args.qos,
         slurm_account=args.account,
         slurm_exclude=args.exclude,
+        slurm_dependency=args.dependency,
         slurm_additional_parameters={"requeue": True},
     )
     if args.mem is not None:

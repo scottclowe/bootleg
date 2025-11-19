@@ -51,7 +51,7 @@ parser.add_argument(
     "--dependency",
     type=str,
     default=None,
-    help="job id to depend on, e.g. 1234",
+    help="job id to depend on, e.g. afterok:1234",
 )
 parser.add_argument("--replace", type=str, help="ID of job(s) to replace in the queue")
 
