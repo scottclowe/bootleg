@@ -121,18 +121,21 @@ class Trainer:
         except Exception as e:
             error_type = type(e).__name__
 
+            rank = int(os.environ.get("SLURM_PROCID", os.environ.get("RANK", "0")))
+
             # Clean up old data
             # self.node_tracker.cleanup_old_data()
 
             if is_recoverable_error(e):
                 logger.error(f"Recoverable error detected ({error_type}): {e}")
 
-                # Record failure for current nodes
-                self.node_tracker.record_failure()
+                if rank == 0:
+                    # Record failure for current nodes
+                    self.node_tracker.record_failure()
 
-                # Show updated statistics
-                stats = self.node_tracker.get_statistics()
-                logger.info(f"Updated failure statistics: {stats}")
+                    # Show updated statistics
+                    stats = self.node_tracker.get_statistics()
+                    logger.info(f"Updated failure statistics: {stats}")
 
                 # Trigger requeue
                 SLURM_JOB_ID = os.environ["SLURM_JOB_ID"]
