@@ -45,6 +45,7 @@ parser.add_argument("--account", type=str, help="account to use for job")
 parser.add_argument(
     "--exclude", type=str, help="Explicitly exclude certain nodes from the resources granted to the job."
 )
+parser.add_argument("--nodelist", type=str, help="Explicitly restrict to using certain nodes only.")
 parser.add_argument(
     "--dependency",
     type=str,
@@ -194,6 +195,9 @@ def launch():
         slurm_max_num_timeout=200,
     )
     job_name = os.path.splitext(os.path.basename(args.fname))[0]
+    add_params = {"requeue": True}
+    if args.nodelist is not None:
+        add_params["nodelist"] = args.nodelist
     executor.update_parameters(
         name=job_name,
         slurm_partition=args.partition,
@@ -207,7 +211,7 @@ def launch():
         slurm_account=args.account,
         slurm_exclude=args.exclude,
         slurm_dependency=args.dependency,
-        slurm_additional_parameters={"requeue": True},
+        slurm_additional_parameters=add_params,
     )
     if args.mem is not None:
         executor.update_parameters(slurm_mem=args.mem)
