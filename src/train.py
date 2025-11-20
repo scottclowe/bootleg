@@ -37,7 +37,7 @@ import torch.nn.functional as F
 import yaml
 from torch.nn.parallel import DistributedDataParallel
 
-from src.datasets.imagenet1k import make_imagenet1k
+from src.datasets.image_dataset import make_image_dataloader
 from src.helper import init_model, init_opt, load_checkpoint
 from src.masks.multiblock import MaskCollator as MBMaskCollator
 from src.masks.random import MaskCollator as RandomMaskCollator
@@ -382,7 +382,7 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
     )
 
     # -- init data-loaders/samplers
-    _, unsupervised_loader, unsupervised_sampler = make_imagenet1k(
+    _, unsupervised_loader, unsupervised_sampler = make_image_dataloader(
         transform=transform,
         batch_size=batch_size,
         collator=mask_collator,

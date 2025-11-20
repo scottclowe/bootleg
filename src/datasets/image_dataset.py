@@ -1,0 +1,124 @@
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+# All rights reserved.
+#
+# This source code is licensed under the license found in the
+# LICENSE file in the root directory of this source tree.
+#
+
+import os
+import random
+from logging import getLogger
+
+import numpy as np
+import torch
+import torchvision
+from timm.data.loader import MultiEpochsDataLoader
+
+from .imagenet1k import ImageNet, ImageNetSubset
+
+logger = getLogger()
+
+
+def worker_seed_fn(worker_id):
+    r"""
+    Seed builtin :mod:`random` and :mod:`numpy`.
+
+    A worker initialization function for :class:`torch.utils.data.DataLoader`
+    objects which seeds builtin :mod:`random` and :mod:`numpy` with the
+    torch seed for the worker.
+
+    Parameters
+    ----------
+    worker_id : int
+        The ID of the worker.
+    """
+    worker_seed = torch.utils.data.get_worker_info().seed
+    random.seed(worker_seed)
+    np.random.seed(worker_seed % 0x1_0000_0000)  # Don't exceed maximum value of 2**32-1
+
+
+def make_image_dataset(
+    transform,
+    dataset_name="ImageNet1k",
+    root_path=None,
+    image_folder=None,
+    training=True,
+    copy_data=False,
+    subset_file=None,
+):
+    root_path = os.path.expanduser(root_path)
+    u_dataset_name = dataset_name.lower().replace("-", "")
+    if u_dataset_name in {"in1k", "imagenet1k", "imagenet"}:
+        dataset = ImageNet(
+            root=root_path,
+            image_folder=image_folder,
+            transform=transform,
+            train=training,
+            copy_data=copy_data,
+            index_targets=False,
+        )
+        if subset_file is not None:
+            dataset = ImageNetSubset(dataset, subset_file)
+        logger.info("ImageNet-1k dataset created")
+    elif u_dataset_name in {"inat21", "inat2021", "inaturalist2021", "inaturalist"}:
+        dataset = torchvision.datasets.INaturalist(
+            os.path.join(root_path, image_folder),
+            version="2021_train" if training else "2021_valid",
+            target_type="full",
+            transform=transform,
+        )
+        logger.info("iNaturalist-2021 dataset created")
+    else:
+        raise ValueError(f"Unrecognized dataset name: {dataset_name}")
+    return dataset
+
+
+def make_image_dataloader(
+    transform,
+    batch_size,
+    dataset_name="ImageNet1k",
+    collator=None,
+    pin_mem=True,
+    num_workers=8,
+    world_size=1,
+    rank=0,
+    root_path=None,
+    image_folder=None,
+    training=True,
+    copy_data=False,
+    drop_last=None,
+    subset_file=None,
+    use_multi_epochs_loader=False,
+):
+    if drop_last is None:
+        drop_last = training
+    dataset = make_image_dataset(
+        transform=transform,
+        dataset_name=dataset_name,
+        root_path=root_path,
+        image_folder=image_folder,
+        training=training,
+        copy_data=copy_data,
+        subset_file=subset_file,
+    )
+    dist_sampler = torch.utils.data.distributed.DistributedSampler(
+        dataset=dataset,
+        num_replicas=world_size,
+        rank=rank,
+        drop_last=drop_last,
+    )
+    loader_class = MultiEpochsDataLoader if use_multi_epochs_loader else torch.utils.data.DataLoader
+    data_loader = loader_class(
+        dataset,
+        collate_fn=collator,
+        sampler=dist_sampler,
+        batch_size=batch_size,
+        drop_last=drop_last,
+        pin_memory=pin_mem,
+        num_workers=num_workers,
+        persistent_workers=True,
+        worker_init_fn=worker_seed_fn,
+    )
+    logger.info("ImageNet unsupervised data loader created")
+
+    return dataset, data_loader, dist_sampler

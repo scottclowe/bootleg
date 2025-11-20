@@ -15,7 +15,7 @@ from torchvision.transforms import (
 )
 
 from datasets import load_dataset
-from src.datasets.imagenet1k import worker_seed_fn
+from src.datasets.image_dataset import worker_seed_fn
 
 from .augment import GaussianBlur, ResizeSmall, Solarization, gray_scale
 

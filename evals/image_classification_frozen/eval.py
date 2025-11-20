@@ -34,7 +34,7 @@ from torch.nn.parallel import DistributedDataParallel
 
 from evals._common.helper import init_model, load_checkpoint
 from evals._common.mae.api import load_pretrained_model as load_pretrained_mae_model
-from src.datasets.imagenet1k import make_imagenet1k
+from src.datasets.image_dataset import make_image_dataloader
 from src.models.classifiers import make_classifier_head
 from src.utils.distributed import AllReduce, init_distributed
 from src.utils.logging import AverageMeter, CSVLogger
@@ -784,7 +784,8 @@ def make_dataloader(
             ]
         )
 
-    _, data_loader, sampler = make_imagenet1k(
+    _, data_loader, sampler = make_image_dataloader(
+        dataset_name=dataset_name,
         transform=transform,
         batch_size=batch_size,
         num_workers=num_workers,
