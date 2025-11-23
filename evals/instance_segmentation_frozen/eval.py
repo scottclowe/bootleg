@@ -437,6 +437,8 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
             torch.save(save_dict, latest_path)
 
     # Use DDP
+    # Don't need to use DDP for encoder because it is frozen
+    # Add DDP wrapper for all classifier heads
     classifiers_ddp = [DistributedDataParallel(classifier, static_graph=True) for classifier in classifiers]
 
     # TRAIN LOOP

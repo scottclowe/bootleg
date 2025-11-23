@@ -232,7 +232,6 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
         ckwargs["classifier_type_sh"] = classifier_type_sh
 
         classifier = classifier.to(device)
-        classifier = DistributedDataParallel(classifier, static_graph=True)
         classifiers.append(classifier)
 
         lr_code = f"{ckwargs['lr_ref']}"
@@ -419,6 +418,11 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
         if rank == 0:
             torch.save(save_dict, latest_path)
 
+    # Use DDP
+    # Don't need to use DDP for encoder because it is frozen
+    # Add DDP wrapper for all classifier heads
+    classifiers_ddp = [DistributedDataParallel(classifier, static_graph=True) for classifier in classifiers]
+
     # TRAIN LOOP
     for epoch in range(start_epoch, num_epochs):
         # Initialize epoch timer
@@ -437,7 +441,7 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
             device=device,
             training=True,
             encoder=encoder,
-            classifiers=classifiers,
+            classifiers=classifiers_ddp,
             scalers=scalers,
             optimizers=optimizers,
             schedulers=schedulers,
@@ -455,7 +459,7 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
             device=device,
             training=False,
             encoder=encoder,
-            classifiers=classifiers,
+            classifiers=classifiers_ddp,
             scalers=scalers,
             optimizers=optimizers,
             schedulers=schedulers,

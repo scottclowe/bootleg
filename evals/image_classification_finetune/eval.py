@@ -238,7 +238,6 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
         ckwargs["classifier_type_sh"] = classifier_type_sh
 
         classifier = classifier.to(device)
-        classifier = DistributedDataParallel(classifier, static_graph=True)
         classifiers.append(classifier)
 
         lr_code = f"{ckwargs['lr_ref']}"
@@ -474,6 +473,7 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
 
     # Use DDP
     encoder_ddp = DistributedDataParallel(encoder, static_graph=True)
+    classifiers_ddp = [DistributedDataParallel(classifier, static_graph=True) for classifier in classifiers]
 
     # TRAIN LOOP
     for epoch in range(start_epoch, num_epochs):
@@ -493,7 +493,7 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
             device=device,
             training=True,
             encoder=encoder_ddp,
-            classifiers=classifiers,
+            classifiers=classifiers_ddp,
             scalers=scalers,
             optimizers=optimizers,
             schedulers=schedulers,
@@ -514,7 +514,7 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
             device=device,
             training=False,
             encoder=encoder_ddp,
-            classifiers=classifiers,
+            classifiers=classifiers_ddp,
             scalers=scalers,
             optimizers=optimizers,
             schedulers=schedulers,
