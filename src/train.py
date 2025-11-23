@@ -418,11 +418,6 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
         total_batch_size=total_batch_size,
         opt_betas_scale_bs=opt_betas_scale_bs,
     )
-    # Because we used CUDA_VISIBLE_DEVICES to restrict the visible devices to only a
-    # single GPU, this GPU worker's device index is always 0, no matter its global rank.
-    encoder = DistributedDataParallel(encoder, static_graph=True, device_ids=[device], output_device=device)
-    predictor = DistributedDataParallel(predictor, static_graph=True, device_ids=[device], output_device=device)
-    target_encoder = DistributedDataParallel(target_encoder, device_ids=[device], output_device=device)
     for p in target_encoder.parameters():
         p.requires_grad = False
 
@@ -451,6 +446,14 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
             wd_scheduler.step()
             ema_bias *= next(momentum_scheduler)
             mask_collator.step()
+
+    # -- add DDP wrapper
+    # Because we used CUDA_VISIBLE_DEVICES to restrict the visible devices to only a
+    # single GPU, this GPU worker's device index is always 0, no matter its global rank.
+    # We don't need to use DDP wrapper for the target_encoder because we don't take
+    # gradients for it.
+    encoder_ddp = DistributedDataParallel(encoder, static_graph=True, device_ids=[device], output_device=device)
+    predictor_ddp = DistributedDataParallel(predictor, static_graph=True, device_ids=[device], output_device=device)
 
     # -- make wandb logger
     if use_wandb:
@@ -676,8 +679,8 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
 
         # Use training mode for trainable modules; use eval mode for target_encoder
         target_encoder.eval()
-        encoder.train()
-        predictor.train()
+        encoder_ddp.train()
+        predictor_ddp.train()
 
         # Initialize batch timer
         t_end_batch = time.time()
@@ -736,7 +739,7 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
                         event_end_target_prep.record()
 
                 # -- Step 1.3. Forward pass of context encoder
-                context = encoder(imgs, masks_enc, target_names=enc_names, remove_cls_tokens=False)
+                context = encoder_ddp(imgs, masks_enc, target_names=enc_names, remove_cls_tokens=False)
                 if itr == 0:
                     if enc_names is None:
                         logger.info(f"encoder output shape.......: {context.shape}")
@@ -746,7 +749,7 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
                 if log_timings:
                     event_end_enc_fwd.record()
                 # -- Step 1.4. Forward pass of predictor
-                pred = predictor(context, masks_enc, masks_pred)
+                pred = predictor_ddp(context, masks_enc, masks_pred)
                 if itr == 0:
                     logger.info(f"predictor output shape.....: {pred.shape}")
                 if log_timings:
