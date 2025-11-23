@@ -160,7 +160,7 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
         truncation_method = args["mask"]["truncation_method"] = args["mask"].get(
             "truncation_method", "last"
         )  # method for truncating masks
-        decorrelate_rng = args["mask"]["decorrelate_rng"] = args["mask"].get("decorrelate_rng", True)
+        decorrelate_rng = args["mask"]["decorrelate_rng"] = args["mask"].get("decorrelate_rng", False)
         conditional_hw = args["mask"]["conditional_hw"] = args["mask"].get("conditional_hw", False)
     else:
         mask_ratio = args["mask"]["mask_out_ratio"]  # ratio of patches to mask out in random masking
