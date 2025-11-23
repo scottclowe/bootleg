@@ -794,7 +794,7 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
                     a *= (1.0 - ema_bias) / (1.0 - ema_bias_new)
                     b /= 1.0 - ema_bias_new
                 for param_q, param_k in zip(encoder.parameters(), target_encoder.parameters()):
-                    param_k.data.mul_(a).add_(b * param_q.detach().data)
+                    param_k.data.mul_(a).add_(param_q.detach().data, alpha=b)
                 ema_bias = ema_bias_new
                 if log_timings:
                     event_end_teacher_ema.record()
