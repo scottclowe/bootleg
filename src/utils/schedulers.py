@@ -6,6 +6,9 @@
 #
 
 import math
+from typing import Optional
+
+import torch
 
 
 class WarmupCosineSchedule(object):
@@ -61,3 +64,102 @@ class CosineWDSchedule(object):
             if ("WD_exclude" not in group) or not group["WD_exclude"]:
                 group["weight_decay"] = new_wd
         return new_wd
+
+
+@torch.no_grad()
+def update_ema_decoupled(
+    online_model: torch.nn.Module,
+    ema_model: torch.nn.Module,
+    w_keep: float,
+    w_update: Optional[float] = None,
+    eps: float = 1e-8,
+    resolution: str = "per_output",
+    decoupled_1d: Optional[bool] = None,
+):
+    r"""
+    Updates teacher parameters using Decoupled EMA.
+
+    Parameters
+    ----------
+    online_model : torch.nn.Module
+        The active training model.
+
+    ema_model : torch.nn.Module
+        The EMA model.
+
+    w_keep : float
+        The keep-rate of the EMA.
+
+    w_update : float, optional
+        The update-rate. Default: (1 - w_keep).
+
+    resolution : str, default='per_output'
+
+        - 'global': Normalize the entire tensor (one magnitude scalar per layer).
+        - 'per_output': Normalize per output neuron/channel (row-wise).
+            Matches bias granularity.
+
+    decoupled_1d : bool, optional
+        If True, applies decoupled EMA to 1D tensors (biases, LayerNorm).
+        If False, uses standard EMA for 1D tensors.
+        Default: True if resolution is "global", False if "per_output".
+    """
+    if w_update is None:
+        w_update = 1.0 - w_keep
+    if decoupled_1d is None:
+        decoupled_1d = resolution == "global"
+
+    online_params = dict(online_model.named_parameters())
+
+    for name, ema_param in ema_model.named_parameters():
+        if name not in online_params:
+            continue
+
+        online_param = online_params[name]
+
+        # --- 1. Determine Strategy ---
+        is_high_dim = ema_param.ndim >= 2
+
+        if not is_high_dim and not decoupled_1d:
+            # Standard EMA for biases/scalars if decoupled_1d is False
+            ema_param.data.mul_(w_keep).add_(online_param.data, alpha=w_update)
+            continue
+
+        # --- 2. Determine dimensions for norm
+        # If 'per_output', we keep dim 0 (output channels) and reduce the rest.
+        # If 'global', we reduce everything.
+        if resolution == "per_output" and is_high_dim:
+            # For Linear (Out, In): reduce dim 1
+            # For Conv2d (Out, In, H, W): reduce dims 1, 2, 3
+            reduce_dims = list(range(1, ema_param.ndim))
+        else:
+            # Reduce all dimensions for a single global scalar
+            reduce_dims = list(range(ema_param.ndim))
+
+        # --- 3. Decoupled Update ---
+
+        # Get data
+        t_data = ema_param.data
+        s_data = online_param.data
+
+        # Calculate magnitudes (keepdim=True ensures broadcasting works)
+        t_norm = torch.linalg.vector_norm(t_data, dim=reduce_dims, keepdim=True)
+        s_norm = torch.linalg.vector_norm(s_data, dim=reduce_dims, keepdim=True)
+
+        # Extract directions
+        t_dir = t_data / (t_norm + eps)
+        s_dir = s_data / (s_norm + eps)
+
+        # EMA the magnitude
+        new_norm = w_keep * t_norm + w_update * s_norm
+
+        # EMA the direction
+        mixed_dir = w_keep * t_dir + w_update * s_dir
+
+        # Re-normalize direction
+        # (We must re-calculate norm on the mixed vector using same dims)
+        mixed_dir_norm = torch.linalg.vector_norm(mixed_dir, dim=reduce_dims, keepdim=True)
+        new_dir = mixed_dir / (mixed_dir_norm + eps)
+
+        # Combine
+        ema_param.data.copy_(new_norm * new_dir)

@@ -46,6 +46,7 @@ from src.transforms import make_transforms
 from src.utils.distributed import AllReduce, init_distributed
 from src.utils.logging import AverageMeter, CSVLogger, grad_logger
 from src.utils.loss_functions import MSELossNoForward
+from src.utils.schedulers import update_ema_decoupled
 from src.utils.tensors import repeat_interleave_batch
 
 # --
@@ -175,6 +176,7 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
     loss_name_sh = loss_name.replace("_no_forward", "")
     use_grad_scaler = args["optimization"].get("use_grad_scaler", use_bfloat16)
     ema = args["optimization"]["ema"]
+    ema_method = args["optimization"]["ema_method"] = args["optimization"].get("ema_method", "straight")
     debias_ema = args["optimization"]["debias_ema"] = args["optimization"].get(
         "debias_ema", False
     )  # whether to debias the EMA for target_encoder
@@ -793,8 +795,13 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
                 if debias_ema:
                     a *= (1.0 - ema_bias) / (1.0 - ema_bias_new)
                     b /= 1.0 - ema_bias_new
-                for param_q, param_k in zip(encoder.parameters(), target_encoder.parameters()):
-                    param_k.data.mul_(a).add_(param_q.detach().data, alpha=b)
+                if ema_method == "decoupled":
+                    update_ema_decoupled(online_model=encoder, ema_model=target_encoder, w_keep=a, w_update=b)
+                elif ema_method == "straight":
+                    for param_q, param_k in zip(encoder.parameters(), target_encoder.parameters()):
+                        param_k.data.mul_(a).add_(param_q.detach().data, alpha=b)
+                else:
+                    raise ValueError(f"Unrecognised ema_method: {ema_method}")
                 ema_bias = ema_bias_new
                 if log_timings:
                     event_end_teacher_ema.record()
