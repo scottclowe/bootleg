@@ -537,6 +537,8 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
 
         if epoch + 1 < num_epochs and timeout is not None:
             logger.info("Checking whether there is enough time for another epoch...")
+            for h in logger.handlers:
+                h.flush()
             # If this isn't the last epoch, check to see if we have time to do another epoch
             # Time elapsed since the start of the epoch
             time_epoch = time.time() - t_start_epoch
@@ -560,6 +562,8 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
 
                     subprocess.run(["scontrol", "requeue", SLURM_JOB_ID], check=True)
                     logger.info("Waiting for job to be requeued.")
+                for h in logger.handlers:
+                    h.flush()
                 time.sleep(120)  # wait for the job to be requeued
 
 
