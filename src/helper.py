@@ -146,10 +146,14 @@ def init_model(
     learnable_pos_emb=False,
     use_sdpa=True,
     use_layer_scale=False,
+    use_layer_scale_pred=None,
     layer_scale_init_values=1e-5,
 ):
     if pred_reg_tokens is None:
         pred_reg_tokens = reg_tokens
+    if use_layer_scale_pred is None:
+        use_layer_scale_pred = use_layer_scale
+
     encoder = vit.__dict__[model_name](
         img_size=(crop_size, crop_size),
         patch_size=patch_size,
@@ -207,7 +211,7 @@ def init_model(
         use_rope=use_rope,
         learnable_pos_emb=learnable_pos_emb,
         use_sdpa=use_sdpa,
-        use_layer_scale=use_layer_scale,
+        use_layer_scale=use_layer_scale_pred,
         layer_scale_init_values=layer_scale_init_values,
         **predictor_kwargs,
     )

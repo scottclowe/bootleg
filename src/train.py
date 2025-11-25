@@ -87,6 +87,9 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
     use_rope = args["meta"]["use_rope"] = args["meta"].get("use_rope", False)
     learnable_pos_emb = args["meta"]["learnable_pos_emb"] = args["meta"].get("learnable_pos_emb", False)
     use_layer_scale = args["meta"]["use_layer_scale"] = args["meta"].get("use_layer_scale", False)
+    use_layer_scale_pred = args["meta"]["use_layer_scale_pred"] = args["meta"].get(
+        "use_layer_scale_pred", use_layer_scale
+    )
     layer_scale_init_values = args["meta"]["layer_scale_init_values"] = args["meta"].get(
         "layer_scale_init_values", 1e-5
     )
@@ -318,6 +321,7 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
         learnable_pos_emb=learnable_pos_emb,
         use_sdpa=use_sdpa,
         use_layer_scale=use_layer_scale,
+        use_layer_scale_pred=use_layer_scale_pred,
         layer_scale_init_values=layer_scale_init_values,
     )
     target_encoder = copy.deepcopy(encoder)
