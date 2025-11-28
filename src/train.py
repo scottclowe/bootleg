@@ -785,9 +785,11 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
             # -- Step 2.3 Log gradient stats
             if log_this_step:
                 weight_stats = weight_logger(encoder.named_parameters())
+                weight_stats_teacher = weight_logger(target_encoder.named_parameters())
                 grad_stats = grad_logger(encoder.named_parameters())
             else:
                 weight_stats = None
+                weight_stats_teacher = None
                 grad_stats = None
             # -- Step 2.4 Clear gradients
             optimizer.zero_grad()
@@ -929,6 +931,15 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
                         log_dict["Pretraining/stepwise/weight_stats/last_layer"] = weight_stats.last_layer
                         log_dict["Pretraining/stepwise/weight_stats/min"] = weight_stats.min
                         log_dict["Pretraining/stepwise/weight_stats/max"] = weight_stats.max
+                    if weight_stats_teacher is not None:
+                        log_dict["Pretraining/stepwise/weight_stats_teacher/first_layer"] = (
+                            weight_stats_teacher.first_layer
+                        )
+                        log_dict["Pretraining/stepwise/weight_stats_teacher/last_layer"] = (
+                            weight_stats_teacher.last_layer
+                        )
+                        log_dict["Pretraining/stepwise/weight_stats_teacher/min"] = weight_stats_teacher.min
+                        log_dict["Pretraining/stepwise/weight_stats_teacher/max"] = weight_stats_teacher.max
                     if grad_stats is not None:
                         log_dict["Pretraining/stepwise/grad_stats/first_layer"] = grad_stats.first_layer
                         log_dict["Pretraining/stepwise/grad_stats/last_layer"] = grad_stats.last_layer
