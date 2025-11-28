@@ -6,8 +6,13 @@
 #
 
 import functools
+import logging
+import sys
 
 import torch
+
+logging.basicConfig(stream=sys.stdout, level=logging.INFO)
+logger = logging.getLogger()
 
 
 def gpu_timer(closure, log_timings=True):
@@ -77,10 +82,11 @@ class AverageMeter(object):
         self.avg = self.sum / self.count
 
 
-def weight_logger(named_params, measure_grad=False):
+def weight_logger(named_params, measure_grad=False, verbose=False):
     stats = AverageMeter()
     stats.first_layer = None
     stats.last_layer = None
+    msgs = []
     for n, p in named_params:
         if n.endswith(".bias") or len(p.shape) == 1:
             continue
@@ -89,12 +95,22 @@ def weight_logger(named_params, measure_grad=False):
         _data = p.grad.data if measure_grad else p.data
         norm = float(torch.norm(_data))
         stats.update(norm)
+        if verbose:
+            msgs.append(f"{n}: {norm}")
         if "qkv" in n:
             stats.last_layer = norm
             if stats.first_layer is None:
                 stats.first_layer = norm
     if stats.first_layer is None or stats.last_layer is None:
         stats.first_layer = stats.last_layer = 0.0
+    if verbose:
+        msg = ("Gradient" if measure_grad else "Weight") + " statistics"
+        msg += "\n  " + "\n  ".join(msgs)
+        msg += "------------------------------------"
+        msg += f"\n  Average: {stats.avg}"
+        msg += f"\n  Min    : {stats.min}"
+        msg += f"\n  Max    : {stats.max}"
+        logger.info(msg)
     return stats
 
 

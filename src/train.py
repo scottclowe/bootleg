@@ -784,9 +784,9 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
                 event_end_optimizer.record()
             # -- Step 2.3 Log gradient stats
             if log_this_step:
-                weight_stats = weight_logger(encoder.named_parameters())
-                weight_stats_teacher = weight_logger(target_encoder.named_parameters())
-                grad_stats = grad_logger(encoder.named_parameters())
+                weight_stats = weight_logger(encoder.named_parameters(), verbose=itr == 0)
+                weight_stats_teacher = weight_logger(target_encoder.named_parameters(), verbose=itr == 0)
+                grad_stats = grad_logger(encoder.named_parameters(), verbose=itr == 0)
             else:
                 weight_stats = None
                 weight_stats_teacher = None
