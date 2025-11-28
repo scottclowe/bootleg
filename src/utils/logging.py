@@ -5,6 +5,8 @@
 # LICENSE file in the root directory of this source tree.
 #
 
+import functools
+
 import torch
 
 
@@ -75,18 +77,25 @@ class AverageMeter(object):
         self.avg = self.sum / self.count
 
 
-def grad_logger(named_params):
+def weight_logger(named_params, measure_grad=False):
     stats = AverageMeter()
     stats.first_layer = None
     stats.last_layer = None
     for n, p in named_params:
-        if (p.grad is not None) and not (n.endswith(".bias") or len(p.shape) == 1):
-            grad_norm = float(torch.norm(p.grad.data))
-            stats.update(grad_norm)
-            if "qkv" in n:
-                stats.last_layer = grad_norm
-                if stats.first_layer is None:
-                    stats.first_layer = grad_norm
+        if n.endswith(".bias") or len(p.shape) == 1:
+            continue
+        if measure_grad and p.grad is None:
+            continue
+        _data = p.grad.data if measure_grad else p.data
+        norm = float(torch.norm(_data))
+        stats.update(norm)
+        if "qkv" in n:
+            stats.last_layer = norm
+            if stats.first_layer is None:
+                stats.first_layer = norm
     if stats.first_layer is None or stats.last_layer is None:
         stats.first_layer = stats.last_layer = 0.0
     return stats
+
+
+grad_logger = functools.partial(weight_logger, measure_grad=True)

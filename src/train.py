@@ -44,7 +44,7 @@ from src.masks.random import MaskCollator as RandomMaskCollator
 from src.masks.utils import apply_masks
 from src.transforms import make_transforms
 from src.utils.distributed import AllReduce, init_distributed
-from src.utils.logging import AverageMeter, CSVLogger, grad_logger
+from src.utils.logging import AverageMeter, CSVLogger, grad_logger, weight_logger
 from src.utils.loss_functions import MSELossNoForward
 from src.utils.schedulers import update_ema_decoupled
 from src.utils.tensors import repeat_interleave_batch
@@ -784,8 +784,10 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
                 event_end_optimizer.record()
             # -- Step 2.3 Log gradient stats
             if log_this_step:
+                weight_stats = weight_logger(encoder.named_parameters())
                 grad_stats = grad_logger(encoder.named_parameters())
             else:
+                weight_stats = None
                 grad_stats = None
             # -- Step 2.4 Clear gradients
             optimizer.zero_grad()
@@ -922,6 +924,11 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
                         "Pretraining/stepwise/duration/teacher_ema": etime_teacher_ema / 1000,
                         "Pretraining/stepwise/duration/overall": time.time() - t_end_batch,
                     }
+                    if weight_stats is not None:
+                        log_dict["Pretraining/stepwise/weight_stats/first_layer"] = weight_stats.first_layer
+                        log_dict["Pretraining/stepwise/weight_stats/last_layer"] = weight_stats.last_layer
+                        log_dict["Pretraining/stepwise/weight_stats/min"] = weight_stats.min
+                        log_dict["Pretraining/stepwise/weight_stats/max"] = weight_stats.max
                     if grad_stats is not None:
                         log_dict["Pretraining/stepwise/grad_stats/first_layer"] = grad_stats.first_layer
                         log_dict["Pretraining/stepwise/grad_stats/last_layer"] = grad_stats.last_layer
