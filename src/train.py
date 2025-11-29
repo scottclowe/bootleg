@@ -796,7 +796,7 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
 
             # Step 3. momentum update of target encoder
             with torch.no_grad():
-                m = next(momentum_scheduler)
+                ema_mom = m = next(momentum_scheduler)
                 ema_bias_new = ema_bias * m
                 a = m
                 b = 1.0 - m
@@ -909,6 +909,7 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
                         "Pretraining/stepwise/throughput-per-gpu": throughput / world_size,
                         "Pretraining/stepwise/lr": _new_lr,
                         "Pretraining/stepwise/wd": _new_wd,
+                        "Pretraining/stepwise/ema": ema_mom,
                         "Pretraining/stepwise/loss": loss,
                         "Pretraining/stepwise/mask_enc_len": maskA_meter.val,
                         "Pretraining/stepwise/mask_pred_len": maskB_meter.val,
