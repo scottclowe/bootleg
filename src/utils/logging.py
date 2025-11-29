@@ -96,7 +96,7 @@ def weight_logger(named_params, measure_grad=False, verbose=False):
         norm = float(torch.norm(_data))
         stats.update(norm)
         if verbose:
-            msgs.append(f"{n}: {norm}")
+            msgs.append(f"{n:32s} : " + (f"{norm:.5E}" if measure_grad else f"{norm:7.3f}"))
         if "qkv" in n:
             stats.last_layer = norm
             if stats.first_layer is None:
@@ -106,7 +106,7 @@ def weight_logger(named_params, measure_grad=False, verbose=False):
     if verbose:
         msg = ("Gradient" if measure_grad else "Weight") + " statistics"
         msg += "\n  " + "\n  ".join(msgs)
-        msg += "------------------------------------"
+        msg += "\n  ------------------------------------------"
         msg += f"\n  Average: {stats.avg}"
         msg += f"\n  Min    : {stats.min}"
         msg += f"\n  Max    : {stats.max}"
