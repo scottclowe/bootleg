@@ -152,6 +152,7 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
     args_eval["data"]["world_size"] = world_size
     logger.info(f"Initialized (rank/world-size) {rank}/{world_size}")
     if rank > 0:
+        logger.info("Reducing logging level to ERROR")
         logger.setLevel(logging.ERROR)
         use_wandb = False
 
