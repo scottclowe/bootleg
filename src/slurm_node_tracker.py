@@ -1,3 +1,5 @@
+#!/usr/bin/env python3
+
 r"""
 SLURM Node Failure Tracker
 
@@ -559,3 +561,27 @@ def is_recoverable_error(exception: Exception) -> bool:
         return True
 
     return False
+
+
+def api():
+    import argparse
+
+    parser = argparse.ArgumentParser(description="Manually report a SLURM failure event.")
+    parser.add_argument(
+        "nodes",
+        type=str,
+        nargs="+",
+        help="Nodes involved in the event",
+    )
+    args = parser.parse_args()
+
+    print(f"Recording failure for nodes: {args.nodes}")
+    node_tracker = NodeFailureTracker()
+    node_tracker.record_failure(nodes=args.nodes)
+
+    stats = node_tracker.get_statistics()
+    print(f"Node failure statistics: {stats}")
+
+
+if __name__ == "__main__":
+    api()
