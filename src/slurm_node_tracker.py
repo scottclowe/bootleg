@@ -500,7 +500,7 @@ class NodeFailureTracker:
 
         # Write to temporary file first, in case of collision with other workers
         salt = "".join(random.choices(string.ascii_letters + string.digits, k=8))
-        temp_file = str(self.state_file) + salt + ".tmp"
+        temp_file = str(self.state_file) + "." + salt + ".tmp"
         try:
             with open(temp_file, "w") as f:
                 json.dump(data, f, indent=2)
