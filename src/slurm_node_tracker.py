@@ -506,14 +506,14 @@ class NodeFailureTracker:
                 json.dump(data, f, indent=2)
 
             # Atomic rename
-            temp_file.replace(self.state_file)
+            os.rename(temp_file, str(self.state_file))
 
         except Exception as e:
             logger.error(f"Error saving state file: {e}")
             # Clean up temp file if it exists
             if os.path.exists(temp_file):
                 try:
-                    temp_file.unlink()
+                    os.unlink(temp_file)
                 except Exception:
                     pass
 
