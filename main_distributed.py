@@ -128,28 +128,52 @@ class Trainer:
         except Exception as e:
             error_type = type(e).__name__
 
-            rank = int(os.environ.get("SLURM_PROCID", os.environ.get("RANK", "0")))
-
             # Clean up old data
             # self.node_tracker.cleanup_old_data()
 
             if is_recoverable_error(e):
                 logger.error(f"Recoverable error detected ({error_type}): {e}")
 
-                if rank == 0:
-                    # Record failure for current nodes
-                    self.node_tracker.record_failure()
+                SLURM_JOB_ID = os.environ["SLURM_JOB_ID"]
+                local_rank = int(os.environ["SLURM_LOCALID"])
+                world_size = int(os.environ["SLURM_NTASKS"])
+                local_size = int(os.environ.get("SLURM_NTASKS_PER_NODE", world_size))
 
+                # Report the failure on this worker's node.
+                # Note: Some jobs will only die on a single worker, so that worker needs to report the error.
+                # But other jobs will die on multiple workers and we only want to generate a single report.
+                # Handle race condition between workers with a lockfile.
+                t_sleep_max = min(local_size, 30)
+                t_sleep = t_sleep_max * local_rank / local_size
+                time.sleep(t_sleep)
+                lock_fname = f".{SLURM_JOB_ID}.{os.environ['SLURMD_NODENAME']}.lock"
+                created_lock = False
+                if not os.path.exists(lock_fname):
+                    with open(lock_fname, "w"):
+                        pass
+                    created_lock = True
+                    # Record failure for this node
+                    self.node_tracker.record_failure([os.environ["SLURMD_NODENAME"]])
                     # Show updated statistics
                     stats = self.node_tracker.get_statistics()
                     logger.info(f"Updated failure statistics: {stats}")
 
                 # Trigger requeue
-                SLURM_JOB_ID = os.environ["SLURM_JOB_ID"]
                 logger.info(f"Requeuing job {SLURM_JOB_ID}...")
                 subprocess.run(["scontrol", "requeue", SLURM_JOB_ID], check=True)
+
+                # Clean-up lockfile
+                if created_lock:
+                    time.sleep(t_sleep_max - t_sleep + 5)
+                    try:
+                        os.unlink(lock_fname)
+                    except Exception as e:
+                        print(e)
+                        pass
+
+                # Wait for the job to be requeued
                 logger.info("Waiting for job to be requeued.")
-                time.sleep(300)  # wait for the job to be requeued
+                time.sleep(300)
                 raise submitit.core.utils.UncompletedJobError(f"Job failed with {error_type}, requeuing") from e
             else:
                 # Unrecoverable error
