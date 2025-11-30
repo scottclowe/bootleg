@@ -534,6 +534,7 @@ def is_recoverable_error(exception: Exception) -> bool:
     # Recoverable error patterns
     recoverable_patterns = [
         "nccl",
+        "cuda error: uncorrectable ecc error",
         "timeout",
         "collective",
         "processgroup",
