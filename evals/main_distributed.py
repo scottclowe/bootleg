@@ -156,6 +156,10 @@ class Trainer:
                 logger.error(f"Unrecoverable error ({error_type}): {e}")
 
                 logger.error("Job will not be requeued")
+
+                # Cancel the job to ensure the whole job dies and not just this one worker
+                subprocess.run(["scancel", SLURM_JOB_ID], check=True)
+
                 raise
 
     def checkpoint(self):
