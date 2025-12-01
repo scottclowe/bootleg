@@ -128,6 +128,9 @@ class Trainer:
         except Exception as e:
             error_type = type(e).__name__
 
+            # Increase verbosity of logger
+            logger.setLevel(logging.DEBUG)
+
             # Clean up old data
             # self.node_tracker.cleanup_old_data()
 
@@ -153,6 +156,7 @@ class Trainer:
                         pass
                     created_lock = True
                     # Record failure for this node
+                    logger.info(f"Recording failure on node {os.environ['SLURMD_NODENAME']}")
                     self.node_tracker.record_failure([os.environ["SLURMD_NODENAME"]])
                     # Show updated statistics
                     stats = self.node_tracker.get_statistics()
