@@ -46,7 +46,7 @@ from src.transforms import make_transforms
 from src.utils.distributed import AllReduce, init_distributed
 from src.utils.logging import AverageMeter, CSVLogger, grad_logger, weight_logger
 from src.utils.loss_functions import MSELossNoForward
-from src.utils.schedulers import MomentumSchedule, update_ema_decoupled
+from src.utils.schedulers import update_ema_decoupled
 from src.utils.tensors import repeat_interleave_batch
 
 # --
@@ -232,9 +232,6 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
     if num_enc_masks > 1 and num_target_groups > 1:
         raise NotImplementedError("Masking with multiple encoder masks and multiple target groups is not supported.")
 
-    if ema_scale_bs:
-        ema = [x ** (total_batch_size / 2048) for x in ema]
-
     try:
         mp.set_start_method("spawn")
     except Exception:
@@ -407,7 +404,7 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
     ipe = len(unsupervised_loader)
 
     # -- init optimizer and scheduler
-    optimizer, scaler, scheduler, wd_scheduler = init_opt(
+    optimizer, scaler, scheduler, wd_scheduler, momentum_scheduler = init_opt(
         encoder=encoder,
         predictor=predictor,
         opt_name=opt_name,
@@ -417,6 +414,8 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
         start_lr=start_lr,
         ref_lr=lr,
         final_lr=final_lr,
+        ema=ema,
+        ema_scale_bs=ema_scale_bs,
         iterations_per_epoch=ipe,
         warmup=warmup,
         num_epochs=num_epochs,
@@ -427,9 +426,6 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
     )
     for p in target_encoder.parameters():
         p.requires_grad = False
-
-    # -- momentum schedule
-    momentum_scheduler = MomentumSchedule(*ema, T_max=ipe * num_epochs * ipe_scale)
 
     start_epoch = 0
     wandb_run_id = None

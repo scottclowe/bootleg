@@ -11,7 +11,11 @@ import sys
 import torch
 
 import src.models.vision_transformer as vit
-from src.utils.schedulers import CosineWDSchedule, WarmupCosineSchedule
+from src.utils.schedulers import (
+    CosineWDSchedule,
+    MomentumSchedule,
+    WarmupCosineSchedule,
+)
 from src.utils.tensors import trunc_normal_
 
 logging.basicConfig(stream=sys.stdout, level=logging.INFO)
@@ -250,11 +254,17 @@ def init_opt(
     wd=1e-6,
     final_wd=1e-6,
     final_lr=0.0,
+    ema=(0.996, 1.0),
+    ema_scale_bs=False,
     use_grad_scaler=False,
     ipe_scale=1.25,
     total_batch_size=2048,
     opt_betas_scale_bs=False,
 ):
+    # Potentially scale schedules by ipe_scale
+    T_max = int(ipe_scale * num_epochs * iterations_per_epoch)
+
+    # Optimizer schedule
     param_groups = [
         {"params": (p for n, p in encoder.named_parameters() if ("bias" not in n) and (len(p.shape) != 1))},
         {"params": (p for n, p in predictor.named_parameters() if ("bias" not in n) and (len(p.shape) != 1))},
@@ -282,10 +292,18 @@ def init_opt(
         start_lr=start_lr * total_batch_size / 2048,
         ref_lr=ref_lr * total_batch_size / 2048,
         final_lr=final_lr * total_batch_size / 2048,
-        T_max=int(ipe_scale * num_epochs * iterations_per_epoch),
+        T_max=T_max,
     )
-    wd_scheduler = CosineWDSchedule(
-        optimizer, ref_wd=wd, final_wd=final_wd, T_max=int(ipe_scale * num_epochs * iterations_per_epoch)
-    )
+
+    # Weight decay schedule
+    wd_scheduler = CosineWDSchedule(optimizer, ref_wd=wd, final_wd=final_wd, T_max=T_max)
+
+    # Momentum schedule
+    if ema_scale_bs:
+        ema = [x ** (total_batch_size / 2048) for x in ema]
+    momentum_scheduler = MomentumSchedule(*ema, T_max=T_max)
+
+    # Grad scaler
     scaler = torch.amp.GradScaler("cuda") if use_grad_scaler else None
-    return optimizer, scaler, scheduler, wd_scheduler
+
+    return optimizer, scaler, scheduler, wd_scheduler, momentum_scheduler
