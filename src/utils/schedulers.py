@@ -68,7 +68,7 @@ class CosineWDSchedule(object):
 
 class MomentumSchedule(object):
 
-    def __init__(self, mom_ref, mom_final, T_max, mom_start=None, warmup_steps=0):
+    def __init__(self, mom_ref, mom_final, T_max, mom_start=None, warmup_steps=0, interpolation="linear"):
         self.warmup_steps = warmup_steps
         self.mom_start = mom_ref if mom_start is None else mom_start
         self.mom_ref = mom_ref
@@ -76,14 +76,31 @@ class MomentumSchedule(object):
         self.warmup_steps = warmup_steps
         self.T_max = T_max - warmup_steps
         self._step = 0.0
+        self.interpolation = interpolation
 
     def step(self):
         if self._step < self.warmup_steps:
             progress = float(self._step) / float(max(1, self.warmup_steps))
-            new_mom = self.mom_start + progress * (self.mom_ref - self.mom_start)
+            if self.interpolation == "linear":
+                new_mom = self.mom_start + progress * (self.mom_ref - self.mom_start)
+            elif self.interpolation == "logarithmic":
+                log_keep_rate = math.log(1.0 - self.mom_start) + progress * (
+                    math.log(1.0 - self.mom_ref) - math.log(1.0 - self.mom_start)
+                )
+                new_mom = 1.0 - math.exp(log_keep_rate)
+            else:
+                raise ValueError(f"Unrecognized momuntum interpolation: {self.interpolation}")
         else:
             progress = min(1.0, float(self._step - self.warmup_steps) / float(max(1, self.T_max)))
-            new_mom = self.mom_ref + progress * (self.mom_final - self.mom_ref)
+            if self.interpolation == "linear":
+                new_mom = self.mom_ref + progress * (self.mom_final - self.mom_ref)
+            elif self.interpolation == "logarithmic":
+                log_keep_rate = math.log(1.0 - self.mom_ref) + progress * (
+                    math.log(1.0 - self.mom_final) - math.log(1.0 - self.mom_ref)
+                )
+                new_mom = 1.0 - math.exp(log_keep_rate)
+            else:
+                raise ValueError(f"Unrecognized momuntum interpolation: {self.interpolation}")
 
         self._step += 1
         return new_mom

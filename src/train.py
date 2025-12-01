@@ -184,6 +184,7 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
         "debias_ema", False
     )  # whether to debias the EMA for target_encoder
     ema_scale_bs = args["optimization"].get("ema_scale_bs", False)  # Whether to scale EMA for batch size vs 2048
+    ema_interpolation = args["optimization"].get("ema_interpolation", "linear")  # how to interpolate EMA momentum
     opt_name = args["optimization"]["optimizer"] = args["optimization"].get("optimizer", "AdamW")
     opt_betas = args["optimization"]["optimizer_betas"] = args["optimization"].get("optimizer_betas", (0.9, 0.999))
     opt_betas_scale_bs = args["optimization"].get("optimizer_betas_scale_bs", False)  # scale opt betas for batch size
@@ -416,6 +417,7 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
         final_lr=final_lr,
         ema=ema,
         ema_scale_bs=ema_scale_bs,
+        ema_interpolation=ema_interpolation,
         iterations_per_epoch=ipe,
         warmup=warmup,
         num_epochs=num_epochs,

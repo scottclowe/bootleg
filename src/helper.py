@@ -256,6 +256,7 @@ def init_opt(
     final_lr=0.0,
     ema=(0.996, 1.0),
     ema_scale_bs=False,
+    ema_interpolation="linear",
     use_grad_scaler=False,
     ipe_scale=1.25,
     total_batch_size=2048,
@@ -315,7 +316,12 @@ def init_opt(
     else:
         raise ValueError(f"Momentum schedule (ema) needs to have 1 to 3 values, but len(ema) = {len(ema)}")
     momentum_scheduler = MomentumSchedule(
-        mom_start=mom_start, mom_ref=mom_ref, mom_final=mom_final, T_max=T_max, warmup_steps=mom_warmup_steps
+        mom_start=mom_start,
+        mom_ref=mom_ref,
+        mom_final=mom_final,
+        T_max=T_max,
+        warmup_steps=mom_warmup_steps,
+        interpolation=ema_interpolation,
     )
 
     # Grad scaler
