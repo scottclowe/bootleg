@@ -66,6 +66,23 @@ class CosineWDSchedule(object):
         return new_wd
 
 
+class MomentumSchedule(object):
+
+    def __init__(self, mom_ref, mom_final, T_max):
+        self.mom_ref = mom_ref
+        self.mom_final = mom_final
+        self.T_max = T_max
+        self._step = 0.0
+
+    def step(self):
+        progress = min(1.0, self._step / self.T_max)
+
+        new_mom = self.mom_ref + progress * (self.mom_final - self.mom_ref)
+
+        self._step += 1
+        return new_mom
+
+
 @torch.no_grad()
 def update_ema_decoupled(
     online_model: torch.nn.Module,

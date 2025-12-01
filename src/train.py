@@ -46,7 +46,7 @@ from src.transforms import make_transforms
 from src.utils.distributed import AllReduce, init_distributed
 from src.utils.logging import AverageMeter, CSVLogger, grad_logger, weight_logger
 from src.utils.loss_functions import MSELossNoForward
-from src.utils.schedulers import update_ema_decoupled
+from src.utils.schedulers import MomentumSchedule, update_ema_decoupled
 from src.utils.tensors import repeat_interleave_batch
 
 # --
@@ -429,10 +429,7 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
         p.requires_grad = False
 
     # -- momentum schedule
-    momentum_scheduler = (
-        ema[0] + i * (ema[1] - ema[0]) / (ipe * num_epochs * ipe_scale)
-        for i in range(int(ipe * num_epochs * ipe_scale) + 1)
-    )
+    momentum_scheduler = MomentumSchedule(*ema, T_max=ipe * num_epochs * ipe_scale)
 
     start_epoch = 0
     wandb_run_id = None
@@ -451,7 +448,7 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
         for _ in range(start_epoch * ipe):
             scheduler.step()
             wd_scheduler.step()
-            ema_bias *= next(momentum_scheduler)
+            ema_bias *= momentum_scheduler.step()
             mask_collator.step()
 
     # -- add DDP wrapper
@@ -797,7 +794,7 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
 
             # Step 3. momentum update of target encoder
             with torch.no_grad():
-                ema_mom = m = next(momentum_scheduler)
+                ema_mom = m = momentum_scheduler.step()
                 ema_bias_new = ema_bias * m
                 a = m
                 b = 1.0 - m
