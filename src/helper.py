@@ -263,6 +263,7 @@ def init_opt(
 ):
     # Potentially scale schedules by ipe_scale
     T_max = int(ipe_scale * num_epochs * iterations_per_epoch)
+    warmup_steps = int(warmup * iterations_per_epoch)
 
     # Optimizer schedule
     param_groups = [
@@ -288,7 +289,7 @@ def init_opt(
     optimizer = torch.optim.AdamW(param_groups, betas=opt_betas)
     scheduler = WarmupCosineSchedule(
         optimizer,
-        warmup_steps=int(warmup * iterations_per_epoch),
+        warmup_steps=warmup_steps,
         start_lr=start_lr * total_batch_size / 2048,
         ref_lr=ref_lr * total_batch_size / 2048,
         final_lr=final_lr * total_batch_size / 2048,
@@ -301,7 +302,21 @@ def init_opt(
     # Momentum schedule
     if ema_scale_bs:
         ema = [x ** (total_batch_size / 2048) for x in ema]
-    momentum_scheduler = MomentumSchedule(*ema, T_max=T_max)
+    if len(ema) == 1:
+        mom_start = mom_ref = mom_final = ema[0]
+        mom_warmup_steps = 0
+    elif len(ema) == 2:
+        mom_start = None
+        mom_ref, mom_final = ema
+        mom_warmup_steps = 0
+    elif len(ema) == 3:
+        mom_start, mom_ref, mom_final = ema
+        mom_warmup_steps = warmup_steps
+    else:
+        raise ValueError(f"Momentum schedule (ema) needs to have 1 to 3 values, but len(ema) = {len(ema)}")
+    momentum_scheduler = MomentumSchedule(
+        mom_start=mom_start, mom_ref=mom_ref, mom_final=mom_final, T_max=T_max, warmup_steps=mom_warmup_steps
+    )
 
     # Grad scaler
     scaler = torch.amp.GradScaler("cuda") if use_grad_scaler else None

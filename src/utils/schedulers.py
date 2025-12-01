@@ -68,16 +68,22 @@ class CosineWDSchedule(object):
 
 class MomentumSchedule(object):
 
-    def __init__(self, mom_ref, mom_final, T_max):
+    def __init__(self, mom_ref, mom_final, T_max, mom_start=None, warmup_steps=0):
+        self.warmup_steps = warmup_steps
+        self.mom_start = mom_ref if mom_start is None else mom_start
         self.mom_ref = mom_ref
         self.mom_final = mom_final
-        self.T_max = T_max
+        self.warmup_steps = warmup_steps
+        self.T_max = T_max - warmup_steps
         self._step = 0.0
 
     def step(self):
-        progress = min(1.0, self._step / self.T_max)
-
-        new_mom = self.mom_ref + progress * (self.mom_final - self.mom_ref)
+        if self._step < self.warmup_steps:
+            progress = float(self._step) / float(max(1, self.warmup_steps))
+            new_mom = self.mom_start + progress * (self.mom_ref - self.mom_start)
+        else:
+            progress = min(1.0, float(self._step - self.warmup_steps) / float(max(1, self.T_max)))
+            new_mom = self.mom_ref + progress * (self.mom_final - self.mom_ref)
 
         self._step += 1
         return new_mom
