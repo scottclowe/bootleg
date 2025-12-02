@@ -164,6 +164,14 @@ class Trainer:
 
                 # Trigger requeue
                 logger.info(f"Requeuing job {SLURM_JOB_ID}...")
+                subprocess.run(
+                    [
+                        "scontrol",
+                        "update",
+                        f"jobid={SLURM_JOB_ID}",
+                        f"ExcNodeList={self.node_tracker.get_exclude_param()}",
+                    ]
+                )
                 subprocess.run(["scontrol", "requeue", SLURM_JOB_ID], check=True)
 
                 # Clean-up lockfile
