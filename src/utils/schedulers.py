@@ -157,6 +157,10 @@ def update_ema_decoupled(
 
         online_param = online_params[name]
 
+        if online_param.requires_grad is False:
+            # Skip parameter if it is frozen
+            continue
+
         # --- 1. Determine Strategy ---
         is_high_dim = ema_param.ndim >= 2
 

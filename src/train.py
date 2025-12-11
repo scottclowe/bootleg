@@ -803,6 +803,9 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
                     update_ema_decoupled(online_model=encoder, ema_model=target_encoder, w_keep=a, w_update=b)
                 elif ema_method == "straight":
                     for param_q, param_k in zip(encoder.parameters(), target_encoder.parameters()):
+                        if not param_q.requires_grad:
+                            # Skip parameter if it is frozen
+                            continue
                         param_k.data.mul_(a).add_(param_q.detach().data, alpha=b)
                 else:
                     raise ValueError(f"Unrecognised ema_method: {ema_method}")
