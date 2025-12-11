@@ -134,10 +134,11 @@ class Trainer:
             # Clean up old data
             # self.node_tracker.cleanup_old_data()
 
+            SLURM_JOB_ID = os.environ["SLURM_JOB_ID"]
+
             if is_recoverable_error(e):
                 logger.error(f"Recoverable error detected ({error_type}): {e}")
 
-                SLURM_JOB_ID = os.environ["SLURM_JOB_ID"]
                 local_rank = int(os.environ["SLURM_LOCALID"])
                 world_size = int(os.environ["SLURM_NTASKS"])
                 local_size = int(os.environ.get("SLURM_NTASKS_PER_NODE", world_size))
