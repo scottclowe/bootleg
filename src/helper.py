@@ -268,15 +268,31 @@ def init_opt(
 
     # Optimizer schedule
     param_groups = [
-        {"params": (p for n, p in encoder.named_parameters() if ("bias" not in n) and (len(p.shape) != 1))},
-        {"params": (p for n, p in predictor.named_parameters() if ("bias" not in n) and (len(p.shape) != 1))},
         {
-            "params": (p for n, p in encoder.named_parameters() if ("bias" in n) or (len(p.shape) == 1)),
+            "params": (
+                p
+                for n, p in encoder.named_parameters()
+                if ("bias" not in n) and ("token" not in n) and (len(p.shape) != 1)
+            )
+        },
+        {
+            "params": (
+                p
+                for n, p in predictor.named_parameters()
+                if ("bias" not in n) and ("token" not in n) and (len(p.shape) != 1)
+            )
+        },
+        {
+            "params": (
+                p for n, p in encoder.named_parameters() if ("bias" in n) or ("token" in n) or (len(p.shape) == 1)
+            ),
             "WD_exclude": True,
             "weight_decay": 0,
         },
         {
-            "params": (p for n, p in predictor.named_parameters() if ("bias" in n) or (len(p.shape) == 1)),
+            "params": (
+                p for n, p in predictor.named_parameters() if ("bias" in n) or ("token" in n) or (len(p.shape) == 1)
+            ),
             "WD_exclude": True,
             "weight_decay": 0,
         },
