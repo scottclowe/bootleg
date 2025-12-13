@@ -204,6 +204,8 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
     decompose_loss_every_step = args["logging"]["decompose_loss_every_step"] = args["logging"].get(
         "decompose_loss_every_step", loss_name != "mse_loss_no_forward"
     )
+    log_gradients = args["logging"]["log_gradients"] = args["logging"].get("log_gradients", True)
+    log_weights = args["logging"]["log_weights"] = args["logging"].get("log_weights", True)
 
     # -- if folder has no subdir, use the config file name to add one
     if folder and (os.path.sep not in folder.strip(os.path.sep)) and args.get("config_file", False):
@@ -779,14 +781,14 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
             if log_timings:
                 event_end_optimizer.record()
             # -- Step 2.3 Log gradient stats
-            if log_this_step:
+            weight_stats = None
+            weight_stats_teacher = None
+            grad_stats = None
+            if log_this_step and log_weights:
                 weight_stats = weight_logger(encoder.named_parameters(), verbose=itr == 0)
                 weight_stats_teacher = weight_logger(target_encoder.named_parameters(), verbose=itr == 0)
+            if log_this_step and log_gradients:
                 grad_stats = grad_logger(encoder.named_parameters(), verbose=itr == 0)
-            else:
-                weight_stats = None
-                weight_stats_teacher = None
-                grad_stats = None
             # -- Step 2.4 Clear gradients
             optimizer.zero_grad()
 
