@@ -49,13 +49,6 @@ from src.utils.loss_functions import MSELossNoForward
 from src.utils.schedulers import update_ema_decoupled
 from src.utils.tensors import repeat_interleave_batch
 
-# --
-log_timings = True
-log_freq = 10
-checkpoint_freq = 50
-# --
-
-
 logging.basicConfig(stream=sys.stdout, level=logging.INFO)
 logger = logging.getLogger()
 
@@ -200,10 +193,13 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
     # -- LOGGING
     folder = args["logging"]["folder"]
     tag = args["logging"]["write_tag"]
+    checkpoint_freq = args["logging"]["checkpoint_freq"] = args["logging"].get("checkpoint_freq", 50)
+    log_freq = args["logging"]["log_freq"] = args["logging"].get("log_freq", 10)
     use_wandb = args["logging"]["use_wandb"] = args["logging"].get("use_wandb", False)
     decompose_loss_every_step = args["logging"]["decompose_loss_every_step"] = args["logging"].get(
         "decompose_loss_every_step", loss_name != "mse_loss_no_forward"
     )
+    log_timings = args["logging"]["log_timings"] = args["logging"].get("log_timings", True)
     log_gradients = args["logging"]["log_gradients"] = args["logging"].get("log_gradients", True)
     log_weights = args["logging"]["log_weights"] = args["logging"].get("log_weights", True)
 
