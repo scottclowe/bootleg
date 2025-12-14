@@ -637,14 +637,18 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
                 loss_components /= world_size
                 async_handles.append(dist.reduce(loss_components, dst=0, async_op=True))
             loss = loss.mean()  # Mean over feature dim
+            # Measure min and max error across all targets in the batch
+            error = z - h
+            error_bounds = (error.min(), error.max())
         else:
             loss_components = None
+            error_bounds = None
         if loss is not None:
             loss = AllReduce.apply(loss)
         if dummy_loss is None:
             dummy_loss = loss
         [h.wait() for h in async_handles]
-        return dummy_loss, loss, loss_components
+        return dummy_loss, loss, loss_components, error_bounds
 
     loss_fn = partial(generalized_loss_fn, loss_name=loss_name)
 
@@ -756,7 +760,9 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
                     event_end_pred_fwd.record()
 
                 # -- Step 1.5. Loss calculation
-                dummy_loss, loss, loss_components = loss_fn(pred, targets, compute_components=decompose_loss)
+                dummy_loss, loss, loss_components, error_bounds = loss_fn(
+                    pred, targets, compute_components=decompose_loss
+                )
                 if log_timings:
                     event_end_loss.record()
 
@@ -943,6 +949,9 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
                         log_dict["Pretraining/stepwise/grad_stats/last_layer"] = grad_stats.last_layer
                         log_dict["Pretraining/stepwise/grad_stats/min"] = grad_stats.min
                         log_dict["Pretraining/stepwise/grad_stats/max"] = grad_stats.max
+                    if error_bounds is not None:
+                        log_dict["Pretraining/stepwise/error/min"] = error_bounds[0]
+                        log_dict["Pretraining/stepwise/error/max"] = error_bounds[1]
                     for k in u_target_names:
                         log_dict[f"Pretraining/stepwise/{loss_name_sh}/{k}"] = loss_component_meters[k].val
                     # Send to wandb
