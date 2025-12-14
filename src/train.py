@@ -527,6 +527,7 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
         num_global_targets=num_global_targets,
         target_standardization=target_standardization,
         multitarget_standardization=multitarget_standardization,
+        eps=1e-05,
     ):
         # Apply masks to each target (need to cut out global targets first)
         hs_global = {}
@@ -555,7 +556,11 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
             # -- Standardize targets simultaneously
             if target_standardization == "layer_norm":
                 # Normalize over feature-dim
-                hs_groups = [F.layer_norm(h, (h.size(-1),)) for h in hs_groups]
+                hs_groups = [F.layer_norm(h, (h.size(-1),), eps=eps) for h in hs_groups]
+            elif target_standardization == "vector_norm":
+                hs_groups = [F.normalize(h, dim=-1, eps=eps) for h in hs_groups]
+            elif target_standardization == "vector_norm_scale_sqrt":
+                hs_groups = [F.normalize(h, dim=-1, eps=eps) * (h.size(-1) ** 0.5) for h in hs_groups]
             elif target_standardization == "noop":
                 pass
             else:
@@ -565,8 +570,13 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
             # -- Standardize each target
             for hs_group in hs_groups:
                 for k in hs_group:
+                    # normalize over feature-dim
                     if target_standardization == "layer_norm":
-                        hs_group[k] = F.layer_norm(hs_group[k], (hs_group[k].size(-1),))  # normalize over feature-dim
+                        hs_group[k] = F.layer_norm(hs_group[k], (hs_group[k].size(-1),), eps=eps)
+                    elif target_standardization == "vector_norm":
+                        hs_group[k] = F.normalize(hs_group[k], dim=-1, eps=eps)
+                    elif target_standardization == "vector_norm_scale_sqrt":
+                        hs_group[k] = F.normalize(hs_group[k], dim=-1, eps=eps) * (hs_group[k].size(-1) ** 0.5)
                     elif target_standardization == "noop":
                         pass
                     else:
