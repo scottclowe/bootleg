@@ -949,6 +949,9 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
                         log_dict["Pretraining/stepwise/grad_stats/last_layer"] = grad_stats.last_layer
                         log_dict["Pretraining/stepwise/grad_stats/min"] = grad_stats.min
                         log_dict["Pretraining/stepwise/grad_stats/max"] = grad_stats.max
+                    with torch.no_grad():
+                        log_dict["Pretraining/stepwise/target/min"] = targets.min()
+                        log_dict["Pretraining/stepwise/target/max"] = targets.max()
                     if error_bounds is not None:
                         log_dict["Pretraining/stepwise/error/min"] = error_bounds[0]
                         log_dict["Pretraining/stepwise/error/max"] = error_bounds[1]
