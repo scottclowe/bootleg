@@ -252,9 +252,11 @@ def init_opt(
     opt_name="AdamW",
     opt_betas=(0.9, 0.999),
     wd=1e-6,
+    start_wd=None,
     final_wd=1e-6,
     final_lr=0.0,
     warmup_mode_lr="linear",
+    warmup_mode_wd=None,
     ema=(0.996, 1.0),
     ema_scale_bs=False,
     ema_interpolation="linear",
@@ -263,6 +265,8 @@ def init_opt(
     total_batch_size=2048,
     opt_betas_scale_bs=False,
 ):
+    warmup_mode_wd = warmup_mode_lr if warmup_mode_wd is None else warmup_mode_wd
+
     # Potentially scale schedules by ipe_scale
     T_max = int(ipe_scale * num_epochs * iterations_per_epoch)
     warmup_steps = int(warmup * iterations_per_epoch)
@@ -316,7 +320,15 @@ def init_opt(
     )
 
     # Weight decay schedule
-    wd_scheduler = CosineWDSchedule(optimizer, ref_wd=wd, final_wd=final_wd, T_max=T_max)
+    wd_scheduler = CosineWDSchedule(
+        optimizer,
+        ref_wd=wd,
+        final_wd=final_wd,
+        T_max=T_max,
+        start_wd=start_wd,
+        warmup_steps=warmup_steps,
+        warmup_mode=warmup_mode_wd,
+    )
 
     # Momentum schedule
     if ema_scale_bs:

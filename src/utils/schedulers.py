@@ -51,22 +51,34 @@ class WarmupCosineSchedule(object):
 
 class CosineWDSchedule(object):
 
-    def __init__(self, optimizer, ref_wd, T_max, final_wd=0.0):
+    def __init__(self, optimizer, ref_wd, T_max, final_wd=0.0, start_wd=None, warmup_steps=0, warmup_mode="linear"):
         self.optimizer = optimizer
+        self.start_wd = ref_wd if start_wd is None else start_wd
         self.ref_wd = ref_wd
         self.final_wd = final_wd
+        self.warmup_steps = warmup_steps
+        self.warmup_mode = warmup_mode
         self.T_max = T_max
         self._step = 0.0
 
     def step(self):
         self._step += 1
-        progress = self._step / self.T_max
-        new_wd = self.final_wd + (self.ref_wd - self.final_wd) * 0.5 * (1.0 + math.cos(math.pi * progress))
-
-        if self.final_wd <= self.ref_wd:
-            new_wd = max(self.final_wd, new_wd)
+        if self._step < self.warmup_steps:
+            progress = float(self._step) / float(max(1, self.warmup_steps))
+            if self.warmup_mode == "linear":
+                new_wd = self.start_wd + progress * (self.ref_wd - self.start_wd)
+            elif self.warmup_mode == "cosine":
+                new_wd = self.start_wd + (self.ref_wd - self.start_wd) * 0.5 * (1.0 - math.cos(math.pi * progress))
+            else:
+                raise ValueError(f"Unrecognized warmup shape: {self.warmup_mode}")
         else:
-            new_wd = min(self.final_wd, new_wd)
+            # -- progress after warmup
+            progress = min(1.0, float(self._step - self.warmup_steps) / float(max(1, self.T_max)))
+            new_wd = self.final_wd + (self.ref_wd - self.final_wd) * 0.5 * (1.0 + math.cos(math.pi * progress))
+            if self.final_wd <= self.ref_wd:
+                new_wd = max(self.final_wd, new_wd)
+            else:
+                new_wd = min(self.final_wd, new_wd)
 
         for group in self.optimizer.param_groups:
             if ("WD_exclude" not in group) or not group["WD_exclude"]:
