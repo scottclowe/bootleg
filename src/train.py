@@ -186,6 +186,7 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
     final_wd = float(args["optimization"]["final_weight_decay"])
     num_epochs = args["optimization"]["epochs"]
     warmup = args["optimization"]["warmup"]
+    warmup_mode_lr = args["optimization"].get("warmup_mode_lr", "linear")
     start_lr = args["optimization"]["start_lr"]
     lr = args["optimization"]["lr"]
     final_lr = args["optimization"]["final_lr"]
@@ -413,6 +414,7 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
         start_lr=start_lr,
         ref_lr=lr,
         final_lr=final_lr,
+        warmup_mode_lr=warmup_mode_lr,
         ema=ema,
         ema_scale_bs=ema_scale_bs,
         ema_interpolation=ema_interpolation,

@@ -13,12 +13,15 @@ import torch
 
 class WarmupCosineSchedule(object):
 
-    def __init__(self, optimizer, warmup_steps, start_lr, ref_lr, T_max, last_epoch=-1, final_lr=0.0):
+    def __init__(
+        self, optimizer, warmup_steps, start_lr, ref_lr, T_max, last_epoch=-1, final_lr=0.0, warmup_mode="linear"
+    ):
         self.optimizer = optimizer
         self.start_lr = start_lr
         self.ref_lr = ref_lr
         self.final_lr = final_lr
         self.warmup_steps = warmup_steps
+        self.warmup_mode = warmup_mode
         self.T_max = T_max - warmup_steps
         self._step = 0.0
 
@@ -26,7 +29,12 @@ class WarmupCosineSchedule(object):
         self._step += 1
         if self._step < self.warmup_steps:
             progress = float(self._step) / float(max(1, self.warmup_steps))
-            new_lr = self.start_lr + progress * (self.ref_lr - self.start_lr)
+            if self.warmup_mode == "linear":
+                new_lr = self.start_lr + progress * (self.ref_lr - self.start_lr)
+            elif self.warmup_mode == "cosine":
+                new_lr = self.start_lr + (self.ref_lr - self.start_lr) * 0.5 * (1.0 - math.cos(math.pi * progress))
+            else:
+                raise ValueError(f"Unrecognized warmup shape: {self.warmup_mode}")
         else:
             # -- progress after warmup
             progress = min(1.0, float(self._step - self.warmup_steps) / float(max(1, self.T_max)))

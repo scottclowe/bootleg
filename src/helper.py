@@ -254,6 +254,7 @@ def init_opt(
     wd=1e-6,
     final_wd=1e-6,
     final_lr=0.0,
+    warmup_mode_lr="linear",
     ema=(0.996, 1.0),
     ema_scale_bs=False,
     ema_interpolation="linear",
@@ -311,6 +312,7 @@ def init_opt(
         ref_lr=ref_lr * total_batch_size / 2048,
         final_lr=final_lr * total_batch_size / 2048,
         T_max=T_max,
+        warmup_mode=warmup_mode_lr,
     )
 
     # Weight decay schedule
