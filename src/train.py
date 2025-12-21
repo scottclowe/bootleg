@@ -183,7 +183,10 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
     opt_betas_scale_bs = args["optimization"].get("optimizer_betas_scale_bs", False)  # scale opt betas for batch size
     ipe_scale = args["optimization"]["ipe_scale"]  # scheduler scale factor (def: 1.0)
     wd = float(args["optimization"]["weight_decay"])
-    start_wd = args["optimization"]["start_weight_decay"] = float(args["optimization"].get("start_weight_decay", wd))
+    start_wd = args["optimization"].get("start_weight_decay", None)
+    if start_wd is not None:
+        start_wd = float(start_wd)
+    start_wd = args["optimization"]["start_weight_decay"] = start_wd
     final_wd = float(args["optimization"]["final_weight_decay"])
     num_epochs = args["optimization"]["epochs"]
     warmup = args["optimization"]["warmup"]

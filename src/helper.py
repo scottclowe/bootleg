@@ -326,7 +326,7 @@ def init_opt(
         final_wd=final_wd,
         T_max=T_max,
         start_wd=start_wd,
-        warmup_steps=warmup_steps,
+        warmup_steps=0 if start_wd is None else warmup_steps,
         warmup_mode=warmup_mode_wd,
     )
 
