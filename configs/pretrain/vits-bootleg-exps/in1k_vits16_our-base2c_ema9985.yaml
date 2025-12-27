@@ -58,7 +58,7 @@ optimization:
   loss: mse_loss_no_forward
   optimizer: AdamW
   optimizer_betas: [0.9, 0.95]
-  ema: [0.99985]
+  ema: [0.9985]
   debias_ema: false
   epochs: 300
   final_lr: 0.0001
