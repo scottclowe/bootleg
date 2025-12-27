@@ -88,6 +88,7 @@ def make_image_dataloader(
     copy_data=False,
     drop_last=None,
     subset_file=None,
+    persistent_workers=True,
     use_multi_epochs_loader=False,
 ):
     if drop_last is None:
@@ -116,7 +117,7 @@ def make_image_dataloader(
         drop_last=drop_last,
         pin_memory=pin_mem,
         num_workers=num_workers,
-        persistent_workers=True,
+        persistent_workers=persistent_workers,
         worker_init_fn=worker_seed_fn,
     )
     logger.info("ImageNet unsupervised data loader created")

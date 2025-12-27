@@ -97,6 +97,7 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
     interpolation = args_data["interpolation"] = args_data.get("interpolation", "bilinear")
     re_prob = args_data["re_prob"] = args_data.get("re_prob", 0.0)
     normalization = args_data["normalization"] = args_data.get("normalization", None)
+    persistent_workers = args_data["persistent_workers"] = args_data.get("persistent_workers", True)
     use_multi_epochs_loader = args_data["use_multi_epochs_loader"] = args_data.get("use_multi_epochs_loader", True)
 
     # -- OPTIMIZATION
@@ -284,6 +285,7 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
         world_size=world_size,
         rank=rank,
         num_workers=num_workers,
+        persistent_workers=persistent_workers,
         training=True,
         normalization=normalization,
         use_multi_epochs_loader=use_multi_epochs_loader,
@@ -297,6 +299,7 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
         world_size=world_size,
         rank=rank,
         num_workers=num_workers,
+        persistent_workers=persistent_workers,
         training=False,
         normalization=normalization,
         use_multi_epochs_loader=use_multi_epochs_loader,
@@ -772,6 +775,7 @@ def make_dataloader(
     training=False,
     subset_file=None,
     normalization=None,
+    persistent_workers=True,
     use_multi_epochs_loader=False,
 ):
     if normalization is None:
@@ -814,6 +818,7 @@ def make_dataloader(
         copy_data=False,
         drop_last=None,
         subset_file=subset_file,
+        persistent_workers=persistent_workers,
         use_multi_epochs_loader=use_multi_epochs_loader,
     )
     return data_loader

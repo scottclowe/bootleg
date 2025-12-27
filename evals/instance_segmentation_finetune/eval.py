@@ -99,6 +99,7 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
         )
     num_classes = args_data["num_classes"] = args_data.get("num_classes", 150)
     resolution = args_data["resolution"] = args_data.get("resolution", args_data.get("crop_size", 512))
+    persistent_workers = args_data["persistent_workers"] = args_data.get("persistent_workers", True)
     use_multi_epochs_loader = args_data["use_multi_epochs_loader"] = args_data.get("use_multi_epochs_loader", True)
 
     # -- OPTIMIZATION
@@ -302,6 +303,7 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
         patch_size=patch_size,
         batch_size=batch_size,
         num_workers=num_workers,
+        persistent_workers=persistent_workers,
         world_size=world_size,
         rank=rank,
         use_multi_epochs_loader=use_multi_epochs_loader,
@@ -312,6 +314,7 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
         patch_size=patch_size,
         batch_size=batch_size,
         num_workers=num_workers,
+        persistent_workers=persistent_workers,
         world_size=world_size,
         rank=rank,
         use_multi_epochs_loader=use_multi_epochs_loader,

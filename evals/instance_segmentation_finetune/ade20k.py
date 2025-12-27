@@ -108,6 +108,7 @@ def get_ADE(
     rank=0,
     pin_mem=True,
     drop_last=None,
+    persistent_workers=True,
     use_multi_epochs_loader=False,
 ):
     if drop_last is None:
@@ -126,7 +127,7 @@ def get_ADE(
         batch_size=batch_size,
         drop_last=drop_last,
         num_workers=num_workers,
-        persistent_workers=True,
+        persistent_workers=persistent_workers,
         pin_memory=pin_mem,
         worker_init_fn=worker_seed_fn,
     )
