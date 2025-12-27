@@ -1048,6 +1048,9 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
                 elif "SLURM_JOB_ID" not in os.environ:
                     logger.info("Not running on SLURM, so can not requeue.")
                 else:
+                    if use_wandb:
+                        wandb.mark_preempting()
+                        wandb.finish(exit_code=1)
                     SLURM_JOB_ID = os.environ["SLURM_JOB_ID"]
                     logger.info(f"Requeuing job {SLURM_JOB_ID}...")
                     import subprocess
@@ -1057,6 +1060,10 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
                 for h in logger.handlers:
                     h.flush()
                 time.sleep(120)  # wait for the job to be requeued
+
+    # Everything done; finish up
+    if use_wandb:
+        wandb.finish(exit_code=0)
 
 
 if __name__ == "__main__":
