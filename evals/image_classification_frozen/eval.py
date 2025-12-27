@@ -576,6 +576,7 @@ def run_one_epoch(
     # Initialize batch timer
     t_start_epoch = t_end_batch = time.time()
 
+    logger.info(f"Batches in data_loader: {len(data_loader)}")
     for itr, data in enumerate(data_loader):
 
         if itr == 0:
