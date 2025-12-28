@@ -341,10 +341,17 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
         if pred_weight_fm_use_tok:
             enc_names = ["tokenize.out"] + enc_names
 
-    # -- seed each GPU worker with a different seed, to remove correlated randomness
+    start_epoch = 0
+    # -- load checkpoint to resume (need to know start_epoch now for seeding transforms)
+    if load_model:
+        checkpoint = torch.load(load_path, map_location=torch.device("cpu"))
+        start_epoch = checkpoint["epoch"]
+
+    # -- seed each GPU worker's RNG with a seed based on the epoch number
+    #    to ensure variability in augmentations in the event of resumption from preemption
     seed_offset = rank if seeding_decorrelated else 0
-    np.random.seed(global_seed + seed_offset)
-    torch.manual_seed(global_seed + seed_offset)
+    np.random.seed(global_seed + seed_offset + start_epoch * world_size)
+    torch.manual_seed(global_seed + seed_offset + start_epoch * world_size)
 
     # -- make data transforms
     if mask_strategy == "multiblock":
@@ -407,6 +414,7 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
         copy_data=copy_data,
         drop_last=True,
         use_multi_epochs_loader=use_multi_epochs_loader,
+        epoch=start_epoch,
     )
     ipe = len(unsupervised_loader)
 
@@ -435,28 +443,27 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
         total_batch_size=total_batch_size,
         opt_betas_scale_bs=opt_betas_scale_bs,
     )
-    for p in target_encoder.parameters():
-        p.requires_grad = False
 
-    start_epoch = 0
+    # -- load checkpoint state dicts
     wandb_run_id = None
     ema_bias = 1.0
-    # -- load training checkpoint
     if load_model:
-        encoder, predictor, target_encoder, optimizer, scaler, start_epoch, wandb_run_id = load_checkpoint(
-            device=device,
-            r_path=load_path,
+        encoder, predictor, target_encoder, optimizer, scaler, _, wandb_run_id = load_checkpoint(
+            checkpoint=checkpoint,
             encoder=encoder,
             predictor=predictor,
             target_encoder=target_encoder,
             opt=optimizer,
             scaler=scaler,
         )
+        del checkpoint
         for _ in range(start_epoch * ipe):
             scheduler.step()
             wd_scheduler.step()
             ema_bias *= momentum_scheduler.step()
             mask_collator.step()
+    for p in target_encoder.parameters():
+        p.requires_grad = False
 
     # -- add DDP wrapper
     # Because we used CUDA_VISIBLE_DEVICES to restrict the visible devices to only a

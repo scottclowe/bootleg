@@ -90,6 +90,7 @@ def make_image_dataloader(
     subset_file=None,
     persistent_workers=True,
     use_multi_epochs_loader=False,
+    epoch=None,
 ):
     if drop_last is None:
         drop_last = training
@@ -108,6 +109,8 @@ def make_image_dataloader(
         rank=rank,
         drop_last=drop_last,
     )
+    if epoch is not None:
+        dist_sampler.set_epoch(epoch)
     loader_class = MultiEpochsDataLoader if use_multi_epochs_loader else torch.utils.data.DataLoader
     data_loader = loader_class(
         dataset,

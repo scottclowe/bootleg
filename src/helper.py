@@ -23,18 +23,23 @@ logger = logging.getLogger()
 
 
 def load_checkpoint(
-    device,
-    r_path,
     encoder,
     predictor,
     target_encoder,
     opt,
     scaler,
+    r_path=None,
+    checkpoint=None,
     strict=True,
 ):
-    logger.info(f"Loading checkpoint from {r_path}")
+    if r_path is None and checkpoint is None:
+        raise ValueError("Either r_path or checkpoint must be provided to load a checkpoint.")
+    if r_path is not None and checkpoint is not None:
+        raise ValueError("Only one of r_path or checkpoint should be provided to load a checkpoint.")
     try:
-        checkpoint = torch.load(r_path, map_location=torch.device("cpu"))
+        if checkpoint is None:
+            logger.info(f"Loading checkpoint from {r_path}")
+            checkpoint = torch.load(r_path, map_location=torch.device("cpu"))
         epoch = checkpoint["epoch"]
         run_id = checkpoint.get("run_id", None)
 
@@ -63,8 +68,10 @@ def load_checkpoint(
         if scaler is not None:
             scaler.load_state_dict(checkpoint["scaler"])
         logger.info(f"loaded optimizers from epoch {epoch}")
-        logger.info(f"read-path: {r_path}")
-        del checkpoint
+
+        # -- free memory
+        if r_path is not None:
+            del checkpoint
 
     except Exception as e:
         if strict:
