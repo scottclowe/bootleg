@@ -270,6 +270,14 @@ def launch_evals_with_parsed_args(
 
 
 def launch_evals():
+    # Check for nodes to exclude from previous failures
+    node_tracker = NodeFailureTracker()
+    exclude_param = node_tracker.get_exclude_param()
+    logger.info(f"Excluding nodes from previous failures: {exclude_param}")
+    if args.exclude:
+        args.exclude = f"{args.exclude},{exclude_param}"
+    else:
+        args.exclude = exclude_param
 
     # ---------------------------------------------------------------------- #
     # 1. Put config file names in a list

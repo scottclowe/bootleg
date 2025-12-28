@@ -221,15 +221,14 @@ class Trainer:
 
 
 def launch():
-    # Check for nodes to exclude from previous failures (set in checkpoint())
-    exclude_from_requeue = os.environ.get("REQUEUE_EXCLUDE_NODES", "")
-
-    if exclude_from_requeue:
-        logger.info(f"Excluding nodes from previous failures: {exclude_from_requeue}")
-        if args.exclude:
-            args.exclude = f"{args.exclude},{exclude_from_requeue}"
-        else:
-            args.exclude = exclude_from_requeue
+    # Check for nodes to exclude from previous failures
+    node_tracker = NodeFailureTracker()
+    exclude_param = node_tracker.get_exclude_param()
+    logger.info(f"Excluding nodes from previous failures: {exclude_param}")
+    if args.exclude:
+        args.exclude = f"{args.exclude},{exclude_param}"
+    else:
+        args.exclude = exclude_param
 
     executor = submitit.AutoExecutor(
         folder=os.path.join(args.folder, "job_%j"),
