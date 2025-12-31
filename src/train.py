@@ -720,7 +720,8 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
         for itr, (udata, masks_enc, masks_pred) in enumerate(unsupervised_loader):
 
             # -- unsupervised imgs
-            imgs = udata[0].to(device, non_blocking=True)
+            imgs_cpu = udata[0]
+            imgs = imgs_cpu.to(device, non_blocking=True)
             masks_enc = [u.to(device, non_blocking=True) for u in masks_enc]
             masks_pred = [u.to(device, non_blocking=True) for u in masks_pred]
 
@@ -985,6 +986,8 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
                         log_dict["Pretraining/stepwise/error/max"] = error_bounds[1]
                     for k in u_target_names:
                         log_dict[f"Pretraining/stepwise/{loss_name_sh}/{k}"] = loss_component_meters[k].val
+                    if itr <= log_freq:
+                        log_dict["Pretraining/stepwise/stimuli"] = wandb.Image(imgs_cpu[:8])
                     # Send to wandb
                     wandb.log(log_dict, step=total_batches)
 

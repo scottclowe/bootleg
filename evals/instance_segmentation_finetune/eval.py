@@ -642,10 +642,11 @@ def run_one_epoch(
 
     for itr, data in enumerate(data_loader):
 
-        if itr == 0:
-            logger.info(f"imgs input shape...........: {data[0].shape}")
-            logger.info(f"targets shape..............: {data[1].shape}")
+        imgs_cpu, labels_cpu = data[0], data[1]
 
+        if itr == 0:
+            logger.info(f"imgs input shape...........: {imgs_cpu.shape}")
+            logger.info(f"targets shape..............: {labels_cpu.shape}")
         # Measure time taken to load the batch
         etime_data = time.time() - t_end_batch
         time_data.update(etime_data)
@@ -655,7 +656,7 @@ def run_one_epoch(
             [wds.step() for wds in wd_schedulers]
 
         with torch.amp.autocast("cuda", dtype=use_bfloat16, enabled=bool(use_bfloat16)):
-            imgs, labels = data[0].to(device, non_blocking=True), data[1].to(device, non_blocking=True)
+            imgs, labels = imgs_cpu.to(device, non_blocking=True), labels_cpu.to(device, non_blocking=True)
 
             H_ori, W_ori = imgs.size(2), imgs.size(3)
             imgs = segmentation.padding(imgs, patch_size)
@@ -800,6 +801,8 @@ def run_one_epoch(
                     log_dict[f"{wandb_prefix}/stepwise/{partition}{maybe_code}/loss"] = lm.val
                     log_dict[f"{wandb_prefix}/stepwise/{partition}{maybe_code}/top1"] = t1m.val
                     log_dict[f"{wandb_prefix}/stepwise/{partition}{maybe_code}/iou"] = ioum.val
+                if itr <= log_freq:
+                    log_dict[f"{wandb_prefix}/stepwise/{partition}/stimuli"] = wandb.Image(imgs_cpu[:8])
                 # Send to wandb
                 wandb.log(log_dict, step=total_batches)
 
