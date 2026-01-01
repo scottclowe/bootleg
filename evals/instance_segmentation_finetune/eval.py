@@ -110,6 +110,7 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
     if use_bfloat16:
         # Use bfloat16, not float16
         use_bfloat16 = args_opt["use_bfloat16"] = torch.bfloat16
+    use_grad_scaler = args_opt.get("use_grad_scaler", bool(use_bfloat16))
     lr_layer_decay = args_opt["lr_layer_decay"]
     use_grad_clipping = args_opt["use_grad_clipping"] = args_opt.get("use_grad_clipping", False)
     classifiers_kwargs = args_eval["classifiers"] = args_eval.get("classifiers", args_opt.get("multihead_kwargs"))
@@ -340,7 +341,7 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
 
     schedulers = []
     wd_schedulers = []
-    scalers = []
+    scalers = [] if use_grad_scaler else None
     for ckwargs in classifiers_kwargs:
         T_max = int(ckwargs["ipe_scale"] * num_epochs * ipe)
         warmup_steps = ckwargs["warmup"] * ipe
@@ -351,7 +352,8 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
         wd_schedulers.append(
             CosineWDSchedule(optimizer, T_max=T_max, wd_ref=ckwargs["wd_ref"], wd_final=ckwargs["wd_final"])
         )
-        scalers.append(torch.amp.GradScaler("cuda") if use_bfloat16 else None)
+        if use_grad_scaler:
+            scalers.append(torch.amp.GradScaler("cuda"))
 
     criterion = torch.nn.CrossEntropyLoss(ignore_index=-1)
 
@@ -732,7 +734,7 @@ def run_one_epoch(
                     torch.nn.utils.clip_grad_norm_(encoder.parameters(), 1.0)
                 [torch.nn.utils.clip_grad_norm_(classifier.parameters(), 1.0) for classifier in classifiers]
             backward_end = torch.cuda.Event(enable_timing=True)
-            if use_bfloat16:
+            if scalers is not None:
                 [s.scale(l).backward() for s, l in zip(scalers, losses)]
                 [s.step(o) for s, o in zip(scalers, optimizers)]
                 [s.update() for s in scalers]

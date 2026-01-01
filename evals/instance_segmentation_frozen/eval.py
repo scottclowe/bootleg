@@ -107,6 +107,7 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
     if use_bfloat16:
         # Use bfloat16, not float16
         use_bfloat16 = args_opt["use_bfloat16"] = torch.bfloat16
+    use_grad_scaler = args_opt.get("use_grad_scaler", bool(use_bfloat16))
     use_grad_clipping = args_opt["use_grad_clipping"] = args_opt.get("use_grad_clipping", False)
     classifiers_kwargs = args_eval["classifiers"] = args_eval.get("classifiers", args_opt.get("multihead_kwargs"))
 
@@ -330,7 +331,7 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
         opt_kwargs=classifiers_kwargs,
         iterations_per_epoch=ipe,
         num_epochs=num_epochs,
-        use_bfloat16=use_bfloat16,
+        use_grad_scaler=use_grad_scaler,
     )
 
     criterion = torch.nn.CrossEntropyLoss(ignore_index=-1)
@@ -548,8 +549,10 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
         wandb.finish(exit_code=0)
 
 
-def init_opt(classifiers, iterations_per_epoch, opt_kwargs, num_epochs, use_bfloat16=False):
+def init_opt(classifiers, iterations_per_epoch, opt_kwargs, num_epochs, use_grad_scaler=False):
     optimizers, schedulers, wd_schedulers, scalers = [], [], [], []
+    if not use_grad_scaler:
+        scalers = None
     for c, kwargs in zip(classifiers, opt_kwargs):
         param_groups = lr_decay.param_groups_lrd(c, weight_decay=kwargs["wd_ref"], layer_decay=1.0)
         for pg in param_groups:
@@ -566,5 +569,6 @@ def init_opt(classifiers, iterations_per_epoch, opt_kwargs, num_epochs, use_bflo
             WarmupCosineLRSchedule(optimizers[-1], T_max=int(ipe_scale * num_epochs * iterations_per_epoch))
         )
         wd_schedulers.append(CosineWDSchedule(optimizers[-1], T_max=int(ipe_scale * num_epochs * iterations_per_epoch)))
-        scalers.append(torch.amp.GradScaler("cuda") if use_bfloat16 else None)
+        if use_grad_scaler:
+            scalers.append(torch.amp.GradScaler("cuda"))
     return optimizers, scalers, schedulers, wd_schedulers

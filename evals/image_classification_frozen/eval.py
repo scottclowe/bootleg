@@ -109,6 +109,7 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
         # Use float16 instead of bfloat16, to match V-JEPA-2 implementation.
         # https://github.com/facebookresearch/vjepa2/blob/c2963a4/evals/image_classification_frozen/eval.py#L286
         use_bfloat16 = args_opt["use_bfloat16"] = torch.float16
+    use_grad_scaler = args_opt.get("use_grad_scaler", bool(use_bfloat16))
     classifiers_kwargs = args_eval["classifiers"] = args_eval.get("classifiers", args_opt.get("multihead_kwargs"))
 
     # seed each GPU worker with the same seed, so we generate the same initial parameters (reseeded later)
@@ -313,7 +314,7 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
         opt_kwargs=classifiers_kwargs,
         iterations_per_epoch=ipe,
         num_epochs=num_epochs,
-        use_bfloat16=use_bfloat16,
+        use_grad_scaler=use_grad_scaler,
     )
 
     # -- log/checkpointing paths
@@ -632,7 +633,7 @@ def run_one_epoch(
 
         if training:
             backward_end = torch.cuda.Event(enable_timing=True)
-            if use_bfloat16:
+            if scalers is not None:
                 [s.scale(l).backward() for s, l in zip(scalers, losses)]
                 [s.step(o) for s, o in zip(scalers, optimizers)]
                 [s.update() for s in scalers]
@@ -828,8 +829,10 @@ def make_dataloader(
     return data_loader
 
 
-def init_opt(classifiers, iterations_per_epoch, opt_kwargs, num_epochs, use_bfloat16=False):
+def init_opt(classifiers, iterations_per_epoch, opt_kwargs, num_epochs, use_grad_scaler=False):
     optimizers, schedulers, wd_schedulers, scalers = [], [], [], []
+    if not use_grad_scaler:
+        scalers = None
     for c, kwargs in zip(classifiers, opt_kwargs):
         param_groups = [
             {
@@ -849,7 +852,8 @@ def init_opt(classifiers, iterations_per_epoch, opt_kwargs, num_epochs, use_bflo
             WarmupCosineLRSchedule(optimizers[-1], T_max=int(ipe_scale * num_epochs * iterations_per_epoch))
         )
         wd_schedulers.append(CosineWDSchedule(optimizers[-1], T_max=int(ipe_scale * num_epochs * iterations_per_epoch)))
-        scalers.append(torch.amp.GradScaler("cuda") if use_bfloat16 else None)
+        if use_grad_scaler:
+            scalers.append(torch.amp.GradScaler("cuda"))
     return optimizers, scalers, schedulers, wd_schedulers
 
 

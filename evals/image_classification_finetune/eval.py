@@ -108,6 +108,7 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
     if use_bfloat16:
         # Use bfloat16, not float16
         use_bfloat16 = args_opt["use_bfloat16"] = torch.bfloat16
+    use_grad_scaler = args_opt.get("use_grad_scaler", bool(use_bfloat16))
     lr_layer_decay = args_opt["lr_layer_decay"]
     label_smoothing = args_opt["label_smoothing"]
     mixup = args_opt["mixup"]
@@ -331,7 +332,7 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
 
     schedulers = []
     wd_schedulers = []
-    scalers = []
+    scalers = [] if use_grad_scaler else None
     for ckwargs in classifiers_kwargs:
         T_max = int(ckwargs["ipe_scale"] * num_epochs * ipe)
         warmup_steps = ckwargs["warmup"] * ipe
@@ -342,7 +343,8 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
         wd_schedulers.append(
             CosineWDSchedule(optimizer, T_max=T_max, wd_ref=ckwargs["wd_ref"], wd_final=ckwargs["wd_final"])
         )
-        scalers.append(torch.amp.GradScaler("cuda") if use_bfloat16 else None)
+        if use_grad_scaler:
+            scalers.append(torch.amp.GradScaler("cuda"))
 
     # Mixup
     mixup_fn = None
