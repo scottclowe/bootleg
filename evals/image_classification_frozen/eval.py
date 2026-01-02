@@ -30,6 +30,8 @@ import torch
 import torch.multiprocessing as mp
 import torchvision.transforms as transforms
 from timm.data import create_transform as timm_make_transforms
+from timm.data.mixup import Mixup
+from timm.loss import LabelSmoothingCrossEntropy, SoftTargetCrossEntropy
 from torch.nn.parallel import DistributedDataParallel
 
 from evals._common.helper import init_model, load_checkpoint
@@ -113,6 +115,9 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
         # https://github.com/facebookresearch/vjepa2/blob/c2963a4/evals/image_classification_frozen/eval.py#L286
         use_bfloat16 = args_opt["use_bfloat16"] = torch.float16
     use_grad_scaler = args_opt.get("use_grad_scaler", bool(use_bfloat16))
+    label_smoothing = args_opt["label_smoothing"] = args_opt.get("label_smoothing", 0.0)
+    mixup = args_opt["mixup"] = args_opt.get("mixup", 0.0)
+    cutmix = args_opt["cutmix"] = args_opt.get("cutmix", 0.0)
     classifiers_kwargs = args_eval["classifiers"] = args_eval.get("classifiers", args_opt.get("multihead_kwargs"))
 
     # seed each GPU worker with the same seed, so we generate the same initial parameters (reseeded later)
@@ -320,6 +325,29 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
         use_grad_scaler=use_grad_scaler,
     )
 
+    # Mixup
+    mixup_fn = None
+    mixup_active = mixup > 0 or cutmix > 0.0
+    if mixup_active:
+        print("Mixup is activated!")
+        mixup_fn = Mixup(
+            mixup_alpha=mixup,
+            cutmix_alpha=cutmix,
+            prob=1.0,
+            switch_prob=0.5,
+            mode="batch",
+            label_smoothing=label_smoothing,
+            num_classes=num_classes,
+        )
+
+    if mixup_fn is not None:
+        # smoothing is handled with mixup label transform
+        criterion = SoftTargetCrossEntropy()
+    elif label_smoothing > 0.0:
+        criterion = LabelSmoothingCrossEntropy(smoothing=label_smoothing)
+    else:
+        criterion = torch.nn.CrossEntropyLoss()
+
     # -- log/checkpointing paths
     folder = os.path.join(pretrain_folder, "image_classification_frozen/")
     if eval_tag is not None:
@@ -457,6 +485,8 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
             data_loader=train_loader,
             use_bfloat16=use_bfloat16,
             finetuning=False,
+            criterion=criterion,
+            mixup_fn=mixup_fn,
             epoch=epoch,
             num_epochs=num_epochs,
             use_wandb=use_wandb,
