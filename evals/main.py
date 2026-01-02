@@ -49,6 +49,9 @@ def process_main(rank, fname, world_size, devices, pretrained_checkpoint=None):
         pp = pprint.PrettyPrinter(indent=4)
         pp.pprint(params)
 
+    # -- add config file name to params
+    params["config_file"] = fname
+
     # Init distributed (access to comm between GPUS on same machine)
     world_size, rank = init_distributed(rank_and_world_size=(rank, world_size))
     logger.info(f"Running... (rank: {rank}/{world_size})")
