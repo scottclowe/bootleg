@@ -311,7 +311,7 @@ def launch_evals():
     # ---------------------------------------------------------------------- #
     # 3. Launch evals with parsed config files
     # ---------------------------------------------------------------------- #
-    job_name = f"eval_{os.path.splitext(os.path.basename(args.fname))[0]}"
+    job_name = f"{os.path.splitext(os.path.basename(args.fname))[0]}"
     launch_evals_with_parsed_args(
         args_for_evals=configs,
         submitit_folder=args.folder,
