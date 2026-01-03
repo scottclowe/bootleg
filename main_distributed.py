@@ -135,9 +135,12 @@ class Trainer:
             # self.node_tracker.cleanup_old_data()
 
             SLURM_JOB_ID = os.environ["SLURM_JOB_ID"]
+            node = os.environ["SLURMD_NODENAME"]
 
             if is_recoverable_error(e):
-                logger.error(f"Recoverable error detected ({error_type}): {e}")
+                logger.info(f"Recoverable error detected for job={SLURM_JOB_ID} node={node} error={error_type}")
+                logger.error(f"Recoverable error detected for job={SLURM_JOB_ID} node={node} error={error_type}")
+                logger.error(f"({error_type}): {e}")
 
                 local_rank = int(os.environ["SLURM_LOCALID"])
                 world_size = int(os.environ["SLURM_NTASKS"])
@@ -150,15 +153,15 @@ class Trainer:
                 t_sleep_max = min(local_size, 30)
                 t_sleep = t_sleep_max * local_rank / local_size
                 time.sleep(t_sleep)
-                lock_fname = f".{SLURM_JOB_ID}.{os.environ['SLURMD_NODENAME']}.lock"
+                lock_fname = f".{SLURM_JOB_ID}.{node}.lock"
                 created_lock = False
                 if not os.path.exists(lock_fname):
                     with open(lock_fname, "w"):
                         pass
                     created_lock = True
                     # Record failure for this node
-                    logger.info(f"Recording failure on node {os.environ['SLURMD_NODENAME']}")
-                    self.node_tracker.record_failure([os.environ["SLURMD_NODENAME"]])
+                    logger.info(f"Recording failure on node {node}")
+                    self.node_tracker.record_failure([node])
                     # Show updated statistics
                     stats = self.node_tracker.get_statistics()
                     logger.info(f"Updated failure statistics: {stats}")
@@ -190,8 +193,10 @@ class Trainer:
                 raise submitit.core.utils.UncompletedJobError(f"Job failed with {error_type}, requeuing") from e
             else:
                 # Unrecoverable error
-                logger.error(f"Unrecoverable error ({error_type}): {e}")
-
+                logger.info(f"Unrecoverable error detected for job={SLURM_JOB_ID} node={node} error={error_type}")
+                logger.error(f"Unrecoverable error detected for job={SLURM_JOB_ID} node={node} error={error_type}")
+                logger.error(f"({error_type}): {e}")
+                logger.info("Job will not be requeued")
                 logger.error("Job will not be requeued")
 
                 # Cancel the job to ensure the whole job dies and not just this one worker
