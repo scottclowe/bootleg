@@ -537,6 +537,7 @@ def is_recoverable_error(exception: Exception) -> bool:
         "cuda error: uncorrectable ecc error",
         "timeout",
         "collective",
+        "default process group has not been initialized, please make sure to call init_process_group",
         "processgroup",
         "watchdog",
         "brokenpipeerror",
