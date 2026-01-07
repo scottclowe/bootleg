@@ -138,7 +138,6 @@ class Trainer:
             node = os.environ["SLURMD_NODENAME"]
 
             if is_recoverable_error(e):
-                logger.info(f"Recoverable error detected for job={SLURM_JOB_ID} node={node} error={error_type}")
                 logger.error(f"Recoverable error detected for job={SLURM_JOB_ID} node={node} error={error_type}")
                 logger.error(f"({error_type}): {e}")
 
@@ -193,11 +192,9 @@ class Trainer:
                 raise submitit.core.utils.UncompletedJobError(f"Job failed with {error_type}, requeuing") from e
             else:
                 # Unrecoverable error
-                logger.info(f"Unrecoverable error detected for job={SLURM_JOB_ID} node={node} error={error_type}")
                 logger.error(f"Unrecoverable error detected for job={SLURM_JOB_ID} node={node} error={error_type}")
                 logger.error(f"({error_type}): {e}")
                 logger.info("Job will not be requeued")
-                logger.error("Job will not be requeued")
 
                 # Cancel the job to ensure the whole job dies and not just this one worker
                 subprocess.run(["scancel", SLURM_JOB_ID], check=True)
