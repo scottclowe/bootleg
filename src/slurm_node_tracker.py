@@ -569,6 +569,38 @@ def is_recoverable_error(exception: Exception) -> bool:
 
 
 @contextmanager
+def once_lock(lock_fname):
+    """
+    Context manager for creating and cleaning up a lock file.
+
+    Parameters
+    ----------
+    lock_fname : str
+        Path to the lock file.
+
+    Yields
+    ------
+    created_lock : bool
+        Whether this process created the lock, False if it already existed.
+    """
+    created_lock = False
+    if not os.path.exists(lock_fname):
+        with open(lock_fname, "w"):
+            pass
+        created_lock = True
+
+    try:
+        yield created_lock
+    finally:
+        if created_lock:
+            try:
+                os.unlink(lock_fname)
+            except Exception as e:
+                # Log but don't fail if we can't delete the lock file
+                print(f"Warning: Could not delete lock file {lock_fname}: {e}")
+
+
+@contextmanager
 def slurm_error_handler(logger=None, node_tracker=None):
     """Context manager for handling SLURM job errors with automatic requeue on hardware errors."""
     if logger is None:
@@ -607,42 +639,40 @@ def slurm_error_handler(logger=None, node_tracker=None):
             time.sleep(t_sleep)
 
             lock_fname = f".{SLURM_JOB_ID}.{node}.lock"
-            created_lock = False
-            if not os.path.exists(lock_fname):
-                with open(lock_fname, "w"):
-                    pass
-                created_lock = True
-                if logger:
-                    logger.info(f"Recording failure on node {node}")
-                else:
-                    print(f"Recording failure on node {node}")
-                node_tracker.record_failure([node])
-                stats = node_tracker.get_statistics()
-                if logger:
-                    logger.info(f"Updated failure statistics: {stats}")
-                else:
-                    print(f"Updated failure statistics: {stats}")
 
-            if logger:
-                logger.info(f"Requeuing job {SLURM_JOB_ID}...")
-            else:
-                print(f"Requeuing job {SLURM_JOB_ID}...")
-            subprocess.run(
-                [
-                    "scontrol",
-                    "update",
-                    f"jobid={SLURM_JOB_ID}",
-                    f"ExcNodeList={node_tracker.get_exclude_param()}",
-                ]
-            )
-            subprocess.run(["scontrol", "requeue", SLURM_JOB_ID], check=True)
+            with once_lock(lock_fname) as created_lock:
+                if not created_lock:
+                    if logger:
+                        logger.info(f"Another worker is reporting the failure on {node}")
+                    else:
+                        print(f"Another worker is reporting the failure on {node}")
+                else:
+                    if logger:
+                        logger.info(f"Recording failure on node {node}")
+                    else:
+                        print(f"Recording failure on node {node}")
+                    node_tracker.record_failure([node])
+                    stats = node_tracker.get_statistics()
+                    if logger:
+                        logger.info(f"Updated failure statistics: {stats}")
+                    else:
+                        print(f"Updated failure statistics: {stats}")
 
-            if created_lock:
-                time.sleep(t_sleep_max - t_sleep + 5)
-                try:
-                    os.unlink(lock_fname)
-                except Exception:
-                    pass
+                    if logger:
+                        logger.info(f"Requeuing job {SLURM_JOB_ID}...")
+                    else:
+                        print(f"Requeuing job {SLURM_JOB_ID}...")
+                    subprocess.run(
+                        [
+                            "scontrol",
+                            "update",
+                            f"jobid={SLURM_JOB_ID}",
+                            f"ExcNodeList={node_tracker.get_exclude_param()}",
+                        ]
+                    )
+                    subprocess.run(["scontrol", "requeue", SLURM_JOB_ID], check=True)
+                    # Wait before deleting the lock file, to block other workers on the node from reporting the error
+                    time.sleep(t_sleep_max - t_sleep + 5)
 
             if logger:
                 logger.info("Waiting for job to be requeued.")
