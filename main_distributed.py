@@ -16,7 +16,7 @@ import time
 import submitit
 import yaml
 
-from src.slurm_node_tracker import NodeFailureTracker, is_recoverable_error
+from src.slurm_node_tracker import NodeFailureTracker, slurm_error_handler
 from src.train import main as app_main
 
 logging.basicConfig(stream=sys.stdout, level=logging.INFO)
@@ -117,89 +117,11 @@ class Trainer:
 
         resume_preempt = False if load_model is None else load_model
 
-        try:
+        with slurm_error_handler(logger=logger, node_tracker=self.node_tracker):
             # Run training
             app_main(args=params, resume_preempt=resume_preempt, timeout=self.timeout, fork_path=self.fork_path)
-
-            # Success! Clear failure records
+            # Success!
             logger.info("Training completed successfully!")
-            self.node_tracker.record_success()
-
-        except Exception as e:
-            error_type = type(e).__name__
-
-            # Increase verbosity of logger
-            logger.setLevel(logging.DEBUG)
-
-            # Clean up old data
-            # self.node_tracker.cleanup_old_data()
-
-            SLURM_JOB_ID = os.environ["SLURM_JOB_ID"]
-            node = os.environ["SLURMD_NODENAME"]
-
-            if is_recoverable_error(e):
-                logger.error(f"Recoverable error detected for job={SLURM_JOB_ID} node={node} error={error_type}")
-                logger.error(f"({error_type}): {e}")
-
-                local_rank = int(os.environ["SLURM_LOCALID"])
-                world_size = int(os.environ["SLURM_NTASKS"])
-                local_size = int(os.environ.get("SLURM_NTASKS_PER_NODE", world_size))
-
-                # Report the failure on this worker's node.
-                # Note: Some jobs will only die on a single worker, so that worker needs to report the error.
-                # But other jobs will die on multiple workers and we only want to generate a single report.
-                # Handle race condition between workers with a lockfile.
-                t_sleep_max = min(local_size, 30)
-                t_sleep = t_sleep_max * local_rank / local_size
-                time.sleep(t_sleep)
-                lock_fname = f".{SLURM_JOB_ID}.{node}.lock"
-                created_lock = False
-                if not os.path.exists(lock_fname):
-                    with open(lock_fname, "w"):
-                        pass
-                    created_lock = True
-                    # Record failure for this node
-                    logger.info(f"Recording failure on node {node}")
-                    self.node_tracker.record_failure([node])
-                    # Show updated statistics
-                    stats = self.node_tracker.get_statistics()
-                    logger.info(f"Updated failure statistics: {stats}")
-
-                # Trigger requeue
-                logger.info(f"Requeuing job {SLURM_JOB_ID}...")
-                subprocess.run(
-                    [
-                        "scontrol",
-                        "update",
-                        f"jobid={SLURM_JOB_ID}",
-                        f"ExcNodeList={self.node_tracker.get_exclude_param()}",
-                    ]
-                )
-                subprocess.run(["scontrol", "requeue", SLURM_JOB_ID], check=True)
-
-                # Clean-up lockfile
-                if created_lock:
-                    time.sleep(t_sleep_max - t_sleep + 5)
-                    try:
-                        os.unlink(lock_fname)
-                    except Exception as e:
-                        print(e)
-                        pass
-
-                # Wait for the job to be requeued
-                logger.info("Waiting for job to be requeued.")
-                time.sleep(300)
-                raise submitit.core.utils.UncompletedJobError(f"Job failed with {error_type}, requeuing") from e
-            else:
-                # Unrecoverable error
-                logger.error(f"Unrecoverable error detected for job={SLURM_JOB_ID} node={node} error={error_type}")
-                logger.error(f"({error_type}): {e}")
-                logger.info("Job will not be requeued")
-
-                # Cancel the job to ensure the whole job dies and not just this one worker
-                subprocess.run(["scancel", SLURM_JOB_ID], check=True)
-
-                raise
 
     def checkpoint(self):
         # Get nodes to exclude for next attempt

@@ -15,6 +15,9 @@ import random
 import re
 import socket
 import string
+import subprocess
+import time
+from contextlib import contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Dict, List, Optional
@@ -563,6 +566,102 @@ def is_recoverable_error(exception: Exception) -> bool:
         return True
 
     return False
+
+
+@contextmanager
+def slurm_error_handler(logger=None, node_tracker=None):
+    """Context manager for handling SLURM job errors with automatic requeue on hardware errors."""
+    if logger is None:
+        logger = logging.getLogger(__name__)
+
+    if node_tracker is None:
+        node_tracker = NodeFailureTracker()
+
+    try:
+        yield
+        # Success path - only executes if no exception was raised
+        node_tracker.record_success()
+
+    except Exception as e:
+        error_type = type(e).__name__
+        if logger:
+            logger.setLevel(logging.DEBUG)
+
+        SLURM_JOB_ID = os.environ["SLURM_JOB_ID"]
+        node = os.environ["SLURMD_NODENAME"]
+
+        if is_recoverable_error(e):
+            if logger:
+                logger.error(f"Recoverable error detected for job={SLURM_JOB_ID} node={node} error={error_type}")
+                logger.error(f"({error_type}): {e}")
+            else:
+                print(f"Recoverable error detected for job={SLURM_JOB_ID} node={node} error={error_type}")
+                print(f"({error_type}): {e}")
+
+            local_rank = int(os.environ["SLURM_LOCALID"])
+            world_size = int(os.environ["SLURM_NTASKS"])
+            local_size = int(os.environ.get("SLURM_NTASKS_PER_NODE", world_size))
+
+            t_sleep_max = min(local_size, 30)
+            t_sleep = t_sleep_max * local_rank / local_size
+            time.sleep(t_sleep)
+
+            lock_fname = f".{SLURM_JOB_ID}.{node}.lock"
+            created_lock = False
+            if not os.path.exists(lock_fname):
+                with open(lock_fname, "w"):
+                    pass
+                created_lock = True
+                if logger:
+                    logger.info(f"Recording failure on node {node}")
+                else:
+                    print(f"Recording failure on node {node}")
+                node_tracker.record_failure([node])
+                stats = node_tracker.get_statistics()
+                if logger:
+                    logger.info(f"Updated failure statistics: {stats}")
+                else:
+                    print(f"Updated failure statistics: {stats}")
+
+            if logger:
+                logger.info(f"Requeuing job {SLURM_JOB_ID}...")
+            else:
+                print(f"Requeuing job {SLURM_JOB_ID}...")
+            subprocess.run(
+                [
+                    "scontrol",
+                    "update",
+                    f"jobid={SLURM_JOB_ID}",
+                    f"ExcNodeList={node_tracker.get_exclude_param()}",
+                ]
+            )
+            subprocess.run(["scontrol", "requeue", SLURM_JOB_ID], check=True)
+
+            if created_lock:
+                time.sleep(t_sleep_max - t_sleep + 5)
+                try:
+                    os.unlink(lock_fname)
+                except Exception:
+                    pass
+
+            if logger:
+                logger.info("Waiting for job to be requeued.")
+            else:
+                print("Waiting for job to be requeued.")
+            time.sleep(300)
+            raise
+
+        else:
+            if logger:
+                logger.error(f"Unrecoverable error detected for job={SLURM_JOB_ID} node={node} error={error_type}")
+                logger.error(f"({error_type}): {e}")
+                logger.info("Job will not be requeued")
+            else:
+                print(f"Unrecoverable error detected for job={SLURM_JOB_ID} node={node} error={error_type}")
+                print(f"({error_type}): {e}")
+                print("Job will not be requeued")
+            subprocess.run(["scancel", SLURM_JOB_ID], check=True)
+            raise
 
 
 def api():
