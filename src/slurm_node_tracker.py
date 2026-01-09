@@ -547,7 +547,10 @@ def is_recoverable_error(exception: Exception) -> bool:
         "broken pipe",
         "connectionerror",
         "connection refused",
-        "wandb",
+        "connection failed",
+        "could not connect",
+        "error communicating",
+        "wandb sync failed",
     ]
 
     # Recoverable error types
