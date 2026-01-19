@@ -3,16 +3,16 @@ import random
 import torch
 from timm.data.loader import MultiEpochsDataLoader
 from torch.utils.data import Dataset
-from torchvision.transforms import (
+from torchvision.transforms.v2 import (
     CenterCrop,
     ColorJitter,
     Compose,
     Normalize,
     PILToTensor,
     RandomChoice,
-    RandomHorizontalFlip,
     ToTensor,
 )
+from torchvision.transforms.v2.functional import horizontal_flip
 
 from datasets import load_dataset
 from src.datasets.image_dataset import worker_seed_fn
@@ -92,8 +92,8 @@ class ADE(Dataset):
 
         if self.split == "train":
             if random.random() < 0.5:
-                image = RandomHorizontalFlip(p=1.0)(image)
-                segmentation = RandomHorizontalFlip(p=1.0)(segmentation)
+                image = horizontal_flip(image)
+                segmentation = horizontal_flip(segmentation)
 
         return (image, segmentation.squeeze(dim=0))
 
