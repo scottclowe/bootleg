@@ -17,7 +17,7 @@ from torchvision.transforms import (
 from datasets import load_dataset
 from src.datasets.image_dataset import worker_seed_fn
 
-from .augment import GaussianBlur, ResizeSmall, Solarization, gray_scale
+from .augment import GaussianBlur, GrayScale, ResizeSmall, Solarization
 
 DEFAULT_NORMALIZATION = ((0.485, 0.456, 0.406), (0.229, 0.224, 0.225))
 
@@ -35,7 +35,7 @@ class ADE(Dataset):
         if split == "train":
             self.transform_img = Compose(
                 [
-                    RandomChoice([gray_scale(p=1.0), Solarization(p=1.0), GaussianBlur(p=1.0)]),
+                    RandomChoice([GrayScale(p=1.0), Solarization(p=1.0), GaussianBlur(p=1.0)]),
                     ColorJitter(0.3, 0.3, 0.3),
                     ToTensor(),
                     ResizeSmall(small_size, is_annotation=False),

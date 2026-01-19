@@ -48,7 +48,7 @@ class Solarization(object):
             return img
 
 
-class gray_scale(object):
+class GrayScale(object):
     """
     Apply Solarization to the PIL image.
     """
@@ -129,7 +129,7 @@ def new_data_aug_generator(simple_random_crop, color_jitter, img_size):
             transforms.RandomHorizontalFlip(),
         ]
 
-    secondary_tfl = [transforms.RandomChoice([gray_scale(p=1.0), Solarization(p=1.0), GaussianBlur(p=1.0)])]
+    secondary_tfl = [transforms.RandomChoice([GrayScale(p=1.0), Solarization(p=1.0), GaussianBlur(p=1.0)])]
     if color_jitter is not None and not color_jitter == 0:
         secondary_tfl.append(transforms.ColorJitter(color_jitter, color_jitter, color_jitter))
 
