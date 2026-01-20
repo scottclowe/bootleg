@@ -326,6 +326,7 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
         normalization=normalization,
         use_multi_epochs_loader=use_multi_epochs_loader,
         epoch=start_epoch,
+        seed=global_seed,
     )
     val_loader = make_dataloader(
         dataset_name=dataset_name,
@@ -820,6 +821,7 @@ def make_dataloader(
     persistent_workers=True,
     use_multi_epochs_loader=False,
     epoch=None,
+    seed=0,
 ):
     if normalization is None:
         normalization = DEFAULT_NORMALIZATION
@@ -864,6 +866,7 @@ def make_dataloader(
         persistent_workers=persistent_workers,
         use_multi_epochs_loader=use_multi_epochs_loader,
         epoch=epoch,
+        seed=seed,
     )
     return data_loader
 

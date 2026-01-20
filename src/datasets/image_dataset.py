@@ -91,6 +91,7 @@ def make_image_dataloader(
     persistent_workers=True,
     use_multi_epochs_loader=False,
     epoch=None,
+    seed=0,
 ):
     if drop_last is None:
         drop_last = training
@@ -107,6 +108,8 @@ def make_image_dataloader(
         dataset=dataset,
         num_replicas=world_size,
         rank=rank,
+        shuffle=training,
+        seed=seed,
         drop_last=drop_last,
     )
     if epoch is not None:

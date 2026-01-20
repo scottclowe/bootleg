@@ -335,6 +335,7 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
         rank=rank,
         use_multi_epochs_loader=use_multi_epochs_loader,
         epoch=start_epoch,
+        seed=global_seed,
     )
     val_loader = get_ADE(
         is_train=False,

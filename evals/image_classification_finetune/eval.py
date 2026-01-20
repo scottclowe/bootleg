@@ -324,6 +324,7 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
         normalization=normalization,
         use_multi_epochs_loader=use_multi_epochs_loader,
         epoch=start_epoch,
+        seed=global_seed,
     )
     val_loader = make_dataloader(
         dataset_name=dataset_name,

@@ -418,6 +418,7 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
         drop_last=True,
         use_multi_epochs_loader=use_multi_epochs_loader,
         epoch=start_epoch,
+        seed=global_seed,
     )
     ipe = len(unsupervised_loader)
 
