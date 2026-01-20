@@ -61,13 +61,7 @@ def init_model(
     reg_tokens=0,
     drop_path_rate=0.0,
     remove_final_norm=False,
-    # Video specific parameters
-    frames_per_clip=1,
-    tubelet_size=2,
     use_sdpa=True,
-    use_SiLU=False,
-    tight_SiLU=True,
-    uniform_power=False,
     checkpoint_key="target_encoder",
 ):
     encoder_args = {
@@ -78,26 +72,12 @@ def init_model(
         "reg_tokens": reg_tokens,
         "use_sdpa": use_sdpa,
         "drop_path_rate": drop_path_rate,
-        # "num_frames": frames_per_clip,
-        # "tubelet_size": tubelet_size,
-        # "uniform_power": uniform_power,
-        # "use_SiLU": use_SiLU,
-        # "tight_SiLU": tight_SiLU,
     }
     encoder, pretraining_info = load_pretrained(
         pretrained=pretrained, encoder_args=encoder_args, checkpoint_key=checkpoint_key
     )
     if remove_final_norm:
         encoder.norm = torch.nn.Identity()
-
-    if frames_per_clip > 1:
-
-        def forward_prehook(module, input):
-            input = input[0]  # [B, C, H, W]
-            input = input.unsqueeze(2).repeat(1, 1, frames_per_clip, 1, 1)
-            return input
-
-        encoder.register_forward_pre_hook(forward_prehook)
 
     encoder.to(device)
     return encoder, pretraining_info

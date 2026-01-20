@@ -76,13 +76,7 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
     pretrain_folder = args_pretrain["folder"]
     ckp_fname = args_pretrain["checkpoint"]
     use_sdpa = args_pretrain["use_sdpa"] = args_pretrain.get("use_sdpa", True)
-    # use_SiLU = args_pretrain.get('use_silu', False)
-    # tight_SiLU = args_pretrain.get('tight_silu', True)
-    # uniform_power = args_pretrain.get('uniform_power', False)
     pretrained_path = os.path.join(pretrain_folder, ckp_fname)
-    # Optional [for Video model]:
-    # tubelet_size = args_pretrain.get('tubelet_size', 2)
-    # frames_per_clip = args_pretrain.get('frames_per_clip', 1)
 
     # -- DATA
     args_data = args_eval["data"]
@@ -188,12 +182,7 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
             reg_tokens=reg_tokens,
             drop_path_rate=drop_path_rate,
             remove_final_norm=remove_final_norm,
-            # frames_per_clip=frames_per_clip,
-            # tubelet_size=tubelet_size,
-            # uniform_power=uniform_power,
             checkpoint_key=checkpoint_key,
-            # use_SiLU=use_SiLU,
-            # tight_SiLU=tight_SiLU,
             use_sdpa=use_sdpa,
         )
 
