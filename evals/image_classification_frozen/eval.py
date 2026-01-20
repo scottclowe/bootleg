@@ -7,7 +7,6 @@
 
 import os
 import time
-from contextlib import nullcontext
 
 _GLOBAL_T0 = time.time()
 
@@ -24,6 +23,8 @@ except Exception:
 import logging
 import math
 import pprint
+import random
+from contextlib import nullcontext
 
 import numpy as np
 import torch
@@ -265,9 +266,46 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
     print(f"Using {len(classifiers)} classifiers with the following types:")
     print(classifiers)
 
+    # -- log/checkpointing paths
+    folder = os.path.join(pretrain_folder, "image_classification_finetune/")
+    if eval_tag is not None:
+        folder = os.path.join(folder, eval_tag)
+    if not os.path.exists(folder):
+        os.makedirs(folder, exist_ok=True)
+    log_file = os.path.join(folder, f"{write_tag}_r{rank}.csv")
+    latest_path = os.path.join(folder, f"{write_tag}-latest.pth.tar")
+
+    possible_ckpt_paths = []
+    if resume_checkpoint:
+        possible_ckpt_paths.append(latest_path)
+    if r_file is not None:
+        r_file = os.path.join(folder, r_file)
+        possible_ckpt_paths.append(r_file)
+    load_model = False
+    load_path = None
+    if len(possible_ckpt_paths) > 0:
+        logger.info("Looking for checkpoints in:\n  " + "\n  ".join(possible_ckpt_paths))
+    for possible_ckpt_path in possible_ckpt_paths:
+        if os.path.exists(possible_ckpt_path):
+            load_model = True
+            load_path = possible_ckpt_path
+            logger.info(f"Will load checkpoint from {possible_ckpt_path}")
+            break
+    else:
+        if len(possible_ckpt_paths) > 0:
+            logger.info(f"Checkpoint not found at {possible_ckpt_paths}")
+
+    # -- load checkpoint to resume (need to know start_epoch now for seeding transforms)
+    start_epoch = 0
+    if load_model:
+        checkpoint = torch.load(load_path, map_location=torch.device("cpu"))
+        start_epoch = checkpoint["epoch"]
+
     # -- seed each GPU worker with a different seed, to remove correlated randomness
-    np.random.seed(global_seed + rank)
-    torch.manual_seed(global_seed + rank)
+    #    to ensure variability in augmentations in the event of resumption from preemption
+    random.seed(global_seed + rank + start_epoch * world_size)
+    np.random.seed(global_seed + rank + start_epoch * world_size)
+    torch.manual_seed(global_seed + rank + start_epoch * world_size)
 
     # -- init data-loaders/samplers
     train_loader = make_dataloader(
@@ -287,6 +325,7 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
         training=True,
         normalization=normalization,
         use_multi_epochs_loader=use_multi_epochs_loader,
+        epoch=start_epoch,
     )
     val_loader = make_dataloader(
         dataset_name=dataset_name,
@@ -337,44 +376,19 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
     else:
         criterion = torch.nn.CrossEntropyLoss()
 
-    # -- log/checkpointing paths
-    folder = os.path.join(pretrain_folder, "image_classification_frozen/")
-    if eval_tag is not None:
-        folder = os.path.join(folder, eval_tag)
-    if not os.path.exists(folder):
-        os.makedirs(folder, exist_ok=True)
-    log_file = os.path.join(folder, f"{write_tag}_r{rank}.csv")
-    latest_path = os.path.join(folder, f"{write_tag}-latest.pth.tar")
-    load_path = None
-    if resume_checkpoint:
-        load_path = os.path.join(folder, r_file) if r_file is not None else latest_path
-        if os.path.exists(load_path):
-            if r_file is not None:
-                logger.info(f"Will load checkpoint from {load_path}")
-            else:
-                logger.info(f"Will load latest checkpoint from {load_path}")
-            pass
-        elif os.path.exists(resume_checkpoint) and str(resume_checkpoint) != "True":
-            load_path = resume_checkpoint
-            logger.info(f"Loading initial checkpoint from {load_path}")
-        else:
-            logger.info(f"Checkpoint not found at {load_path}")
-            resume_checkpoint = False
-
     # -- make csv_logger
     if rank == 0:
         csv_logger = CSVLogger(log_file, ("%d", "epoch"), ("%.5f", "train"), ("%.5f", "val"))
 
     # -- load training checkpoint
-    start_epoch = 0
     wandb_run_id = None
-    if resume_checkpoint:
+    if load_model:
         _, classifiers, optimizers, scalers, start_epoch, wandb_run_id = load_checkpoint(
-            r_path=latest_path,
             encoder=None,
             classifiers=classifiers,
             opt=optimizers,
             scalers=scalers,
+            checkpoint=checkpoint,
         )
         for _ in range(start_epoch * ipe):
             [s.step() for s in schedulers]
@@ -459,6 +473,7 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
             train_loader.sampler.set_epoch(epoch)
         # -- seed each GPU worker's RNG with a seed based on the epoch number
         #    to ensure stability in augmentations even in the event of preemption
+        random.seed(global_seed + rank + epoch * world_size)
         np.random.seed(global_seed + rank + epoch * world_size)
         torch.manual_seed(global_seed + rank + epoch * world_size)
 
@@ -804,6 +819,7 @@ def make_dataloader(
     normalization=None,
     persistent_workers=True,
     use_multi_epochs_loader=False,
+    epoch=None,
 ):
     if normalization is None:
         normalization = DEFAULT_NORMALIZATION
@@ -847,6 +863,7 @@ def make_dataloader(
         subset_file=subset_file,
         persistent_workers=persistent_workers,
         use_multi_epochs_loader=use_multi_epochs_loader,
+        epoch=epoch,
     )
     return data_loader
 

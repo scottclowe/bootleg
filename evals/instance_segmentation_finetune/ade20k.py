@@ -110,6 +110,7 @@ def get_ADE(
     drop_last=None,
     persistent_workers=True,
     use_multi_epochs_loader=False,
+    epoch=None,
 ):
     if drop_last is None:
         drop_last = is_train
@@ -120,6 +121,9 @@ def get_ADE(
     dist_sampler = torch.utils.data.distributed.DistributedSampler(
         dataset=dataset, num_replicas=world_size, rank=rank, shuffle=bool(is_train), drop_last=drop_last
     )
+    if epoch is not None:
+        dist_sampler.set_epoch(epoch)
+
     loader_class = MultiEpochsDataLoader if use_multi_epochs_loader else torch.utils.data.DataLoader
     return loader_class(
         dataset,

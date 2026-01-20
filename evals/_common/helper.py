@@ -10,12 +10,20 @@ logger = logging.getLogger()
 logger.setLevel(logging.INFO)
 
 
-def load_checkpoint(r_path, encoder, classifiers, opt, scalers, val_only=False, frozen_encoder=None):
+def load_checkpoint(
+    encoder, classifiers, opt, scalers, val_only=False, frozen_encoder=None, r_path=None, checkpoint=None
+):
     if frozen_encoder is None:
         frozen_encoder = encoder is None
 
-    checkpoint = torch.load(r_path, map_location=torch.device("cpu"))
-    logger.info(f"read-path: {r_path}")
+    if r_path is None and checkpoint is None:
+        raise ValueError("Either r_path or checkpoint must be provided to load a checkpoint.")
+    if r_path is not None and checkpoint is not None:
+        raise ValueError("Only one of r_path or checkpoint should be provided to load a checkpoint.")
+    if checkpoint is None:
+        logger.info(f"Loading checkpoint from {r_path}")
+        checkpoint = torch.load(r_path, map_location=torch.device("cpu"))
+
     epoch = checkpoint["epoch"]
 
     # -- loading encoder
