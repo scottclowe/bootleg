@@ -20,7 +20,8 @@ from src.datasets.image_dataset import worker_seed_fn
 from .ade20k_labels import ADE20K_CLASSES
 from .augment import GaussianBlur, GrayScale, ResizeSmall, Solarization
 
-ADE20K_CLASSES[-1] = "Ignore"  # Add ignore label
+IGNORE_CLASS_INDEX = 255
+ADE20K_CLASSES[IGNORE_CLASS_INDEX] = "Ignore"  # Add ignore label
 DEFAULT_NORMALIZATION = ((0.485, 0.456, 0.406), (0.229, 0.224, 0.225))
 
 
@@ -33,6 +34,7 @@ class ADE(Dataset):
         self.patch_size = patch_size
         self.split = split
         small_size = img_size
+        self.ignore_index = IGNORE_CLASS_INDEX
 
         if split == "train":
             self.transform_img = Compose(
@@ -90,7 +92,16 @@ class ADE(Dataset):
 
         image = self.transform_img(image)
         segmentation = self.transform_seg(segmentation).long()
+        # Handle label shift for dankyr/ade20k
+        # Change from 0 is background, 1-150 are classes to 255 is background, 0-149 are classes
+        # 1. Identify background pixels before subtraction
+        background_mask = segmentation == 0
+        # 2. Shift everything down (note that 0 -> 255)
         segmentation = segmentation - 1  # -1 to 149
+        # 3. Explicitly set the background pixels to the ignore index.
+        # This overwrites the background value with the desired value.
+        # By default this is a no-op since the dtype is uint8 and the desired value is 255.
+        segmentation[background_mask] = self.ignore_index
 
         if self.split == "train":
             if random.random() < 0.5:

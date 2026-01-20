@@ -45,7 +45,7 @@ from src.utils.logging import AverageMeter, CSVLogger
 
 from .._common.utils import resample_abs_pos_embed
 from . import segmentation
-from .ade20k import ADE20K_CLASSES, DEFAULT_NORMALIZATION, get_ADE
+from .ade20k import ADE20K_CLASSES, DEFAULT_NORMALIZATION, IGNORE_CLASS_INDEX, get_ADE
 
 logging.basicConfig()
 logger = logging.getLogger()
@@ -382,7 +382,7 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
         if use_grad_scaler:
             scalers.append(torch.amp.GradScaler("cuda"))
 
-    criterion = torch.nn.CrossEntropyLoss(ignore_index=-1)
+    criterion = torch.nn.CrossEntropyLoss(ignore_index=IGNORE_CLASS_INDEX)
 
     # -- make csv_logger
     if rank == 0:
@@ -617,7 +617,7 @@ def run_one_epoch(
         raise ValueError("Encoder does not have attribute 'patch_size'.")
 
     if criterion is None:
-        criterion = torch.nn.CrossEntropyLoss(ignore_index=-1)
+        criterion = torch.nn.CrossEntropyLoss(ignore_index=IGNORE_CLASS_INDEX)
 
     world_size = torch.distributed.get_world_size() if torch.distributed.is_initialized() else 1
     log_freq = 20
@@ -692,7 +692,21 @@ def run_one_epoch(
 
         losses = [criterion(o, labels) for o in logits]
         with torch.no_grad():
-            top1_accs = [100.0 * o.max(dim=1).indices.eq(labels).sum() / (labels >= 0).sum() for o in logits]
+            # Measure performance, ignoring background class
+            valid_mask = labels != IGNORE_CLASS_INDEX
+            top1_accs = []
+            for o in logits:
+                pred = o.max(dim=1).indices
+                correct = pred.eq(labels) & valid_mask
+                # Avoid division by zero if a batch is all void
+                denominator = valid_mask.sum()
+                if denominator > 0:
+                    acc = 100.0 * correct.sum() / denominator
+                else:
+                    acc = torch.tensor(0.0, device=device)
+                top1_accs.append(acc)
+
+            # Reduce across GPUs
             top1_accs = [float(AllReduce.apply(t)) for t in top1_accs]
 
             # Compute and update IoU metrics

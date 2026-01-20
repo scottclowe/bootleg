@@ -38,7 +38,7 @@ from evals.image_classification_frozen.eval import (
     WarmupCosineLRSchedule,
 )
 from evals.instance_segmentation_finetune import segmentation
-from evals.instance_segmentation_finetune.ade20k import get_ADE
+from evals.instance_segmentation_finetune.ade20k import IGNORE_CLASS_INDEX, get_ADE
 from evals.instance_segmentation_finetune.eval import run_one_epoch
 from src.utils.distributed import init_distributed
 from src.utils.logging import CSVLogger
@@ -360,7 +360,7 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
         use_grad_scaler=use_grad_scaler,
     )
 
-    criterion = torch.nn.CrossEntropyLoss(ignore_index=-1)
+    criterion = torch.nn.CrossEntropyLoss(ignore_index=IGNORE_CLASS_INDEX)
 
     # -- make csv_logger
     if rank == 0:
