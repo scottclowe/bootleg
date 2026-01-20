@@ -92,6 +92,15 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
     resolution = args_data["resolution"] = args_data.get("resolution", args_data.get("crop_size", 512))
     persistent_workers = args_data["persistent_workers"] = args_data.get("persistent_workers", True)
     use_multi_epochs_loader = args_data["use_multi_epochs_loader"] = args_data.get("use_multi_epochs_loader", True)
+    augmentation_args = {}
+    augmentation_args["scale_limit"] = args_data["scale_limit"] = args_data.get("scale_limit", (0.5, 2.0))
+    augmentation_args["brightness_shift"] = args_data["brightness_shift"] = args_data.get("brightness_shift", 0.125)
+    augmentation_args["contrast_shift"] = args_data["contrast_shift"] = args_data.get("contrast_shift", 0.5)
+    augmentation_args["saturation_shift"] = args_data["saturation_shift"] = args_data.get("saturation_shift", 0.5)
+    augmentation_args["hue_shift"] = args_data["hue_shift"] = args_data.get("hue_shift", 0.07)
+    augmentation_args["color_jitter_prob"] = args_data["color_jitter_prob"] = args_data.get("color_jitter_prob", 0.0)
+    augmentation_args["hflip_prob"] = args_data["hflip_prob"] = args_data.get("hflip_prob", 0.5)
+    augmentation_args["cutout_prob"] = args_data["cutout_prob"] = args_data.get("cutout_prob", 0.0)
 
     # -- OPTIMIZATION
     args_opt = args_eval["optimization"]
@@ -328,7 +337,7 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
     train_loader = get_ADE(
         is_train=True,
         img_size=resolution,
-        patch_size=patch_size,
+        augmentation_args=augmentation_args,
         batch_size=batch_size,
         num_workers=num_workers,
         persistent_workers=persistent_workers,
@@ -341,7 +350,7 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
     val_loader = get_ADE(
         is_train=False,
         img_size=resolution,
-        patch_size=patch_size,
+        augmentation_args=augmentation_args,
         batch_size=batch_size,
         num_workers=num_workers,
         persistent_workers=persistent_workers,

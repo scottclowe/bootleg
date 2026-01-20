@@ -1,114 +1,145 @@
-import random
-
+import albumentations as A
+import cv2
+import numpy as np
 import torch
+from albumentations.pytorch import ToTensorV2
 from timm.data.loader import MultiEpochsDataLoader
 from torch.utils.data import Dataset
-from torchvision.transforms.v2 import (
-    CenterCrop,
-    ColorJitter,
-    Compose,
-    Normalize,
-    PILToTensor,
-    RandomChoice,
-    ToTensor,
-)
-from torchvision.transforms.v2.functional import horizontal_flip
 
 from datasets import load_dataset
 from src.datasets.image_dataset import worker_seed_fn
 
 from .ade20k_labels import ADE20K_CLASSES
-from .augment import GaussianBlur, GrayScale, ResizeSmall, Solarization
 
 IGNORE_CLASS_INDEX = 255
 ADE20K_CLASSES[IGNORE_CLASS_INDEX] = "Ignore"  # Add ignore label
-DEFAULT_NORMALIZATION = ((0.485, 0.456, 0.406), (0.229, 0.224, 0.225))
+
+# Standard ImageNet mean and stdev (RGB)
+IMAGENET_MEAN = [0.485, 0.456, 0.406]
+IMAGENET_STD = [0.229, 0.224, 0.225]
+DEFAULT_NORMALIZATION = (IMAGENET_MEAN, IMAGENET_STD)
 
 
 class ADE(Dataset):
-    def __init__(self, split, img_size=518, patch_size=16):
-
-        mean, std = DEFAULT_NORMALIZATION
-
+    def __init__(
+        self,
+        split,
+        img_size=512,
+        scale_limit=(0.5, 2.0),
+        brightness_shift=0.125,
+        contrast_shift=0.5,
+        saturation_shift=0.5,
+        hue_shift=0.07,
+        color_jitter_prob=0.0,
+        hflip_prob=0.5,
+        cutout_prob=0.0,
+    ):
         self.dataset = load_dataset("dankyr/ade20k", split=split)
-        self.patch_size = patch_size
         self.split = split
-        small_size = img_size
         self.ignore_index = IGNORE_CLASS_INDEX
 
+        # Configurable augmentation pipeline
+        # We use albumentations because it supports joint manipulation of image and segmentation mask
+        transforms = []
+
         if split == "train":
-            self.transform_img = Compose(
-                [
-                    RandomChoice([GrayScale(p=1.0), Solarization(p=1.0), GaussianBlur(p=1.0)]),
-                    ColorJitter(0.3, 0.3, 0.3),
-                    ToTensor(),
-                    ResizeSmall(small_size, is_annotation=False),
-                    CenterCrop((img_size, img_size)),
-                    Normalize(mean=torch.tensor(mean), std=torch.tensor(std)),
-                ]
+            # Random scale
+            if scale_limit[0] != 1.0 or scale_limit[1] != 1.0:
+                # Albumentations's RandomScale expects scale_limit as (lower_bias, upper_bias)
+                # to which 1.0 is added automatically.
+                # We convert absolute scale (e.g. 0.5, 2.0) to relative bias (e.g. -0.5, 1.0) by subtracting 1.0.
+                transforms.append(
+                    A.RandomScale(
+                        scale_limit=(scale_limit[0] - 1.0, scale_limit[1] - 1.0),
+                        interpolation=cv2.INTER_CUBIC,
+                        p=1.0,
+                    )
+                )
+
+            # Pad if needed (handles cases where scaling made image < crop size)
+            transforms.append(
+                A.PadIfNeeded(
+                    min_height=img_size,
+                    min_width=img_size,
+                    border_mode=0,
+                    fill=[x * 255.0 for x in IMAGENET_MEAN],
+                    fill_mask=self.ignore_index,
+                )
             )
+
+            # Random crop (Always applied to ensure fixed tensor size)
+            transforms.append(A.RandomCrop(height=img_size, width=img_size))
+
+            # Random horizontal flip
+            if hflip_prob > 0:
+                transforms.append(A.HorizontalFlip(p=hflip_prob))
+
+            # Photometric distortion (color jitter)
+            if color_jitter_prob > 0:
+                transforms.append(
+                    A.ColorJitter(
+                        brightness=brightness_shift,
+                        contrast=contrast_shift,
+                        saturation=saturation_shift,
+                        hue=hue_shift,
+                        p=color_jitter_prob,
+                    )
+                )
+
+            # Cutout (CoarseDropout)
+            if cutout_prob > 0:
+                transforms.append(
+                    A.CoarseDropout(
+                        num_holes_range=(1, 1),
+                        hole_height_range=(0.1, 0.2),
+                        hole_width_range=(0.1, 0.2),
+                        fill_value=[x * 255.0 for x in IMAGENET_MEAN],
+                        mask_fill_value=self.ignore_index,
+                        p=cutout_prob,
+                    )
+                )
+
         else:
-            self.transform_img = Compose(
+            # Validation pipeline (deterministic)
+            transforms.extend(
                 [
-                    ToTensor(),
-                    ResizeSmall(small_size, is_annotation=False),
-                    CenterCrop((img_size, img_size)),
-                    Normalize(mean=torch.tensor(mean), std=torch.tensor(std)),
+                    A.SmallestMaxSize(max_size=img_size, interpolation=cv2.INTER_CUBIC),
+                    A.CenterCrop(height=img_size, width=img_size),
                 ]
             )
-        self.transform_seg = Compose(
+
+        # Finally, normalize and convert to Tensor
+        transforms.extend(
             [
-                PILToTensor(),
-                ResizeSmall(img_size, is_annotation=True),
-                CenterCrop((img_size, img_size)),
+                A.Normalize(mean=DEFAULT_NORMALIZATION[0], std=DEFAULT_NORMALIZATION[1]),
+                ToTensorV2(),
             ]
         )
-        self.crop_scale = (0.3, 1.0)
+        self.transform = A.Compose(transforms)
 
     def __len__(self):
         return len(self.dataset)
 
     def __getitem__(self, index):
-        image = self.dataset[index]["image"].convert("RGB")
-        segmentation = self.dataset[index]["label"]
+        item = self.dataset[index]
+        image = item["image"].convert("RGB")
+        mask = item["label"]
 
-        # Apply random cropping in training mode (before other transforms)
-        if self.split == "train" and random.random() < 0.5:
-            # Get original size
-            w, h = image.size
+        image_np = np.array(image)
+        mask_np = np.array(mask)
 
-            # Random crop scale
-            scale = random.uniform(self.crop_scale[0], self.crop_scale[1])
-            crop_h = int(h * scale)
-            crop_w = int(w * scale)
-
-            # Random position
-            i = random.randint(0, max(0, h - crop_h))
-            j = random.randint(0, max(0, w - crop_w))
-
-            # Apply same crop to both
-            image = image.crop((j, i, j + crop_w, i + crop_h))
-            segmentation = segmentation.crop((j, i, j + crop_w, i + crop_h))
-
-        image = self.transform_img(image)
-        segmentation = self.transform_seg(segmentation).long()
         # Handle label shift for dankyr/ade20k
         # Change from 0 is background, 1-150 are classes to 255 is background, 0-149 are classes
-        # 1. Identify background pixels before subtraction
-        background_mask = segmentation == 0
-        # 2. Shift everything down (note that 0 -> 255)
-        segmentation = segmentation - 1  # -1 to 149
-        # 3. Explicitly set the background pixels to the ignore index.
-        # This overwrites the background value with the desired value.
+        # Identify background pixels before subtraction
+        background_mask = mask_np == 0
+        # Shift everything down (note that 0 -> 255)
+        mask_np = mask_np - 1
+        # Explicitly set the background pixels to the ignore index.
         # By default this is a no-op since the dtype is uint8 and the desired value is 255.
-        segmentation[background_mask] = self.ignore_index
-
-        if self.split == "train":
-            if random.random() < 0.5:
-                image = horizontal_flip(image)
-                segmentation = horizontal_flip(segmentation)
-
-        return (image, segmentation.squeeze(dim=0))
+        mask_np[background_mask] = self.ignore_index
+        # Do augmentations (using mask in uint8)
+        augmented = self.transform(image=image_np, mask=mask_np)
+        return augmented["image"], augmented["mask"].long()
 
 
 def get_ADE(
@@ -116,7 +147,7 @@ def get_ADE(
     batch_size=32,
     num_workers=8,
     img_size=512,
-    patch_size=16,
+    augmentation_args=None,
     world_size=1,
     rank=0,
     pin_mem=True,
@@ -130,7 +161,10 @@ def get_ADE(
         drop_last = is_train
 
     split = "train" if is_train else "validation"
-    dataset = ADE(split, img_size=img_size, patch_size=patch_size)
+
+    if augmentation_args is None:
+        augmentation_args = {}
+    dataset = ADE(split, img_size=img_size, **augmentation_args)
 
     dist_sampler = torch.utils.data.distributed.DistributedSampler(
         dataset=dataset,
@@ -149,8 +183,8 @@ def get_ADE(
         sampler=dist_sampler,
         batch_size=batch_size,
         drop_last=drop_last,
+        pin_memory=pin_mem,
         num_workers=num_workers,
         persistent_workers=persistent_workers,
-        pin_memory=pin_mem,
         worker_init_fn=worker_seed_fn,
     )
