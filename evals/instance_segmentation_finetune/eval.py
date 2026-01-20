@@ -29,6 +29,7 @@ import numpy as np
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
+import torchvision
 from torch.nn import functional as F
 from torch.nn.parallel import DistributedDataParallel
 
@@ -44,7 +45,7 @@ from src.utils.logging import AverageMeter, CSVLogger
 
 from .._common.utils import resample_abs_pos_embed
 from . import segmentation
-from .ade20k import get_ADE
+from .ade20k import ADE20K_CLASSES, DEFAULT_NORMALIZATION, get_ADE
 
 logging.basicConfig()
 logger = logging.getLogger()
@@ -641,6 +642,11 @@ def run_one_epoch(
     if hasattr(encoder, "module") and hasattr(encoder.module, "reg_tokens") or hasattr(encoder, "reg_tokens"):
         encoder_kwargs["remove_reg_tokens"] = False
 
+    inv_normalize = torchvision.transforms.Normalize(
+        mean=[-m / s for m, s in zip(DEFAULT_NORMALIZATION[0], DEFAULT_NORMALIZATION[1])],
+        std=[1 / s for s in DEFAULT_NORMALIZATION[1]],
+    )
+
     # Initialize batch timer
     t_start_epoch = t_end_batch = time.time()
 
@@ -809,6 +815,33 @@ def run_one_epoch(
                     log_dict[f"{wandb_prefix}/stepwise/{partition}/stimuli"] = wandb.Image(imgs_cpu[:8])
                 # Send to wandb
                 wandb.log(log_dict, step=total_batches)
+
+            # Visualize some segmentation examples
+            if use_wandb and ((training and itr <= log_freq) or itr == 0):
+                visuals = []
+                num_vis = 8  # Log 8 examples
+
+                # Get data
+                vis_imgs = imgs_cpu[:num_vis]
+                vis_labels = labels_cpu[:num_vis].numpy()
+                vis_preds = logits[0][:num_vis].argmax(dim=1).detach().cpu().numpy()
+
+                for i in range(len(vis_imgs)):
+                    # Un-normalize
+                    img_tensor = inv_normalize(vis_imgs[i])
+                    img_np = img_tensor.permute(1, 2, 0).numpy()
+                    img_np = np.clip(img_np, 0, 1)
+                    img_np = (img_np * 255).astype(np.uint8)
+                    # Create mask dict
+                    masks_dict = {
+                        "ground_truth": {"mask_data": vis_labels[i], "class_labels": ADE20K_CLASSES},
+                        "prediction": {"mask_data": vis_preds[i], "class_labels": ADE20K_CLASSES},
+                    }
+                    caption = f"{partition}_iter_{itr}"
+                    visuals.append(wandb.Image(img_np, masks=masks_dict, caption=caption))
+
+                # Send to wandb
+                wandb.log({f"{wandb_prefix}/stepwise/{partition}/segments": visuals}, step=total_batches)
 
         # Record the time when we finished this batch
         t_end_batch = time.time()

@@ -17,8 +17,10 @@ from torchvision.transforms.v2.functional import horizontal_flip
 from datasets import load_dataset
 from src.datasets.image_dataset import worker_seed_fn
 
+from .ade20k_labels import ADE20K_CLASSES
 from .augment import GaussianBlur, GrayScale, ResizeSmall, Solarization
 
+ADE20K_CLASSES[-1] = "Ignore"  # Add ignore label
 DEFAULT_NORMALIZATION = ((0.485, 0.456, 0.406), (0.229, 0.224, 0.225))
 
 
