@@ -32,6 +32,7 @@ class ADE(Dataset):
         hue_shift=0.07,
         color_jitter_prob=0.0,
         hflip_prob=0.5,
+        grid_distort_prob=0.0,
         cutout_prob=0.0,
     ):
         self.dataset = load_dataset("dankyr/ade20k", split=split)
@@ -86,6 +87,10 @@ class ADE(Dataset):
                     )
                 )
 
+            # GridDistortion
+            if grid_distort_prob > 0:
+                transforms.append(A.GridDistortion(num_steps=5, interpolation=cv2.INTER_CUBIC, p=grid_distort_prob))
+
             # Cutout (CoarseDropout)
             if cutout_prob > 0:
                 transforms.append(
@@ -93,8 +98,8 @@ class ADE(Dataset):
                         num_holes_range=(1, 1),
                         hole_height_range=(0.1, 0.2),
                         hole_width_range=(0.1, 0.2),
-                        fill_value=[x * 255.0 for x in IMAGENET_MEAN],
-                        mask_fill_value=self.ignore_index,
+                        fill=[x * 255.0 for x in IMAGENET_MEAN],
+                        fill_mask=self.ignore_index,
                         p=cutout_prob,
                     )
                 )
