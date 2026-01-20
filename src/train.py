@@ -7,7 +7,6 @@
 
 import os
 import time
-from functools import partial
 
 _GLOBAL_T0 = time.time()
 
@@ -27,7 +26,9 @@ except Exception:
 
 import copy
 import logging
+import random
 import sys
+from functools import partial
 
 import numpy as np
 import torch
@@ -106,6 +107,7 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
     seeding_decorrelated = args["meta"]["seeding_decorrelated"] = args["meta"].get("seeding_decorrelated", True)
 
     # seed each GPU worker with the same seed, so we generate the same initial parameters (reseeded later)
+    random.seed(global_seed)
     np.random.seed(global_seed)
     torch.manual_seed(global_seed)
     torch.backends.cudnn.benchmark = True
@@ -350,6 +352,7 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
     # -- seed each GPU worker's RNG with a seed based on the epoch number
     #    to ensure variability in augmentations in the event of resumption from preemption
     seed_offset = rank if seeding_decorrelated else 0
+    random.seed(global_seed + seed_offset + start_epoch * world_size)
     np.random.seed(global_seed + seed_offset + start_epoch * world_size)
     torch.manual_seed(global_seed + seed_offset + start_epoch * world_size)
 
@@ -691,6 +694,7 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
         unsupervised_sampler.set_epoch(epoch)
         # -- seed each GPU worker's RNG with a seed based on the epoch number
         #    to ensure stability in augmentations even in the event of preemption
+        random.seed(global_seed + seed_offset + epoch * world_size)
         np.random.seed(global_seed + seed_offset + epoch * world_size)
         torch.manual_seed(global_seed + seed_offset + epoch * world_size)
 
