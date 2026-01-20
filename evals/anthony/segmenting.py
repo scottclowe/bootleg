@@ -4,8 +4,8 @@ import timm.optim
 import torch
 from torch.nn import CrossEntropyLoss
 
-from evals.instance_segmentation_finetune.metrics import IoUMetric
-from evals.instance_segmentation_finetune.segmentation import Segmenter
+from evals.semantic_segmentation_finetune.metrics import IoUMetric
+from evals.semantic_segmentation_finetune.segmentation import Segmenter
 
 from .model_loading import get_encoder
 

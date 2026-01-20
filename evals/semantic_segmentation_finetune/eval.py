@@ -293,7 +293,7 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
     classifiers_kwargs = classifiers_kwargs_use
 
     # -- log/checkpointing paths
-    folder = os.path.join(pretrain_folder, "instance_segmentation_finetune/")
+    folder = os.path.join(pretrain_folder, "semantic_segmentation_finetune/")
     if eval_tag is not None:
         folder = os.path.join(folder, eval_tag)
     if not os.path.exists(folder):
@@ -423,7 +423,7 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
             wandb_run_id = os.environ.get("SLURM_JOB_ID", None)
             if wandb_run_id is not None and os.environ.get("SLURM_CLUSTER_NAME", "") != "":
                 wandb_run_id = os.environ["SLURM_CLUSTER_NAME"] + "." + wandb_run_id
-        tags = ["eval", "instance_segmentation", "instance_segmentation_finetune", "finetune", eval_tag]
+        tags = ["eval", "semantic_segmentation", "semantic_segmentation_finetune", "finetune", eval_tag]
 
         extra_config = {}
         if pretraining_info is not None:
@@ -494,7 +494,7 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
         np.random.seed(global_seed + rank + epoch * world_size)
         torch.manual_seed(global_seed + rank + epoch * world_size)
 
-        wandb_prefix = "InstSegFinetune"
+        wandb_prefix = "SemSegFinetune"
         train_acc, _, total_batches = run_one_epoch(
             device=device,
             training=True,
@@ -602,7 +602,7 @@ def run_one_epoch(
     num_class=150,
     use_wandb=False,
     total_batches=None,
-    wandb_prefix="InstSeg",
+    wandb_prefix="SemSeg",
     classifiers_kwargs=None,
 ):
     if use_wandb:

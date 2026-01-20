@@ -2,7 +2,7 @@ from multiprocessing import Process, Queue
 
 import torch.multiprocessing
 
-from evals.instance_segmentation_finetune.ade20k import get_ADE
+from evals.semantic_segmentation_finetune.ade20k import get_ADE
 
 from .segmenting import train_model
 
