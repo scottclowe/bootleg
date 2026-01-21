@@ -81,7 +81,9 @@ class CosineWDSchedule(object):
                 new_wd = min(self.wd_final, new_wd)
 
         for group in self.optimizer.param_groups:
-            if ("WD_exclude" not in group) or not group["WD_exclude"]:
+            if group.get("WD_exclude", False):
+                group["weight_decay"] = 0.0
+            else:
                 group["weight_decay"] = new_wd
         return new_wd
 
