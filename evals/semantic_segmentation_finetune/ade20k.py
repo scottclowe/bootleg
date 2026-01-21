@@ -33,6 +33,7 @@ class ADE(Dataset):
         color_jitter_prob=0.0,
         hflip_prob=0.5,
         grid_distort_prob=0.0,
+        cutout_holes=(1, 1),
         cutout_prob=0.0,
     ):
         self.dataset = load_dataset("dankyr/ade20k", split=split)
@@ -95,7 +96,7 @@ class ADE(Dataset):
             if cutout_prob > 0:
                 transforms.append(
                     A.CoarseDropout(
-                        num_holes_range=(1, 1),
+                        num_holes_range=cutout_holes,
                         hole_height_range=(0.1, 0.2),
                         hole_width_range=(0.1, 0.2),
                         fill=[x * 255.0 for x in IMAGENET_MEAN],

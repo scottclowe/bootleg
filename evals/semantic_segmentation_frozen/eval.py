@@ -101,6 +101,7 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
     augmentation_args["color_jitter_prob"] = args_data["color_jitter_prob"] = args_data.get("color_jitter_prob", 0.0)
     augmentation_args["hflip_prob"] = args_data["hflip_prob"] = args_data.get("hflip_prob", 0.5)
     augmentation_args["grid_distort_prob"] = args_data["grid_distort_prob"] = args_data.get("grid_distort_prob", 0.0)
+    augmentation_args["cutout_holes"] = args_data["cutout_holes"] = args_data.get("cutout_holes", (1, 1))
     augmentation_args["cutout_prob"] = args_data["cutout_prob"] = args_data.get("cutout_prob", 0.0)
 
     # -- OPTIMIZATION
