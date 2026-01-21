@@ -21,7 +21,6 @@ except Exception:
     pass
 
 import logging
-import math
 import pprint
 import random
 
@@ -39,6 +38,7 @@ from evals.image_classification_frozen.eval import make_dataloader, run_one_epoc
 from src.models.classifiers import make_classifier_head
 from src.utils.distributed import init_distributed
 from src.utils.logging import CSVLogger
+from src.utils.schedulers import CosineWDSchedule, WarmupCosineSchedule
 
 logging.basicConfig()
 logger = logging.getLogger()
@@ -368,7 +368,11 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
         lr_start = ckwargs["lr_start"] * total_batch_size / 1024
         lr_ref = ckwargs["lr_ref"] * total_batch_size / 1024
         lr_final = ckwargs["lr_final"] * total_batch_size / 1024
-        schedulers.append(WarmupCosineLRSchedule(optimizer, T_max, warmup_steps, lr_start, lr_ref, lr_final))
+        schedulers.append(
+            WarmupCosineSchedule(
+                optimizer, T_max=T_max, warmup_steps=warmup_steps, lr_start=lr_start, lr_ref=lr_ref, lr_final=lr_final
+            )
+        )
         wd_schedulers.append(
             CosineWDSchedule(optimizer, T_max=T_max, wd_ref=ckwargs["wd_ref"], wd_final=ckwargs["wd_final"])
         )
@@ -583,67 +587,3 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
     # Everything done; finish up
     if use_wandb:
         wandb.finish(exit_code=0)
-
-
-class WarmupCosineLRSchedule(object):
-
-    def __init__(self, optimizer, T_max, warmup_steps, lr_start, lr_ref, lr_final, last_epoch=-1):
-        self.optimizer = optimizer
-        self.T_max = T_max
-        self.warmup_steps = warmup_steps
-        self.lr_start = lr_start
-        self.lr_ref = lr_ref
-        self.lr_final = lr_final
-        self._step = 0.0
-
-    def step(self):
-        self._step += 1
-
-        T_max = self.T_max - self.warmup_steps
-        if self._step < self.warmup_steps:
-            progress = float(self._step) / float(max(1, self.warmup_steps))
-            new_lr = self.lr_start + progress * (self.lr_ref - self.lr_start)
-        else:
-            # -- progress after warmup
-            progress = float(self._step - self.warmup_steps) / float(max(1, T_max))
-            new_lr = max(
-                self.lr_final,
-                self.lr_final + (self.lr_ref - self.lr_final) * 0.5 * (1.0 + math.cos(math.pi * progress)),
-            )
-
-        for group in self.optimizer.param_groups:
-            lr_scale = group["lr_scale"]
-            group["lr"] = new_lr * lr_scale
-
-        return new_lr
-
-
-class CosineWDSchedule(object):
-
-    def __init__(self, optimizer, T_max, wd_ref, wd_final):
-        self.optimizer = optimizer
-        self.T_max = T_max
-        self.wd_ref = wd_ref
-        self.wd_final = wd_final
-        self._step = 0.0
-
-    def step(self):
-        self._step += 1
-        progress = self._step / self.T_max
-
-        wd_ref = self.wd_ref
-        wd_final = self.wd_final
-
-        new_wd = wd_final + (wd_ref - wd_final) * 0.5 * (1.0 + math.cos(math.pi * progress))
-        if wd_final <= wd_ref:
-            new_wd = max(wd_final, new_wd)
-        else:
-            new_wd = min(wd_final, new_wd)
-
-        for group in self.optimizer.param_groups:
-            if group.get("WD_exclude", False):
-                group["weight_decay"] = 0.0
-                continue
-            group["weight_decay"] = new_wd
-
-        return new_wd

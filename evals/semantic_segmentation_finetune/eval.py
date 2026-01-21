@@ -36,12 +36,9 @@ from torch.nn.parallel import DistributedDataParallel
 from evals._common import lr_decay
 from evals._common.helper import init_model, load_checkpoint
 from evals._common.mae.api import load_pretrained_model as load_pretrained_mae_model
-from evals.image_classification_finetune.eval import (
-    CosineWDSchedule,
-    WarmupCosineLRSchedule,
-)
 from src.utils.distributed import AllReduce, init_distributed
 from src.utils.logging import AverageMeter, CSVLogger
+from src.utils.schedulers import CosineWDSchedule, WarmupCosineSchedule
 
 from .._common.utils import resample_abs_pos_embed
 from . import segmentation
@@ -387,7 +384,11 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
         lr_start = ckwargs["lr_start"] * total_batch_size / 1024
         lr_ref = ckwargs["lr_ref"] * total_batch_size / 1024
         lr_final = ckwargs["lr_final"] * total_batch_size / 1024
-        schedulers.append(WarmupCosineLRSchedule(optimizer, T_max, warmup_steps, lr_start, lr_ref, lr_final))
+        schedulers.append(
+            WarmupCosineSchedule(
+                optimizer, T_max=T_max, warmup_steps=warmup_steps, lr_start=lr_start, lr_ref=lr_ref, lr_final=lr_final
+            )
+        )
         wd_schedulers.append(
             CosineWDSchedule(optimizer, T_max=T_max, wd_ref=ckwargs["wd_ref"], wd_final=ckwargs["wd_final"])
         )
