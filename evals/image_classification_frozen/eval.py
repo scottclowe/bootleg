@@ -911,10 +911,10 @@ class MCWarmupCosineLRSchedule(object):
     def step(self):
         self._step += 1
         for group in self.optimizer.param_groups:
-            lr_ref = group.get("mc_lr_ref")
-            lr_final = group.get("mc_lr_final")
-            lr_start = group.get("mc_lr_start")
-            warmup_steps = group.get("mc_warmup_steps")
+            lr_ref = group["mc_lr_ref"]
+            lr_final = group["mc_lr_final"]
+            lr_start = group["mc_lr_start"]
+            warmup_steps = group["mc_warmup_steps"]
             T_max = self.T_max - warmup_steps
             if self._step < warmup_steps:
                 progress = float(self._step) / float(max(1, warmup_steps))
@@ -941,8 +941,8 @@ class MCCosineWDSchedule(object):
         progress = self._step / self.T_max
 
         for group in self.optimizer.param_groups:
-            wd_ref = group.get("mc_wd_ref")
-            wd_final = group.get("mc_wd_final")
+            wd_ref = group["mc_wd_ref"]
+            wd_final = group["mc_wd_final"]
             new_wd = wd_final + (wd_ref - wd_final) * 0.5 * (1.0 + math.cos(math.pi * progress))
             if wd_final <= wd_ref:
                 new_wd = max(wd_final, new_wd)
