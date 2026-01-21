@@ -891,15 +891,17 @@ def init_opt(classifiers, iterations_per_epoch, opt_kwargs, num_epochs, use_grad
         logger.info("Using AdamW")
         optimizers.append(torch.optim.AdamW(param_groups))
         schedulers.append(
-            WarmupCosineLRSchedule(optimizers[-1], T_max=int(ipe_scale * num_epochs * iterations_per_epoch))
+            MCWarmupCosineLRSchedule(optimizers[-1], T_max=int(ipe_scale * num_epochs * iterations_per_epoch))
         )
-        wd_schedulers.append(CosineWDSchedule(optimizers[-1], T_max=int(ipe_scale * num_epochs * iterations_per_epoch)))
+        wd_schedulers.append(
+            MCCosineWDSchedule(optimizers[-1], T_max=int(ipe_scale * num_epochs * iterations_per_epoch))
+        )
         if use_grad_scaler:
             scalers.append(torch.amp.GradScaler("cuda"))
     return optimizers, scalers, schedulers, wd_schedulers
 
 
-class WarmupCosineLRSchedule(object):
+class MCWarmupCosineLRSchedule(object):
 
     def __init__(self, optimizer, T_max, last_epoch=-1):
         self.optimizer = optimizer
@@ -927,7 +929,7 @@ class WarmupCosineLRSchedule(object):
             group["lr"] = new_lr
 
 
-class CosineWDSchedule(object):
+class MCCosineWDSchedule(object):
 
     def __init__(self, optimizer, T_max):
         self.optimizer = optimizer

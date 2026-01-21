@@ -34,8 +34,8 @@ from evals._common.helper import init_model, load_checkpoint
 from evals._common.mae.api import load_pretrained_model as load_pretrained_mae_model
 from evals._common.utils import resample_abs_pos_embed
 from evals.image_classification_frozen.eval import (
-    CosineWDSchedule,
-    WarmupCosineLRSchedule,
+    MCCosineWDSchedule,
+    MCWarmupCosineLRSchedule,
 )
 from evals.semantic_segmentation_finetune import segmentation
 from evals.semantic_segmentation_finetune.ade20k import IGNORE_CLASS_INDEX, get_ADE
@@ -580,9 +580,11 @@ def init_opt(classifiers, iterations_per_epoch, opt_kwargs, num_epochs, use_grad
         logger.info("Using AdamW")
         optimizers.append(torch.optim.AdamW(param_groups))
         schedulers.append(
-            WarmupCosineLRSchedule(optimizers[-1], T_max=int(ipe_scale * num_epochs * iterations_per_epoch))
+            MCWarmupCosineLRSchedule(optimizers[-1], T_max=int(ipe_scale * num_epochs * iterations_per_epoch))
         )
-        wd_schedulers.append(CosineWDSchedule(optimizers[-1], T_max=int(ipe_scale * num_epochs * iterations_per_epoch)))
+        wd_schedulers.append(
+            MCCosineWDSchedule(optimizers[-1], T_max=int(ipe_scale * num_epochs * iterations_per_epoch))
+        )
         if use_grad_scaler:
             scalers.append(torch.amp.GradScaler("cuda"))
     return optimizers, scalers, schedulers, wd_schedulers
