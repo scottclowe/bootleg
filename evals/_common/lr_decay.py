@@ -29,7 +29,7 @@ def param_groups_lrd(model, weight_decay=0.05, no_weight_decay_list=None, layer_
             continue
 
         # no decay: all 1D parameters and model specific ones
-        if (p.ndim == 1) or (len(p.shape) == 1) or (n in no_weight_decay_list):
+        if (p.ndim == 1) or (len(p.shape) == 1) or ("bias" in n) or ("token" in n) or (n in no_weight_decay_list):
             g_decay = "no_decay"
             WD_exclude = True
             this_decay = 0.0
