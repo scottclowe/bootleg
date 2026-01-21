@@ -73,7 +73,7 @@ class CosineWDSchedule(object):
                 raise ValueError(f"Unrecognized warmup shape: {self.warmup_mode}")
         else:
             # -- progress after warmup
-            progress = min(1.0, float(self._step - self.warmup_steps) / float(max(1, self.T_max)))
+            progress = min(1.0, float(self._step - self.warmup_steps) / float(max(1, self.T_max - self.warmup_steps)))
             new_wd = self.wd_final + (self.wd_ref - self.wd_final) * 0.5 * (1.0 + math.cos(math.pi * progress))
             if self.wd_final <= self.wd_ref:
                 new_wd = max(self.wd_final, new_wd)

@@ -919,7 +919,7 @@ class WarmupCosineLRSchedule(object):
                 new_lr = lr_start + progress * (lr_ref - lr_start)
             else:
                 # -- progress after warmup
-                progress = float(self._step - warmup_steps) / float(max(1, T_max))
+                progress = float(self._step - warmup_steps) / float(max(1, T_max - warmup_steps))
                 new_lr = max(
                     lr_final,
                     lr_final + (lr_ref - lr_final) * 0.5 * (1.0 + math.cos(math.pi * progress)),
