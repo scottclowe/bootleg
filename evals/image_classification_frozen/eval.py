@@ -35,6 +35,7 @@ from timm.data.mixup import Mixup
 from timm.loss import LabelSmoothingCrossEntropy, SoftTargetCrossEntropy
 from torch.nn.parallel import DistributedDataParallel
 
+from evals._common import lr_decay
 from evals._common.helper import init_model, load_checkpoint
 from evals._common.mae.api import load_pretrained_model as load_pretrained_mae_model
 from src.datasets.image_dataset import make_image_dataloader
@@ -876,17 +877,14 @@ def init_opt(classifiers, iterations_per_epoch, opt_kwargs, num_epochs, use_grad
     if not use_grad_scaler:
         scalers = None
     for c, kwargs in zip(classifiers, opt_kwargs):
-        param_groups = [
-            {
-                "params": (p for n, p in c.named_parameters()),
-                "mc_warmup_steps": int(kwargs.get("warmup") * iterations_per_epoch),
-                "mc_lr_start": kwargs.get("lr_start"),
-                "mc_lr_ref": kwargs.get("lr_ref"),
-                "mc_lr_final": kwargs.get("lr_final"),
-                "mc_wd_ref": kwargs.get("wd_ref"),
-                "mc_wd_final": kwargs.get("wd_final"),
-            }
-        ]
+        param_groups = lr_decay.param_groups_lrd(c, weight_decay=kwargs["wd_ref"], layer_decay=1.0)
+        for pg in param_groups:
+            pg["mc_warmup_steps"] = int(kwargs.get("warmup") * iterations_per_epoch)
+            pg["mc_lr_start"] = kwargs.get("lr_start")
+            pg["mc_lr_ref"] = kwargs.get("lr_ref")
+            pg["mc_lr_final"] = kwargs.get("lr_final")
+            pg["mc_wd_ref"] = kwargs.get("wd_ref")
+            pg["mc_wd_final"] = kwargs.get("wd_final")
         ipe_scale = kwargs.get("ipe_scale", 1.0)
         logger.info("Using AdamW")
         optimizers.append(torch.optim.AdamW(param_groups))
@@ -948,4 +946,7 @@ class MCCosineWDSchedule(object):
                 new_wd = max(wd_final, new_wd)
             else:
                 new_wd = min(wd_final, new_wd)
-            group["weight_decay"] = new_wd
+            if group.get("WD_exclude", False):
+                group["weight_decay"] = 0.0
+            else:
+                group["weight_decay"] = new_wd
