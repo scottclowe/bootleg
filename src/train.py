@@ -185,19 +185,23 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
     opt_betas = args["optimization"]["optimizer_betas"] = args["optimization"].get("optimizer_betas", (0.9, 0.999))
     opt_betas_scale_bs = args["optimization"].get("optimizer_betas_scale_bs", False)  # scale opt betas for batch size
     ipe_scale = args["optimization"]["ipe_scale"]  # scheduler scale factor (def: 1.0)
-    wd = float(args["optimization"]["weight_decay"])
-    start_wd = args["optimization"].get("start_weight_decay", None)
-    if start_wd is not None:
-        start_wd = float(start_wd)
-    start_wd = args["optimization"]["start_weight_decay"] = start_wd
-    final_wd = float(args["optimization"]["final_weight_decay"])
+    wd_ref = float(args["optimization"]["weight_decay"])
+    wd_start = args["optimization"].get("wd_start", args["optimization"].get("start_weight_decay", None))
+    if wd_start is not None:
+        wd_start = float(wd_start)
+    wd_start = args["optimization"]["start_weight_decay"] = wd_start
+    wd_final = float(args["optimization"].get("wd_final", args["optimization"].get("final_weight_decay", wd_ref)))
     num_epochs = args["optimization"]["epochs"]
     warmup = args["optimization"]["warmup"]
     warmup_mode_lr = args["optimization"]["warmup_mode_lr"] = args["optimization"].get("warmup_mode_lr", "linear")
     warmup_mode_wd = args["optimization"]["warmup_mode_wd"] = args["optimization"].get("warmup_mode_wd", warmup_mode_lr)
-    start_lr = args["optimization"]["start_lr"]
-    lr = args["optimization"]["lr"]
-    final_lr = args["optimization"]["final_lr"]
+    lr_start = args["optimization"].get("lr_start", args["optimization"].get("start_lr", None))
+    if lr_start is None:
+        raise ValueError("lr_start must be specified in the config file")
+    lr_ref = args["optimization"]["lr"]
+    lr_final = args["optimization"].get("lr_final", args["optimization"].get("final_lr", None))
+    if lr_final is None:
+        raise ValueError("lr_final must be specified in the config file")
 
     # -- LOGGING
     folder = args["logging"]["folder"]
@@ -428,12 +432,12 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
         predictor=predictor,
         opt_name=opt_name,
         opt_betas=opt_betas,
-        wd=wd,
-        start_wd=start_wd,
-        final_wd=final_wd,
-        start_lr=start_lr,
-        ref_lr=lr,
-        final_lr=final_lr,
+        lr_start=lr_start,
+        lr_ref=lr_ref,
+        lr_final=lr_final,
+        wd_start=wd_start,
+        wd_ref=wd_ref,
+        wd_final=wd_final,
         warmup_mode_lr=warmup_mode_lr,
         warmup_mode_wd=warmup_mode_wd,
         ema=ema,
@@ -531,7 +535,6 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
             "loss": loss_meter.avg,
             "batch_size": batch_size,
             "world_size": world_size,
-            "lr": lr,
             "config": args,
             "run_id": wandb_run_id,
         }
