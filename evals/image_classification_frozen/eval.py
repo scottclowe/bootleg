@@ -913,7 +913,7 @@ class MCWarmupCosineLRSchedule(object):
             lr_final = group["mc_lr_final"]
             lr_start = group["mc_lr_start"]
             warmup_steps = group["mc_warmup_steps"]
-            T_max = self.T_max - warmup_steps
+            T_max = self.T_max
             if self._step < warmup_steps:
                 progress = float(self._step) / float(max(1, warmup_steps))
                 new_lr = lr_start + progress * (lr_ref - lr_start)

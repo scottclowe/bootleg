@@ -22,7 +22,7 @@ class WarmupCosineSchedule(object):
         self.lr_final = lr_final
         self.warmup_steps = warmup_steps
         self.warmup_mode = warmup_mode
-        self.T_max = T_max - warmup_steps
+        self.T_max = T_max
         self._step = 0.0
 
     def step(self):
@@ -37,7 +37,7 @@ class WarmupCosineSchedule(object):
                 raise ValueError(f"Unrecognized warmup shape: {self.warmup_mode}")
         else:
             # -- progress after warmup
-            progress = min(1.0, float(self._step - self.warmup_steps) / float(max(1, self.T_max)))
+            progress = min(1.0, float(self._step - self.warmup_steps) / float(max(1, self.T_max - self.warmup_steps)))
             new_lr = max(
                 self.lr_final,
                 self.lr_final + (self.lr_ref - self.lr_final) * 0.5 * (1.0 + math.cos(math.pi * progress)),
