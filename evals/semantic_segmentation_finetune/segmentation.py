@@ -51,7 +51,7 @@ class MaskTransformer(nn.Module):
             ]
         )
 
-        self.cls_emb = nn.Parameter(torch.randn(1, n_cls, d_model))
+        self.cls_tokens = nn.Parameter(torch.randn(1, n_cls, d_model))
         self.proj_dec = nn.Linear(d_encoder, d_model)
 
         self.proj_patch = nn.Parameter(self.scale * torch.randn(d_model, d_model))
@@ -64,11 +64,11 @@ class MaskTransformer(nn.Module):
 
     @torch.jit.ignore
     def no_weight_decay(self):
-        return {"cls_emb"}
+        return {"cls_tokens"}
 
     def init_weights(self):
         self.apply(init_weights)
-        trunc_normal_(self.cls_emb, std=0.02)
+        trunc_normal_(self.cls_tokens, std=0.02)
 
     def forward(self, x, im_size):
         H, W = im_size
@@ -78,8 +78,8 @@ class MaskTransformer(nn.Module):
             x = x[:, self.num_prefix :]
 
         x = self.proj_dec(x)
-        cls_emb = self.cls_emb.expand(x.size(0), -1, -1)
-        x = torch.cat((x, cls_emb), 1)
+        cls_tokens = self.cls_tokens.expand(x.size(0), -1, -1)
+        x = torch.cat((x, cls_tokens), 1)
         for blk in self.blocks:
             x = blk(x)
 
