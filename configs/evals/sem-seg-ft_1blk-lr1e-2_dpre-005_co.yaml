@@ -19,7 +19,7 @@ optimization:
   lr_layer_decay: 0.65
   label_smoothing: 0.0
 encoder:
-  drop_path_rate: 0.005
+  drop_path_rate: 0.05
   remove_final_norm: true
 classifiers:
   - classifier_type: MaskTransformer
