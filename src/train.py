@@ -175,7 +175,7 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
         "loss", "smooth_l1_loss"
     )  # loss function name in torch.nn.functional
     loss_name_sh = loss_name.replace("_no_forward", "")
-    use_grad_scaler = args["optimization"].get("use_grad_scaler", use_bfloat16)
+    use_grad_scaler = args["optimization"].get("use_grad_scaler", False)
     ema = args["optimization"]["ema"]
     ema_method = args["optimization"]["ema_method"] = args["optimization"].get("ema_method", "straight")
     debias_ema = args["optimization"]["debias_ema"] = args["optimization"].get(
