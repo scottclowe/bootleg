@@ -396,6 +396,12 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
         )
     else:
         raise ValueError(f"Unknown mask strategy: {mask_strategy}")
+    n_step_forward_mask_collator = 0
+    if load_model:
+        _ipe_estimate = 1281167 // total_batch_size  # Correct for ImageNet-1k; other datasets not yet implemented
+        n_step_forward_mask_collator = start_epoch * _ipe_estimate
+        for _ in range(n_step_forward_mask_collator):
+            mask_collator.step()
 
     transform = make_transforms(
         crop_size=crop_size,
@@ -472,6 +478,7 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
             scheduler.step()
             wd_scheduler.step()
             ema_bias *= momentum_scheduler.step()
+        for _ in range(start_epoch * ipe - n_step_forward_mask_collator):
             mask_collator.step()
     for p in target_encoder.parameters():
         p.requires_grad = False
