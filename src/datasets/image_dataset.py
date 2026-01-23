@@ -14,6 +14,7 @@ import torch
 import torchvision
 from timm.data.loader import MultiEpochsDataLoader
 
+from ..utils.samplers import MultiEpochsDataLoaderDDP
 from .imagenet1k import ImageNet, ImageNetSubset
 
 logger = getLogger()
@@ -82,6 +83,7 @@ def make_image_dataloader(
     num_workers=8,
     world_size=1,
     rank=0,
+    seed_offset=None,
     root_path=None,
     image_folder=None,
     training=True,
@@ -95,6 +97,8 @@ def make_image_dataloader(
 ):
     if drop_last is None:
         drop_last = training
+    if seed_offset is None:
+        seed_offset = rank
     dataset = make_image_dataset(
         transform=transform,
         dataset_name=dataset_name,
@@ -114,7 +118,20 @@ def make_image_dataloader(
     )
     if epoch is not None:
         dist_sampler.set_epoch(epoch)
-    loader_class = MultiEpochsDataLoader if use_multi_epochs_loader else torch.utils.data.DataLoader
+
+    loader_kwargs = {}
+    if not use_multi_epochs_loader:
+        loader_class = torch.utils.data.DataLoader
+    elif use_multi_epochs_loader == "ddp":
+        loader_class = MultiEpochsDataLoaderDDP
+        loader_kwargs.update(
+            seed=seed,
+            epoch=epoch if epoch is not None else 0,
+            rank=seed_offset,
+            world_size=world_size,
+        )
+    else:
+        loader_class = MultiEpochsDataLoader
     data_loader = loader_class(
         dataset,
         collate_fn=collator,
@@ -125,6 +142,7 @@ def make_image_dataloader(
         num_workers=num_workers,
         persistent_workers=persistent_workers,
         worker_init_fn=worker_seed_fn,
+        **loader_kwargs,
     )
     logger.info("ImageNet unsupervised data loader created")
 

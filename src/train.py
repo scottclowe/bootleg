@@ -128,8 +128,10 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
     crop_scale = args["data"]["crop_scale"]
     persistent_workers = args["data"]["persistent_workers"] = args["data"].get("persistent_workers", True)
     use_multi_epochs_loader = args["data"]["use_multi_epochs_loader"] = args["data"].get(
-        "use_multi_epochs_loader", True
+        "use_multi_epochs_loader", "ddp"
     )
+    if use_multi_epochs_loader and not use_multi_epochs_loader == "ddp":
+        raise ValueError(f"Should use 'ddp' for use_multi_epochs_loader, but got {use_multi_epochs_loader}")
     # --
 
     # -- MASK
@@ -416,6 +418,7 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
         persistent_workers=persistent_workers,
         world_size=world_size,
         rank=rank,
+        seed_offset=seed_offset,
         root_path=root_path,
         image_folder=image_folder,
         copy_data=copy_data,

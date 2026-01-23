@@ -8,6 +8,7 @@ from torch.utils.data import Dataset
 
 from datasets import load_dataset
 from src.datasets.image_dataset import worker_seed_fn
+from src.utils.samplers import MultiEpochsDataLoaderDDP
 
 from .ade20k_labels import ADE20K_CLASSES
 
@@ -183,7 +184,19 @@ def get_ADE(
     if epoch is not None:
         dist_sampler.set_epoch(epoch)
 
-    loader_class = MultiEpochsDataLoader if use_multi_epochs_loader else torch.utils.data.DataLoader
+    loader_kwargs = {}
+    if not use_multi_epochs_loader:
+        loader_class = torch.utils.data.DataLoader
+    elif use_multi_epochs_loader == "ddp":
+        loader_class = MultiEpochsDataLoaderDDP
+        loader_kwargs.update(
+            seed=seed,
+            epoch=epoch if epoch is not None else 0,
+            rank=rank,
+            world_size=world_size,
+        )
+    else:
+        loader_class = MultiEpochsDataLoader
     return loader_class(
         dataset,
         sampler=dist_sampler,
@@ -193,4 +206,5 @@ def get_ADE(
         num_workers=num_workers,
         persistent_workers=persistent_workers,
         worker_init_fn=worker_seed_fn,
+        **loader_kwargs,
     )
