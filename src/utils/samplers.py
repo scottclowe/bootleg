@@ -181,6 +181,7 @@ class MultiEpochsDataLoaderDDP(torch.utils.data.DataLoader):
         epoch : int
             The epoch number to resume from.
         """
+        self.epoch = epoch
         self._repeat_sampler.set_epoch(epoch)
         # Update the dataset wrapper with new epoch for worker reseeding
         if hasattr(self.dataset, "set_epoch"):
@@ -197,5 +198,7 @@ class MultiEpochsDataLoaderDDP(torch.utils.data.DataLoader):
         """Iterate through one epoch of data."""
         for _ in range(len(self)):
             yield next(self.iterator)
+        # Update epoch counters and dataset wrapper for next epoch
         self.epoch += 1
-        self.set_epoch(self.epoch)
+        if hasattr(self.dataset, "set_epoch"):
+            self.dataset.set_epoch(self.epoch)
