@@ -24,6 +24,7 @@ import logging
 import math
 import pprint
 import random
+import warnings
 from contextlib import nullcontext
 
 import numpy as np
@@ -118,8 +119,10 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
 
     # seed each GPU worker with the same seed, so we generate the same initial parameters (reseeded later)
     global_seed = args_eval.get("seed", 0)
-    np.random.seed(global_seed)
-    torch.manual_seed(global_seed)
+    initial_seed = 0 if global_seed == "inherit" else global_seed
+    random.seed(initial_seed)
+    np.random.seed(initial_seed)
+    torch.manual_seed(initial_seed)
     torch.backends.cudnn.benchmark = True
 
     # -- EXPERIMENT-ID/TAG (optional)
@@ -209,6 +212,21 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
         args_eval["pretrain"]["dataset_name"] = pretraining_info["config"]["data"]["dataset_name"]
     elif pretraining_info["config"]["data"]["image_folder"] == "imagenet/":
         args_eval["pretrain"]["dataset_name"] = "ImageNet-1k"
+
+    # Inherit seed from pretraining, if specified
+    if global_seed == "inherit":
+        if hasattr(pretraining_info, "config") and hasattr(pretraining_info["config"], "meta"):
+            global_seed = pretraining_info["config"]["meta"].get("seed", 0)
+        else:
+            warnings.warn(
+                "Global seed set to 'inherit' but pretraining info has no seed; defaulting to 0",
+                UserWarning,
+                stacklevel=2,
+            )
+            global_seed = 0
+        random.seed(global_seed)
+        np.random.seed(global_seed)
+        torch.manual_seed(global_seed)
 
     # -- init classifier
     classifiers = []
