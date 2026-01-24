@@ -107,7 +107,7 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
     use_grad_scaler_default = False
     if use_bfloat16 == "bfloat16":
         # Do actually use bfloat16
-        use_bfloat16 = args_opt["use_bfloat16"] = torch.bfloat16
+        amp_dtype = args_opt["use_bfloat16"] = torch.bfloat16
     elif use_bfloat16:
         if use_bfloat16 != "float16":
             warnings.warn(
@@ -118,9 +118,11 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
             )
         # Use float16 instead of bfloat16, to match V-JEPA-2 implementation.
         # https://github.com/facebookresearch/vjepa2/blob/c2963a4/evals/image_classification_frozen/eval.py#L286
-        use_bfloat16 = args_opt["use_bfloat16"] = torch.float16
+        amp_dtype = args_opt["use_bfloat16"] = torch.float16
         use_grad_scaler_default = True
-    use_grad_scaler = args_opt.get("use_grad_scaler", use_grad_scaler_default)
+    else:
+        amp_dtype = None
+    use_grad_scaler = args_opt["use_grad_scaler"] = args_opt.get("use_grad_scaler", use_grad_scaler_default)
     label_smoothing = args_opt["label_smoothing"] = args_opt.get("label_smoothing", 0.0)
     mixup = args_opt["mixup"] = args_opt.get("mixup", 0.0)
     cutmix = args_opt["cutmix"] = args_opt.get("cutmix", 0.0)
@@ -516,7 +518,7 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
             schedulers=schedulers,
             wd_schedulers=wd_schedulers,
             data_loader=train_loader,
-            use_bfloat16=use_bfloat16,
+            amp_dtype=amp_dtype,
             finetuning=False,
             criterion=criterion,
             mixup_fn=mixup_fn,
@@ -536,7 +538,7 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
             schedulers=schedulers,
             wd_schedulers=wd_schedulers,
             data_loader=val_loader,
-            use_bfloat16=use_bfloat16,
+            amp_dtype=amp_dtype,
             finetuning=False,
             epoch=epoch,
             num_epochs=num_epochs,
@@ -599,7 +601,7 @@ def run_one_epoch(
     schedulers,
     wd_schedulers,
     data_loader,
-    use_bfloat16,
+    amp_dtype,
     finetuning,
     criterion=None,
     mixup_fn=None,
@@ -619,6 +621,12 @@ def run_one_epoch(
         import wandb
 
         ipe = len(data_loader)
+
+    if amp_dtype is None:
+        amp_dtype = torch.float32
+        use_amp = False
+    else:
+        use_amp = True
 
     encoder.train(mode=training and finetuning)
     for c in classifiers:
@@ -667,7 +675,7 @@ def run_one_epoch(
             [s.step() for s in schedulers]
             [wds.step() for wds in wd_schedulers]
 
-        with torch.amp.autocast("cuda", dtype=use_bfloat16, enabled=bool(use_bfloat16)):
+        with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
             imgs, labels = imgs_cpu.to(device, non_blocking=True), labels_cpu.to(device, non_blocking=True)
             if mixup_fn is not None:
                 imgs, labels = mixup_fn(imgs, labels)

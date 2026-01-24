@@ -100,11 +100,17 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
     args_opt = args_eval["optimization"]
     total_batch_size = args_opt["batch_size"]
     num_epochs = args_opt["num_epochs"]
-    use_bfloat16 = args_opt["use_bfloat16"]
-    if use_bfloat16:
+    amp_dtype = args_opt["use_bfloat16"]
+    use_grad_scaler_default = False
+    if amp_dtype == "float16":
+        amp_dtype = args_opt["use_bfloat16"] = torch.float16
+        use_grad_scaler_default = True
+    elif amp_dtype:
         # Use bfloat16, not float16
-        use_bfloat16 = args_opt["use_bfloat16"] = torch.bfloat16
-    use_grad_scaler = args_opt.get("use_grad_scaler", False)
+        amp_dtype = args_opt["use_bfloat16"] = torch.bfloat16
+    else:
+        amp_dtype = None
+    use_grad_scaler = args_opt["use_grad_scaler"] = args_opt.get("use_grad_scaler", use_grad_scaler_default)
     lr_layer_decay = args_opt["lr_layer_decay"]
     label_smoothing = args_opt["label_smoothing"]
     mixup = args_opt["mixup"]
@@ -532,7 +538,7 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
             schedulers=schedulers,
             wd_schedulers=wd_schedulers,
             data_loader=train_loader,
-            use_bfloat16=use_bfloat16,
+            amp_dtype=amp_dtype,
             finetuning=True,
             criterion=criterion,
             mixup_fn=mixup_fn,
@@ -553,7 +559,7 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
             schedulers=schedulers,
             wd_schedulers=wd_schedulers,
             data_loader=val_loader,
-            use_bfloat16=use_bfloat16,
+            amp_dtype=amp_dtype,
             finetuning=False,
             epoch=epoch,
             num_epochs=num_epochs,

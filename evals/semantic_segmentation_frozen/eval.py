@@ -109,11 +109,17 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
     args_opt = args_eval["optimization"]
     total_batch_size = args_opt["batch_size"]
     num_epochs = args_opt["num_epochs"]
-    use_bfloat16 = args_opt["use_bfloat16"]
-    if use_bfloat16:
+    amp_dtype = args_opt["use_bfloat16"]
+    use_grad_scaler_default = False
+    if amp_dtype == "float16":
+        amp_dtype = args_opt["use_bfloat16"] = torch.float16
+        use_grad_scaler_default = True
+    elif amp_dtype:
         # Use bfloat16, not float16
-        use_bfloat16 = args_opt["use_bfloat16"] = torch.bfloat16
-    use_grad_scaler = args_opt.get("use_grad_scaler", False)
+        amp_dtype = args_opt["use_bfloat16"] = torch.bfloat16
+    else:
+        amp_dtype = None
+    use_grad_scaler = args_opt["use_grad_scaler"] = args_opt.get("use_grad_scaler", use_grad_scaler_default)
     use_grad_clipping = args_opt["use_grad_clipping"] = args_opt.get("use_grad_clipping", False)
     classifiers_kwargs = args_eval["classifiers"] = args_eval.get("classifiers", args_opt.get("multihead_kwargs"))
 
@@ -503,7 +509,7 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
             schedulers=schedulers,
             wd_schedulers=wd_schedulers,
             data_loader=train_loader,
-            use_bfloat16=use_bfloat16,
+            amp_dtype=amp_dtype,
             finetuning=False,
             criterion=criterion,
             use_grad_clipping=use_grad_clipping,
@@ -524,7 +530,7 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
             schedulers=schedulers,
             wd_schedulers=wd_schedulers,
             data_loader=val_loader,
-            use_bfloat16=use_bfloat16,
+            amp_dtype=amp_dtype,
             finetuning=False,
             criterion=criterion,
             epoch=epoch,

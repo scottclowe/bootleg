@@ -110,11 +110,17 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
     args_opt = args_eval["optimization"]
     total_batch_size = args_opt["batch_size"]
     num_epochs = args_opt["num_epochs"]
-    use_bfloat16 = args_opt["use_bfloat16"]
-    if use_bfloat16:
+    amp_dtype = args_opt["use_bfloat16"]
+    use_grad_scaler_default = False
+    if amp_dtype == "float16":
+        amp_dtype = args_opt["use_bfloat16"] = torch.float16
+        use_grad_scaler_default = True
+    elif amp_dtype:
         # Use bfloat16, not float16
-        use_bfloat16 = args_opt["use_bfloat16"] = torch.bfloat16
-    use_grad_scaler = args_opt.get("use_grad_scaler", False)
+        amp_dtype = args_opt["use_bfloat16"] = torch.bfloat16
+    else:
+        amp_dtype = None
+    use_grad_scaler = args_opt["use_grad_scaler"] = args_opt.get("use_grad_scaler", use_grad_scaler_default)
     lr_layer_decay = args_opt["lr_layer_decay"]
     use_grad_clipping = args_opt["use_grad_clipping"] = args_opt.get("use_grad_clipping", False)
     classifiers_kwargs = args_eval["classifiers"] = args_eval.get("classifiers", args_opt.get("multihead_kwargs"))
@@ -525,7 +531,7 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
             schedulers=schedulers,
             wd_schedulers=wd_schedulers,
             data_loader=train_loader,
-            use_bfloat16=use_bfloat16,
+            amp_dtype=amp_dtype,
             finetuning=True,
             criterion=criterion,
             use_grad_clipping=use_grad_clipping,
@@ -546,7 +552,7 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
             schedulers=schedulers,
             wd_schedulers=wd_schedulers,
             data_loader=val_loader,
-            use_bfloat16=use_bfloat16,
+            amp_dtype=amp_dtype,
             finetuning=True,
             criterion=criterion,
             epoch=epoch,
@@ -613,7 +619,7 @@ def run_one_epoch(
     schedulers,
     wd_schedulers,
     data_loader,
-    use_bfloat16,
+    amp_dtype,
     finetuning,
     criterion=None,
     use_grad_clipping=False,
@@ -634,6 +640,12 @@ def run_one_epoch(
         import wandb
 
         ipe = len(data_loader)
+
+    if amp_dtype is None:
+        amp_dtype = torch.float32
+        use_amp = False
+    else:
+        use_amp = True
 
     encoder.train(mode=training and finetuning)
     for c in classifiers:
@@ -696,7 +708,7 @@ def run_one_epoch(
             [s.step() for s in schedulers]
             [wds.step() for wds in wd_schedulers]
 
-        with torch.amp.autocast("cuda", dtype=use_bfloat16, enabled=bool(use_bfloat16)):
+        with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
             imgs, labels = imgs_cpu.to(device, non_blocking=True), labels_cpu.to(device, non_blocking=True)
 
             H_ori, W_ori = imgs.size(2), imgs.size(3)
