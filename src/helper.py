@@ -57,7 +57,6 @@ def load_checkpoint(
 
         # -- loading target_encoder
         if target_encoder is not None:
-            print(list(checkpoint.keys()))
             pretrained_dict = checkpoint["target_encoder"]
             pretrained_dict = {k.replace("module.", ""): v for k, v in pretrained_dict.items()}
             msg = target_encoder.load_state_dict(pretrained_dict)
