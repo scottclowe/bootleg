@@ -104,7 +104,7 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
     if use_bfloat16:
         # Use bfloat16, not float16
         use_bfloat16 = args_opt["use_bfloat16"] = torch.bfloat16
-    use_grad_scaler = args_opt.get("use_grad_scaler", bool(use_bfloat16))
+    use_grad_scaler = args_opt.get("use_grad_scaler", False)
     lr_layer_decay = args_opt["lr_layer_decay"]
     label_smoothing = args_opt["label_smoothing"]
     mixup = args_opt["mixup"]

@@ -104,6 +104,7 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
     total_batch_size = args_opt["batch_size"]
     num_epochs = args_opt["num_epochs"]
     use_bfloat16 = args_opt["use_bfloat16"]
+    use_grad_scaler_default = False
     if use_bfloat16 == "bfloat16":
         # Do actually use bfloat16
         use_bfloat16 = args_opt["use_bfloat16"] = torch.bfloat16
@@ -111,7 +112,8 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
         # Use float16 instead of bfloat16, to match V-JEPA-2 implementation.
         # https://github.com/facebookresearch/vjepa2/blob/c2963a4/evals/image_classification_frozen/eval.py#L286
         use_bfloat16 = args_opt["use_bfloat16"] = torch.float16
-    use_grad_scaler = args_opt.get("use_grad_scaler", bool(use_bfloat16))
+        use_grad_scaler_default = True
+    use_grad_scaler = args_opt.get("use_grad_scaler", use_grad_scaler_default)
     label_smoothing = args_opt["label_smoothing"] = args_opt.get("label_smoothing", 0.0)
     mixup = args_opt["mixup"] = args_opt.get("mixup", 0.0)
     cutmix = args_opt["cutmix"] = args_opt.get("cutmix", 0.0)
