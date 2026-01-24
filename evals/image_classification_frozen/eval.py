@@ -40,7 +40,7 @@ from evals._common.helper import init_model, load_checkpoint
 from evals._common.mae.api import load_pretrained_model as load_pretrained_mae_model
 from src.datasets.image_dataset import make_image_dataloader
 from src.models.classifiers import make_classifier_head
-from src.utils.distributed import AllReduce, init_distributed
+from src.utils.distributed import AllReduce, concat_all_gather, init_distributed
 from src.utils.logging import AverageMeter, CSVLogger
 
 logging.basicConfig()
@@ -605,6 +605,10 @@ def run_one_epoch(
     partition = "train" if training else "val"
     top1_meters = [AverageMeter() for _ in classifiers]
     loss_meters = [AverageMeter() for _ in classifiers]
+    # For validation, track total correct predictions to handle DDP padding correctly
+    if not training and mixup_fn is None:
+        dataset_length = len(data_loader.dataset)
+        running_total_samples = 0
     time_meter = AverageMeter()
     time_data = AverageMeter()
     time_enc_meter = AverageMeter()
@@ -658,10 +662,39 @@ def run_one_epoch(
 
         losses = [criterion(o, labels) for o in outputs]
         if mixup_fn is None:
-            top1_accs = [100.0 * o.max(dim=1).indices.eq(labels).sum() / len(imgs) for o in outputs]
-            top1_accs = [float(AllReduce.apply(t)) for t in top1_accs]
-            for t1m, t1a in zip(top1_meters, top1_accs):
-                t1m.update(t1a)
+            # Get predictions for each classifier
+            preds = [o.max(dim=1).indices for o in outputs]
+
+            if training:
+                # For training: use the original per-batch accuracy with AllReduce
+                top1_accs = [100.0 * p.eq(labels).sum() / len(imgs) for p in preds]
+                top1_accs = [float(AllReduce.apply(t)) for t in top1_accs]
+                for t1m, t1a in zip(top1_meters, top1_accs):
+                    t1m.update(t1a)
+            else:
+                preds = torch.stack(preds, dim=0)  # (num_classifiers, batch_size)
+                # For validation: gather predictions and labels to rank 0 to handle DDP padding
+                if world_size == 1:
+                    all_preds = preds
+                    all_labels = labels
+                else:
+                    # Gather predictions and labels from all ranks to rank 0
+                    all_preds = concat_all_gather(preds, dim=1)
+                    all_labels = concat_all_gather(labels)
+
+                # Determine how many samples are real (not padding) in this batch
+                real_samples = min(len(all_labels), dataset_length - running_total_samples)
+                all_preds = all_preds[:, :real_samples]
+                all_labels = all_labels[:real_samples]
+
+                # Update running totals
+                running_total_samples += real_samples
+
+                # Update meters for logging (using batch accuracy for display)
+                for t1m, p in zip(top1_meters, all_preds):
+                    batch_acc = 100.0 * p.eq(all_labels).sum() / len(p)
+                    t1m.update(float(batch_acc), n=len(p))
+
         for lm, lv in zip(loss_meters, losses):
             lm.update(float(lv))
 

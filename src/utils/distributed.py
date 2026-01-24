@@ -100,3 +100,35 @@ class AllReduce(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grads):
         return grads
+
+
+def concat_all_gather(tensor, dim=0, **kwargs):
+    r"""
+    Gather a tensor over all processes and concatenate them into one.
+
+    Similar to :func:`torch.distributed.all_gather`, except this function
+    concatenates the result into a single tensor instead of a list of tensors.
+
+    Parameters
+    ----------
+    tensor : torch.Tensor
+        The distributed tensor on the current process.
+    dim : int, default=0
+        The dimension to concatenate the gathered tensors.
+    group : ProcessGroup, optional
+        The process group to work on. If ``None``, the default process group
+        will be used.
+    async_op : bool, default=False
+        Whether this op should be an async op.
+
+    Returns
+    -------
+    gathered_tensor : torch.Tensor
+        The contents of ``tensor`` from every distributed process, gathered
+        together. None of the entries support a gradient.
+    """
+    world_size = torch.distributed.get_world_size()
+    tensors_gather = [torch.zeros_like(tensor) for _ in range(world_size)]
+    torch.distributed.all_gather(tensors_gather, tensor, **kwargs)
+    output = torch.cat(tensors_gather, dim=dim)
+    return output
