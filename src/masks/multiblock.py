@@ -410,7 +410,7 @@ class MaskCollator(object):
                     logger.warning(
                         f'Mask generator says: "Valid mask not found, decreasing acceptable-regions [{tries}]"'
                     )
-        mask = mask.squeeze()
+        mask = mask.squeeze(dim=-1)
         # --
         mask_complement = torch.ones((self.height, self.width), dtype=torch.int32)
         mask_complement[top : top + h, left : left + w] = 0
