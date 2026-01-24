@@ -92,7 +92,7 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
     num_classes = args_data["num_classes"] = args_data.get("num_classes", 150)
     resolution = args_data["resolution"] = args_data.get("resolution", args_data.get("crop_size", 512))
     persistent_workers = args_data["persistent_workers"] = args_data.get("persistent_workers", True)
-    use_multi_epochs_loader = args_data["use_multi_epochs_loader"] = args_data.get("use_multi_epochs_loader", True)
+    use_multi_epochs_loader = args_data["use_multi_epochs_loader"] = args_data.get("use_multi_epochs_loader", False)
     augmentation_args = {}
     augmentation_args["scale_limit"] = args_data["scale_limit"] = args_data.get("scale_limit", (0.5, 2.0))
     augmentation_args["brightness_shift"] = args_data["brightness_shift"] = args_data.get("brightness_shift", 0.125)

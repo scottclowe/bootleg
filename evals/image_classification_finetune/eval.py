@@ -94,7 +94,7 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
     re_prob = args_data["re_prob"] = args_data.get("re_prob", 0.0)
     normalization = args_data["normalization"] = args_data.get("normalization", None)
     persistent_workers = args_data["persistent_workers"] = args_data.get("persistent_workers", True)
-    use_multi_epochs_loader = args_data["use_multi_epochs_loader"] = args_data.get("use_multi_epochs_loader", True)
+    use_multi_epochs_loader = args_data["use_multi_epochs_loader"] = args_data.get("use_multi_epochs_loader", False)
 
     # -- OPTIMIZATION
     args_opt = args_eval["optimization"]
