@@ -81,8 +81,7 @@ class MaskCollator(object):
 
         collated_masks_pred, collated_masks_enc = [], []
         for _ in range(B):
-
-            m = torch.randperm(num_patches)
+            m = torch.randperm(num_patches, generator=g)
             collated_masks_enc.append([m[:num_keep]])
             collated_masks_pred.append([m[num_keep:]])
 
