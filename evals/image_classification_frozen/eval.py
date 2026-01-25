@@ -110,12 +110,12 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
         amp_dtype = args_opt["use_bfloat16"] = torch.bfloat16
     elif use_bfloat16:
         if use_bfloat16 != "float16":
-            warnings.warn(
+            msg = (
                 "Defaulting to using AMP with float16 for legacy reasons."
                 " Set use_bfloat16 to 'bfloat16' to actually train using bfloat16 precision.",
-                UserWarning,
-                stacklevel=2,
             )
+            logger.warning(msg)
+            warnings.warn(msg, UserWarning, stacklevel=2)
         # Use float16 instead of bfloat16, to match V-JEPA-2 implementation.
         # https://github.com/facebookresearch/vjepa2/blob/c2963a4/evals/image_classification_frozen/eval.py#L286
         amp_dtype = args_opt["use_bfloat16"] = torch.float16
