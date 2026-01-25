@@ -36,7 +36,7 @@ from torch.nn.parallel import DistributedDataParallel
 from evals._common import lr_decay
 from evals._common.helper import init_model, load_checkpoint
 from evals._common.mae.api import load_pretrained_model as load_pretrained_mae_model
-from src.utils.distributed import AllReduce, init_distributed
+from src.utils.distributed import AllReduce, concat_all_gather, init_distributed
 from src.utils.logging import AverageMeter, CSVLogger
 from src.utils.schedulers import CosineWDSchedule, WarmupCosineSchedule
 
@@ -678,6 +678,10 @@ def run_one_epoch(
     top1_meters = [AverageMeter() for _ in classifiers]
     loss_meters = [AverageMeter() for _ in classifiers]
     iou_meters = [AverageMeter() for _ in classifiers]
+    # For validation, track total samples to handle DDP padding correctly
+    if not training:
+        dataset_length = len(data_loader.dataset)
+        running_total_samples = 0
     time_meter = AverageMeter()
     time_data = AverageMeter()
     time_enc_meter = AverageMeter()
@@ -745,51 +749,102 @@ def run_one_epoch(
 
         losses = [criterion(o, labels) for o in logits]
         with torch.no_grad():
-            # Measure performance, ignoring background class
-            valid_mask = labels != IGNORE_CLASS_INDEX
-            top1_accs = []
-            for o in logits:
-                pred = o.max(dim=1).indices
-                correct = pred.eq(labels) & valid_mask
-                # Avoid division by zero if a batch is all void
-                denominator = valid_mask.sum()
-                if denominator > 0:
-                    acc = 100.0 * correct.sum() / denominator
+            # Get predictions for each classifier
+            preds_list = [o.argmax(dim=1) for o in logits]
+
+            if training:
+                # For training: use the original per-batch accuracy with AllReduce
+                valid_mask = labels != IGNORE_CLASS_INDEX
+                top1_accs = []
+                for pred in preds_list:
+                    correct = pred.eq(labels) & valid_mask
+                    denominator = valid_mask.sum()
+                    if denominator > 0:
+                        acc = 100.0 * correct.sum() / denominator
+                    else:
+                        acc = torch.tensor(0.0, device=device)
+                    top1_accs.append(acc)
+                top1_accs = [float(AllReduce.apply(t)) for t in top1_accs]
+
+                # Compute and update IoU metrics
+                is_labelled = (labels >= 0) & (labels < num_class)
+                n_labelled = is_labelled.sum()
+                dist.reduce(n_labelled, dst=0, async_op=True)
+                one_t = torch.tensor(1, device=n_labelled.device)
+                iou_scores = []
+                for i, pred in enumerate(preds_list):
+                    n_correct = ((pred == labels) & is_labelled).sum()
+                    h = dist.reduce(n_correct, dst=0, async_op=True)
+                    pred_masked = pred * is_labelled
+                    intersection = pred_masked * (pred_masked == labels)
+
+                    area_inter = torch.histc(intersection.float(), bins=num_class, max=num_class, min=1)
+                    area_pred = torch.histc(pred_masked.float(), bins=num_class, max=num_class, min=1)
+                    area_lab = torch.histc(labels.float(), bins=num_class, max=num_class, min=1)
+                    area_union = area_pred + area_lab - area_inter
+                    dist.reduce(area_inter, dst=0)
+                    dist.reduce(area_union, dst=0)
+                    h.wait()
+                    total_correct[i] += n_correct.cpu()
+                    total_intersection[i] += area_inter.cpu()
+                    total_union[i] += area_union.cpu()
+
+                    iou_score = (area_inter / torch.max(one_t, area_union)).mean() * 100.0
+                    iou_scores.append(iou_score)
+
+                total_labelled += n_labelled.cpu()
+            else:
+                # For validation: gather predictions and labels to handle DDP padding
+                preds = torch.stack(preds_list, dim=0)  # (num_classifiers, batch_size, H, W)
+                if world_size == 1:
+                    all_preds = preds
+                    all_labels = labels
                 else:
-                    acc = torch.tensor(0.0, device=device)
-                top1_accs.append(acc)
+                    # Gather predictions and labels from all ranks
+                    all_preds = concat_all_gather(preds, dim=1)
+                    all_labels = concat_all_gather(labels)
 
-            # Reduce across GPUs
-            top1_accs = [float(AllReduce.apply(t)) for t in top1_accs]
+                # Determine how many samples are real (not padding) in this batch
+                real_samples = min(all_labels.shape[0], dataset_length - running_total_samples)
+                all_preds = all_preds[:, :real_samples]
+                all_labels = all_labels[:real_samples]
+                running_total_samples += real_samples
 
-            # Compute and update IoU metrics
-            is_labelled = (labels >= 0) & (labels < num_class)
-            n_labelled = is_labelled.sum()
-            dist.reduce(n_labelled, dst=0, async_op=True)
-            one_t = torch.tensor(1, device=n_labelled.device)
-            iou_scores = []
-            for i, o in enumerate(logits):
-                preds = o.argmax(dim=1)
-                n_correct = ((preds == labels) & is_labelled).sum()
-                h = dist.reduce(n_correct, dst=0, async_op=True)
-                preds = preds * is_labelled
-                intersection = preds * (preds == labels)
+                # Calculate accuracy on real samples only
+                valid_mask = all_labels != IGNORE_CLASS_INDEX
+                top1_accs = []
+                for pred in all_preds:
+                    correct = pred.eq(all_labels) & valid_mask
+                    denominator = valid_mask.sum()
+                    if denominator > 0:
+                        acc = 100.0 * correct.sum() / denominator
+                    else:
+                        acc = torch.tensor(0.0, device=device)
+                    top1_accs.append(float(acc))
 
-                area_inter = torch.histc(intersection.float(), bins=num_class, max=num_class, min=1)
-                area_pred = torch.histc(preds.float(), bins=num_class, max=num_class, min=1)
-                area_lab = torch.histc(labels.float(), bins=num_class, max=num_class, min=1)
-                area_union = area_pred + area_lab - area_inter
-                dist.reduce(area_inter, dst=0)
-                dist.reduce(area_union, dst=0)
-                h.wait()  # area_union was synchronous, so shouldn't have to wait, but just in case
-                total_correct[i] += n_correct.cpu()
-                total_intersection[i] += area_inter.cpu()
-                total_union[i] += area_union.cpu()
+                # Compute and update IoU metrics on real samples only
+                is_labelled = (all_labels >= 0) & (all_labels < num_class)
+                n_labelled = is_labelled.sum()
+                one_t = torch.tensor(1, device=all_labels.device)
+                iou_scores = []
+                for i, pred in enumerate(all_preds):
+                    n_correct = ((pred == all_labels) & is_labelled).sum()
+                    pred_masked = pred * is_labelled
+                    intersection = pred_masked * (pred_masked == all_labels)
 
-                iou_score = (area_inter / torch.max(one_t, area_union)).mean() * 100.0
-                iou_scores.append(iou_score)
+                    area_inter = torch.histc(intersection.float(), bins=num_class, max=num_class, min=1)
+                    area_pred = torch.histc(pred_masked.float(), bins=num_class, max=num_class, min=1)
+                    area_lab = torch.histc(all_labels.float(), bins=num_class, max=num_class, min=1)
+                    area_union = area_pred + area_lab - area_inter
 
-            total_labelled += n_labelled.cpu()
+                    total_correct[i] += n_correct.cpu()
+                    total_intersection[i] += area_inter.cpu()
+                    total_union[i] += area_union.cpu()
+
+                    iou_score = (area_inter / torch.max(one_t, area_union)).mean() * 100.0
+                    iou_scores.append(iou_score)
+
+                total_labelled += n_labelled.cpu()
 
         for t1m, t1a in zip(top1_meters, top1_accs):
             t1m.update(t1a)
