@@ -130,7 +130,7 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
 
     # seed each GPU worker with the same seed, so we generate the same initial parameters (reseeded later)
     global_seed = args_eval.get("seed", 0)
-    initial_seed = 0 if global_seed == "inherit" else global_seed
+    initial_seed = 0 if "inherit" in str(global_seed) else global_seed
     random.seed(initial_seed)
     np.random.seed(initial_seed)
     torch.manual_seed(initial_seed)
@@ -225,17 +225,29 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
         args_eval["pretrain"]["dataset_name"] = "ImageNet-1k"
 
     # Inherit seed from pretraining, if specified
-    if global_seed == "inherit":
+    if "inherit" in str(global_seed):
+        if global_seed == "inherit":
+            inherit_offset = 0
+        elif "inherit+" in str(global_seed):
+            inherit_offset = int(str(global_seed).split("+")[-1])
+        else:
+            raise ValueError(f"Invalid global seed inherit value: {global_seed}")
         if (
             "config" in pretraining_info
             and "meta" in pretraining_info["config"]
             and "seed" in pretraining_info["config"]["meta"]
         ):
             global_seed = pretraining_info["config"]["meta"]["seed"]
-            logger.info(f"Inheriting global seed {global_seed} from pretraining config")
+            msg = ""
+            if inherit_offset != 0:
+                global_seed += inherit_offset
+                msg = f"({pretraining_info['config']['meta']['seed']} + {inherit_offset})"
+            logger.info(f"Inheriting global seed {global_seed} {msg} from pretraining config")
         else:
-            logger.warning("Global seed set to 'inherit' but pretraining info has no seed; defaulting to 0")
-            global_seed = 0
+            logger.warning(
+                f"Global seed set to '{global_seed}' but pretraining info has no seed; defaulting to {inherit_offset}"
+            )
+            global_seed = inherit_offset
         random.seed(global_seed)
         np.random.seed(global_seed)
         torch.manual_seed(global_seed)
