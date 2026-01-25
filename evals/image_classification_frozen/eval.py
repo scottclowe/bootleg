@@ -128,6 +128,12 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
     cutmix = args_opt["cutmix"] = args_opt.get("cutmix", 0.0)
     classifiers_kwargs = args_eval["classifiers"] = args_eval.get("classifiers", args_opt.get("multihead_kwargs"))
 
+    # -- ENCODER OVERWRITE ARGS
+    drop_path_rate = args_eval["encoder"]["drop_path_rate"] = args_eval.get("encoder", {}).get("drop_path_rate", 0.0)
+    remove_final_norm = args_eval["encoder"]["remove_final_norm"] = args_eval.get("encoder", {}).get(
+        "remove_final_norm", False
+    )
+
     # seed each GPU worker with the same seed, so we generate the same initial parameters (reseeded later)
     global_seed = args_eval.get("seed", 0)
     initial_seed = 0 if "inherit" in str(global_seed) else global_seed
@@ -197,6 +203,8 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
             patch_size=patch_size,
             cls_tokens=cls_tokens,
             reg_tokens=reg_tokens,
+            drop_path_rate=drop_path_rate,
+            remove_final_norm=remove_final_norm,
             checkpoint_key=checkpoint_key,
             use_sdpa=use_sdpa,
         )
