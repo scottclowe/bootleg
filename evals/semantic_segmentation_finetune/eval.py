@@ -24,7 +24,6 @@ except Exception:
 
 import logging
 import pprint
-import warnings
 
 import numpy as np
 import torch
@@ -232,14 +231,15 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
 
     # Inherit seed from pretraining, if specified
     if global_seed == "inherit":
-        if hasattr(pretraining_info, "config") and hasattr(pretraining_info["config"], "meta"):
-            global_seed = pretraining_info["config"]["meta"].get("seed", 0)
+        if (
+            "config" in pretraining_info
+            and "meta" in pretraining_info["config"]
+            and "seed" in pretraining_info["config"]["meta"]
+        ):
+            global_seed = pretraining_info["config"]["meta"]["seed"]
+            logger.info(f"Inheriting global seed {global_seed} from pretraining config")
         else:
-            warnings.warn(
-                "Global seed set to 'inherit' but pretraining info has no seed; defaulting to 0",
-                UserWarning,
-                stacklevel=2,
-            )
+            logger.warning("Global seed set to 'inherit' but pretraining info has no seed; defaulting to 0")
             global_seed = 0
         random.seed(global_seed)
         np.random.seed(global_seed)
