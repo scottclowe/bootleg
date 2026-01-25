@@ -2,7 +2,6 @@ eval_name: image_classification_finetune
 seed: inherit
 resume_checkpoint: true
 logging:
-  tag: finetune_patch-avg
   use_wandb: true
 data:
   root_path: ~/datasets/
