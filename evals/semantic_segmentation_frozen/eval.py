@@ -245,11 +245,9 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
             and "meta" in pretraining_info["config"]
             and "seed" in pretraining_info["config"]["meta"]
         ):
-            global_seed = pretraining_info["config"]["meta"]["seed"]
-            msg = ""
-            if inherit_offset != 0:
-                global_seed += inherit_offset
-                msg = f"({pretraining_info['config']['meta']['seed']} + {inherit_offset})"
+            pretraining_epochs_target = max(pretraining_info["config"]["optimization"].get("epochs", 2000), 2000)
+            global_seed = pretraining_info["config"]["meta"]["seed"] + pretraining_epochs_target + inherit_offset
+            msg = f"({pretraining_info['config']['meta']['seed']} + {pretraining_epochs_target} + {inherit_offset})"
             logger.info(f"Inheriting global seed {global_seed} {msg} from pretraining config")
         else:
             logger.warning(
