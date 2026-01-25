@@ -298,7 +298,7 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
     print(classifiers)
 
     # -- log/checkpointing paths
-    folder = os.path.join(pretrain_folder, "image_classification_finetune/")
+    folder = os.path.join(pretrain_folder, "image_classification_frozen/")
     if eval_tag is not None:
         folder = os.path.join(folder, eval_tag)
     if not os.path.exists(folder):
