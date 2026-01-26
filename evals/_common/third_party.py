@@ -5,6 +5,7 @@ Supports:
 - MAE (Masked Autoencoder) models from Meta
 - Data2Vec 2.0 vision models from Meta/fairseq
 - CaPI (Cluster and Predict latent patches) models from Meta
+- DINOv2 models from Meta
 """
 
 import logging
@@ -13,6 +14,8 @@ from .capi.api import load_pretrained_model as load_capi_model
 from .capi.api import model_name_to_url as capi_models
 from .data2vec.api import load_pretrained_model as load_data2vec_model
 from .data2vec.api import model_name_to_url as data2vec_models
+from .dinov2.api import load_pretrained_model as load_dinov2_model
+from .dinov2.api import model_name_to_url as dinov2_models
 from .mae.api import load_pretrained_model as load_mae_model
 from .mae.api import model_name_to_url as mae_models
 
@@ -26,6 +29,8 @@ MODEL_TYPE_ALIASES = {
     "d2v": "data2vec",
     "d2v2": "data2vec",
     "capi": "capi",
+    "dinov2": "dinov2",
+    "dino2": "dinov2",
 }
 
 
@@ -44,7 +49,7 @@ def load_pretrained_model(
     Parameters
     ----------
     model_type : str
-        Type of model to load. One of: 'mae', 'data2vec', 'data2vec2', 'd2v', 'd2v2', 'capi'.
+        Type of model to load. One of: 'mae', 'data2vec', 'capi', 'dinov2'.
     model_name : str
         Name of the model variant (e.g., 'vit_base', 'vit_large', 'vit_huge').
     img_size : int, default=224
@@ -71,6 +76,7 @@ def load_pretrained_model(
     >>> model, pretraining_info = load_pretrained_model('mae', 'vit_base', img_size=224)
     >>> model, pretraining_info = load_pretrained_model('data2vec', 'vit_base', img_size=224)
     >>> model, pretraining_info = load_pretrained_model('capi', 'vitl14_in1k', img_size=224)
+    >>> model, pretraining_info = load_pretrained_model('dinov2', 'vitl14', img_size=224)
     """
     # Normalize model type
     model_type = model_type.lower()
@@ -101,6 +107,15 @@ def load_pretrained_model(
         )
     elif model_type == "capi":
         model, config = load_capi_model(
+            model_name=model_name,
+            img_size=img_size,
+            drop_path=drop_path,
+            global_pool=global_pool,
+            device=device,
+            download=download,
+        )
+    elif model_type == "dinov2":
+        model, config = load_dinov2_model(
             model_name=model_name,
             img_size=img_size,
             drop_path=drop_path,
@@ -146,6 +161,7 @@ def get_available_models(model_type=None):
         "mae": list(mae_models.keys()),
         "data2vec": list(data2vec_models.keys()),
         "capi": list(capi_models.keys()),
+        "dinov2": list(dinov2_models.keys()),
     }
 
     if model_type is not None:
