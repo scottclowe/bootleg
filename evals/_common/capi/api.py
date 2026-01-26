@@ -1,0 +1,268 @@
+"""
+API for loading CaPI (Cluster and Predict latent patches) pretrained models.
+
+CaPI models use a custom ViT architecture with RoPE positional embeddings
+and register tokens.
+
+References
+----------
+- Paper: https://arxiv.org/abs/2502.08769
+- Code: https://github.com/facebookresearch/capi
+"""
+
+import logging
+import os
+import urllib.request
+from inspect import getsourcefile
+
+import torch
+import torch.nn as nn
+
+from . import models
+
+logger = logging.getLogger(__name__)
+
+# CaPI pretrained model URLs
+# https://github.com/facebookresearch/capi
+model_name_to_url = {
+    "capi_vitl14_in1k": "https://dl.fbaipublicfiles.com/capi/capi_vitl14_in1k.pth",
+    "capi_vitl14_in22k": "https://dl.fbaipublicfiles.com/capi/capi_vitl14_i22k.pth",
+    "capi_vitl14_lvd": "https://dl.fbaipublicfiles.com/capi/capi_vitl14_lvd.pth",
+    "capi_vitl14_p205": "https://dl.fbaipublicfiles.com/capi/capi_vitl14_p205.pth",
+}
+model_name_to_weights = {k: v.split("/")[-1] for k, v in model_name_to_url.items()}
+
+# Model configurations
+MODEL_CONFIGS = {
+    "vitl14": {
+        "embed_dim": 1024,
+        "depth": 24,
+        "num_heads": 16,
+        "patch_size": 14,
+        "n_registers": 16,
+    },
+}
+
+CAPI_SOURCE_DIR = os.path.dirname(os.path.abspath(getsourcefile(lambda: 0)))
+DEFAULT_CACHE = os.path.join(CAPI_SOURCE_DIR, ".cache")
+
+
+class CAPIEncoderWrapper(nn.Module):
+    """
+    Wrapper around CaPI EncoderDecoder model for evaluation.
+
+    Extracts encoder features compatible with standard ViT evaluation pipelines.
+    Returns spatial features after removing register tokens.
+
+    Parameters
+    ----------
+    model : nn.Module
+        CaPI EncoderDecoder model.
+    global_pool : bool, default=False
+        Whether to use global average pooling (True) or return all patch tokens (False).
+    """
+
+    def __init__(self, model, global_pool=False):
+        super().__init__()
+        self.model = model
+        self.global_pool = global_pool
+
+        # Copy attributes from the underlying model
+        self.patch_size = model.patch_size
+        self.embed_dim = model.embed_dim
+        self.n_registers = model.n_registers
+        # Attention is inside residual1.fn in our implementation
+        self.num_heads = model.encoder.blocks[0].residual1.fn.num_heads
+
+    def forward(self, x):
+        """
+        Forward pass extracting encoder features.
+
+        Parameters
+        ----------
+        x : torch.Tensor
+            Input images of shape (B, C, H, W).
+
+        Returns
+        -------
+        torch.Tensor
+            If global_pool=True: (B, embed_dim) averaged features.
+            If global_pool=False: (B, num_patches, embed_dim) spatial features.
+        """
+        # Use the model's evaluation forward which returns (global_repr, registers, feature_map)
+        global_repr, registers, feature_map = self.model(x)
+
+        if self.global_pool:
+            return global_repr
+        else:
+            # feature_map is (B, H, W, D), reshape to (B, H*W, D)
+            B, H, W, D = feature_map.shape
+            return feature_map.reshape(B, H * W, D)
+
+    def forward_features(self, x):
+        """Alias for forward() for compatibility with timm-style models."""
+        return self.forward(x)
+
+
+def load_pretrained_model(
+    model_name,
+    pretrained_dir=DEFAULT_CACHE,
+    download=True,
+    drop_path=0.0,
+    global_pool=False,
+    img_size=224,
+    device=None,
+):
+    """
+    Load a pretrained CaPI vision model.
+
+    Parameters
+    ----------
+    model_name : str
+        One of the keys in model_name_to_url, or shorthand like 'vitl14_in1k'.
+    pretrained_dir : str, optional
+        Directory to cache downloaded weights.
+    download : bool, default=True
+        Whether to download weights if not present.
+    drop_path : float, default=0.0
+        Drop path rate. Note: CaPI models use drop_path=0 for inference,
+        this parameter is accepted for API compatibility but not applied.
+    global_pool : bool, default=False
+        Whether to use global average pooling (True) or return patch tokens (False).
+    img_size : int, default=224
+        Input image size. CaPI models are trained at 224x224.
+    device : torch.device or str, optional
+        Device to load model on.
+
+    Returns
+    -------
+    model : nn.Module
+        CAPIEncoderWrapper with loaded weights.
+    config : dict
+        Model configuration info.
+
+    Notes
+    -----
+    CaPI models use RoPE (Rotary Position Embeddings) which handle variable
+    image sizes naturally, so no position embedding interpolation is needed.
+    However, models are trained at 224x224 and may perform differently at
+    other resolutions.
+    """
+    original_model_name = model_name
+
+    # Normalize model name
+    model_name = model_name.lower()
+
+    # Handle shorthand names
+    name_mapping = {
+        "vitl14_in1k": "capi_vitl14_in1k",
+        "vitl14_in22k": "capi_vitl14_in22k",
+        "vitl14_lvd": "capi_vitl14_lvd",
+        "vitl14_p205": "capi_vitl14_p205",
+        "vitl_in1k": "capi_vitl14_in1k",
+        "vitl_in22k": "capi_vitl14_in22k",
+        "vitl_lvd": "capi_vitl14_lvd",
+        "vitl_p205": "capi_vitl14_p205",
+        "in1k": "capi_vitl14_in1k",
+        "in22k": "capi_vitl14_in22k",
+        "lvd": "capi_vitl14_lvd",
+        "p205": "capi_vitl14_p205",
+        "places205": "capi_vitl14_p205",
+    }
+
+    if model_name in name_mapping:
+        model_name = name_mapping[model_name]
+    elif not model_name.startswith("capi_"):
+        model_name = "capi_" + model_name
+
+    if model_name not in model_name_to_url:
+        raise ValueError(
+            f"Unrecognized CaPI model '{original_model_name}'. "
+            f"Available models are: {list(model_name_to_url.keys())}."
+        )
+
+    # Get model config
+    model_config = MODEL_CONFIGS["vitl14"]
+    patch_size = model_config["patch_size"]
+
+    print(f"Loading CaPI model '{model_name}', with global_pool={global_pool}")
+
+    # Create model
+    model = models.create_vitl14_model()
+
+    # Download weights if needed
+    weight_path = os.path.join(pretrained_dir, model_name_to_weights[model_name])
+
+    if not os.path.isfile(weight_path) and download:
+        print(f"Downloading weights from\n\t{model_name_to_url[model_name]}\n\tto {weight_path}")
+        os.makedirs(pretrained_dir, exist_ok=True)
+        urllib.request.urlretrieve(model_name_to_url[model_name], weight_path)
+
+    if not os.path.isfile(weight_path):
+        raise FileNotFoundError(f"Weight file not found: {weight_path}")
+
+    print(f"=> loading checkpoint '{weight_path}'")
+    checkpoint = torch.load(weight_path, weights_only=True, map_location="cpu")
+
+    # Remove 'backbone.' prefix from state dict keys (CaPI training wrapper adds this)
+    state_dict = {}
+    for key, value in checkpoint.items():
+        if key.startswith("backbone."):
+            state_dict[key[9:]] = value  # Remove 'backbone.' prefix
+        else:
+            state_dict[key] = value
+
+    # Load weights
+    msg = model.load_state_dict(state_dict, strict=False)
+    print(msg)
+
+    if not msg.missing_keys and not msg.unexpected_keys:
+        print("Successfully loaded pretrained model")
+    elif msg.missing_keys:
+        print(f"Warning: missing keys: {msg.missing_keys}")
+    if msg.unexpected_keys:
+        print(f"Warning: unexpected keys: {msg.unexpected_keys}")
+
+    print(f"=> loaded pretrained CaPI model '{model_name}'")
+
+    # Set model to eval mode
+    model.eval()
+
+    # Wrap the model for evaluation
+    model = CAPIEncoderWrapper(model, global_pool=global_pool)
+
+    # Calculate grid size for the image
+    grid_size = (img_size // patch_size, img_size // patch_size)
+
+    # Store metadata on model
+    model.grid_size = grid_size
+
+    config = {
+        "model_name": model_name,
+        "patch_size": patch_size,
+        "cls_tokens": 0,  # CaPI uses registers, not CLS token
+        "reg_tokens": model_config["n_registers"],
+        "use_rope": True,
+        "use_layer_scale": False,
+        "dataset_name": _get_dataset_name(model_name),
+    }
+
+    if device is not None:
+        model = model.to(device)
+
+    logger.info(f"Loaded CaPI model '{model_name}'")
+
+    return model, config
+
+
+def _get_dataset_name(model_name):
+    """Get the pretraining dataset name from model name."""
+    if "in1k" in model_name:
+        return "ImageNet-1k"
+    elif "in22k" in model_name or "i22k" in model_name:
+        return "ImageNet-22k"
+    elif "lvd" in model_name:
+        return "LVD-142M"
+    elif "p205" in model_name:
+        return "Places205"
+    return "Unknown"
