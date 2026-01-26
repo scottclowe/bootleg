@@ -54,21 +54,37 @@ def convert_data2vec2_state_dict(state_dict, embed_dim, is_finetuned=False):
     """
     Convert data2vec 2.0 state dict keys to match timm VisionTransformer format.
 
+    Parameters
+    ----------
+    state_dict : dict
+        Original data2vec 2.0 state dict.
+    embed_dim : int
+        Embedding dimension of the model.
+    is_finetuned : bool, default=False
+        Whether the checkpoint is from a finetuned model.
+
+    Returns
+    -------
+    dict
+        Converted state dict with timm-compatible keys.
+
+    Notes
+    -----
     Data2Vec 2.0 format (pretrained):
-        modality_encoders.IMAGE.extra_tokens [1, 1, D] -> cls_token [1, 1, D]
-        modality_encoders.IMAGE.local_encoder.proj.* -> patch_embed.proj.*
-        modality_encoders.IMAGE.fixed_positional_encoder.positions [1, N, D] -> pos_embed [1, N+1, D]
-        modality_encoders.IMAGE.context_encoder.norm.* -> norm.*
-        blocks.{i}.* -> blocks.{i}.*
-        _ema -> (EMA teacher weights, same structure)
+        - modality_encoders.IMAGE.extra_tokens [1, 1, D] -> cls_token [1, 1, D]
+        - modality_encoders.IMAGE.local_encoder.proj.* -> patch_embed.proj.*
+        - modality_encoders.IMAGE.fixed_positional_encoder.positions [1, N, D] -> pos_embed [1, N+1, D]
+        - modality_encoders.IMAGE.context_encoder.norm.* -> norm.*
+        - blocks.{i}.* -> blocks.{i}.*
+        - _ema -> (EMA teacher weights, same structure)
 
     Data2Vec 2.0 format (finetuned):
-        model.modality_encoders.IMAGE.* -> (same as above, with 'model.' prefix)
-        model.blocks.{i}.* -> blocks.{i}.*
-        fc_norm.* -> (classification norm, ignored)
-        head.* -> (classification head, ignored)
+        - model.modality_encoders.IMAGE.* -> (same as above, with 'model.' prefix)
+        - model.blocks.{i}.* -> blocks.{i}.*
+        - fc_norm.* -> (classification norm, ignored)
+        - head.* -> (classification head, ignored)
 
-    Note: data2vec's pos_embed doesn't include CLS token position, but timm expects it.
+    Data2vec's pos_embed doesn't include CLS token position, but timm expects it.
     We prepend a zero vector for the CLS token position.
     """
     new_state_dict = {}
@@ -124,18 +140,29 @@ def load_pretrained_model(
     """
     Load a pretrained data2vec 2.0 vision model.
 
-    Args:
-        model_name: One of the keys in model_name_to_url, or shorthand like 'vit_base'
-        pretrained_dir: Directory to cache downloaded weights
-        download: Whether to download weights if not present
-        drop_path: Drop path rate for stochastic depth
-        global_pool: Whether to use global average pooling (True) or CLS token (False)
-        img_size: Input image size (for position embedding interpolation)
-        device: Device to load model on
+    Parameters
+    ----------
+    model_name : str
+        One of the keys in model_name_to_url, or shorthand like 'vit_base'.
+    pretrained_dir : str, optional
+        Directory to cache downloaded weights.
+    download : bool, default=True
+        Whether to download weights if not present.
+    drop_path : float, default=0.0
+        Drop path rate for stochastic depth.
+    global_pool : bool, default=False
+        Whether to use global average pooling (True) or CLS token (False).
+    img_size : int, default=224
+        Input image size (for position embedding interpolation).
+    device : torch.device or str, optional
+        Device to load model on.
 
-    Returns:
-        model: VisionTransformer model with loaded weights
-        config: Dict with model configuration info
+    Returns
+    -------
+    model : nn.Module
+        VisionTransformer model with loaded weights.
+    config : dict
+        Model configuration info.
     """
     original_model_name = model_name
 

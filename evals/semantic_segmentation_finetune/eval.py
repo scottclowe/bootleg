@@ -35,7 +35,7 @@ from torch.nn.parallel import DistributedDataParallel
 
 from evals._common import lr_decay
 from evals._common.helper import init_model, load_checkpoint
-from evals._common.mae.api import load_pretrained_model as load_pretrained_mae_model
+from evals._common.third_party import load_pretrained_model as load_third_party_model
 from src.utils.distributed import AllReduce, concat_all_gather, init_distributed
 from src.utils.logging import AverageMeter, CSVLogger
 from src.utils.schedulers import CosineWDSchedule, WarmupCosineSchedule
@@ -180,14 +180,12 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
 
     # -- pretrained encoder
     if third_party_checkpoint is not None:
-        encoder, config = load_pretrained_mae_model(pretrained_checkpoint, img_size=resolution, device=device)
-        pretraining_info = {
-            "config": {
-                "meta": config,
-                "mask": {"patch_size": config["patch_size"]},
-                "data": {"dataset_name": config["dataset_name"]},
-            }
-        }
+        encoder, pretraining_info = load_third_party_model(
+            model_type=third_party_checkpoint,
+            model_name=pretrained_checkpoint,
+            img_size=resolution,
+            device=device,
+        )
         patch_size = encoder.patch_size
         grid_size = encoder.grid_size
     else:

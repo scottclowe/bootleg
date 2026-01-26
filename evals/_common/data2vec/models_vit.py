@@ -11,10 +11,18 @@ import torch.nn as nn
 
 
 class VisionTransformer(timm.models.vision_transformer.VisionTransformer):
-    """Vision Transformer compatible with Data2Vec 2.0 checkpoints.
+    """
+    Vision Transformer compatible with Data2Vec 2.0 checkpoints.
 
-    Data2Vec 2.0 uses a standard ViT architecture but with different state dict key names.
-    This class handles the key mapping when loading checkpoints.
+    Data2Vec 2.0 uses a standard ViT architecture but with different state dict
+    key names. This class handles the key mapping when loading checkpoints.
+
+    Parameters
+    ----------
+    global_pool : bool, default=False
+        Whether to use global average pooling (True) or CLS token (False).
+    **kwargs
+        Additional arguments passed to timm VisionTransformer.
     """
 
     def __init__(self, global_pool=False, **kwargs):

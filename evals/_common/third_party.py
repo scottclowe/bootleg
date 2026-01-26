@@ -1,0 +1,143 @@
+"""
+Unified API for loading third-party pretrained vision models.
+
+Supports:
+- MAE (Masked Autoencoder) models from Meta
+- Data2Vec 2.0 vision models from Meta/fairseq
+"""
+
+import logging
+
+from .data2vec.api import load_pretrained_model as load_data2vec_model
+from .data2vec.api import model_name_to_url as data2vec_models
+from .mae.api import load_pretrained_model as load_mae_model
+from .mae.api import model_name_to_url as mae_models
+
+logger = logging.getLogger(__name__)
+
+# Model type aliases
+MODEL_TYPE_ALIASES = {
+    "mae": "mae",
+    "data2vec": "data2vec",
+    "data2vec2": "data2vec",
+    "d2v": "data2vec",
+    "d2v2": "data2vec",
+}
+
+
+def load_pretrained_model(
+    model_type,
+    model_name,
+    img_size=224,
+    drop_path=0.0,
+    global_pool=False,
+    device=None,
+    download=True,
+):
+    """
+    Load a pretrained third-party vision model.
+
+    Parameters
+    ----------
+    model_type : str
+        Type of model to load. One of: 'mae', 'data2vec', 'data2vec2', 'd2v', 'd2v2'.
+    model_name : str
+        Name of the model variant (e.g., 'vit_base', 'vit_large', 'vit_huge').
+    img_size : int, default=224
+        Input image size (for position embedding interpolation).
+    drop_path : float, default=0.0
+        Drop path rate for stochastic depth.
+    global_pool : bool, default=False
+        Whether to use global average pooling (True) or CLS token (False).
+    device : torch.device or str, optional
+        Device to load model on.
+    download : bool, default=True
+        Whether to download weights if not present.
+
+    Returns
+    -------
+    model : nn.Module
+        Loaded model.
+    pretraining_info : dict
+        Pretraining configuration matching the format returned by init_model().
+        Contains config.meta, config.mask, and config.data.
+
+    Examples
+    --------
+    >>> model, pretraining_info = load_pretrained_model('mae', 'vit_base', img_size=224)
+    >>> model, pretraining_info = load_pretrained_model('data2vec', 'vit_base', img_size=224)
+    """
+    # Normalize model type
+    model_type = model_type.lower()
+    if model_type in MODEL_TYPE_ALIASES:
+        model_type = MODEL_TYPE_ALIASES[model_type]
+    else:
+        raise ValueError(f"Unknown model type: '{model_type}'. " f"Available types: {list(MODEL_TYPE_ALIASES.keys())}")
+
+    logger.info(f"Loading third-party model: type={model_type}, name={model_name}")
+
+    if model_type == "mae":
+        model, config = load_mae_model(
+            model_name=model_name,
+            img_size=img_size,
+            drop_path=drop_path,
+            global_pool=global_pool,
+            device=device,
+            download=download,
+        )
+    elif model_type == "data2vec":
+        model, config = load_data2vec_model(
+            model_name=model_name,
+            img_size=img_size,
+            drop_path=drop_path,
+            global_pool=global_pool,
+            device=device,
+            download=download,
+        )
+    else:
+        raise ValueError(f"Unsupported model type: {model_type}")
+
+    # Add model_type to config
+    config["model_type"] = model_type
+
+    # Build pretraining_info in the same format as init_model returns
+    pretraining_info = {
+        "config": {
+            "meta": config,
+            "mask": {"patch_size": config["patch_size"]},
+            "data": {"dataset_name": config["dataset_name"]},
+        }
+    }
+
+    return model, pretraining_info
+
+
+def get_available_models(model_type=None):
+    """
+    Get list of available models.
+
+    Parameters
+    ----------
+    model_type : str, optional
+        If specified, return models for this type only.
+        If None, return all available models grouped by type.
+
+    Returns
+    -------
+    list or dict
+        If model_type specified: list of model names.
+        If model_type is None: dict mapping type to list of model names.
+    """
+    available_models = {
+        "mae": list(mae_models.keys()),
+        "data2vec": list(data2vec_models.keys()),
+    }
+
+    if model_type is not None:
+        model_type = model_type.lower()
+        if model_type in MODEL_TYPE_ALIASES:
+            model_type = MODEL_TYPE_ALIASES[model_type]
+        if model_type not in available_models:
+            raise ValueError(f"Unknown model type: {model_type}")
+        return available_models[model_type]
+    return available_models
