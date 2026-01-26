@@ -839,7 +839,8 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
     # Auto-derive features_path from folder if not specified in config
     features_path = args_eval.get("features_path", None)
     if features_path is None:
-        features_path = os.path.join(folder, "features.pt")
+        features_fname = "features_nonorm.pt" if remove_final_norm else "features.pt"
+        features_path = os.path.join(folder, features_fname)
     logger.info(f"Features path: {features_path}")
 
     # Check if we can skip model loading (when loading features from disk)
