@@ -5,6 +5,7 @@ filelock
 numpy
 opencv-python
 pyyaml
+scikit-learn
 timm
 torch>=2.0.0
 torchvision

@@ -1,0 +1,48 @@
+# CAPI-style semantic segmentation evaluation on ADE20K - kNN only
+# Uses kNN classifier on frozen patch features (faster than full eval)
+# Methodology from: https://github.com/facebookresearch/capi
+
+eval_name: semantic_segmentation_capi
+
+pretrain:
+  folder: /path/to/pretrained/model/
+  checkpoint: checkpoint.pth.tar
+  checkpoint_key: target_encoder
+  use_sdpa: true
+
+data:
+  dataset_name: ADE20k
+  resolution: 224
+  batch_size: 128
+  num_workers: 8
+  persistent_workers: true
+
+optimization:
+  use_bfloat16: bfloat16
+
+encoder:
+  drop_path_rate: 0.0
+  remove_final_norm: false
+
+# kNN only (faster evaluation)
+classifiers:
+  - knn
+
+# Classifier-specific kwargs
+classifiers_kwargs:
+  knn:
+    num_neighbors: [1, 10]
+    distance: ["cosine"]
+    dtype: float32
+    inference_bs: 2048
+    train_set_chunk_size: 262144
+
+# Feature standardization: StandardScaler or null
+standardization: StandardScaler
+
+# Labels to ignore during evaluation (unlabeled=255 for ADE20K)
+ignore_labels: [255]
+
+logging:
+  tag: semseg_capi_knn
+  use_wandb: false
