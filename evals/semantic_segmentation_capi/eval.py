@@ -237,13 +237,17 @@ class KNNClassifier(Classifier):
         inference_bs: int = 1024,
         train_set_chunk_size: int | None = 262144,
         train_set_subsampling: int = 1,
-        device: str = "cuda",
+        device: str | None = None,
         dtype: str = "float32",
         num_neighbors: Sequence[int] = (1, 3, 10, 30),
         distance: Sequence[str] = ("cosine", "L2"),
     ):
         super().__init__()
+        # Auto-detect device if not specified
+        if device is None:
+            device = "cuda" if torch.cuda.is_available() else "cpu"
         self.device = torch.device(device)
+        logger.info(f"KNNClassifier using device: {self.device}")
         self.dtype = getattr(torch, dtype)
         self.inference_bs = inference_bs
         self.train_set_chunk_size = train_set_chunk_size
