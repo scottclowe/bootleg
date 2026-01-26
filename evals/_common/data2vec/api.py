@@ -136,6 +136,7 @@ def load_pretrained_model(
     global_pool=False,
     img_size=224,
     device=None,
+    checkpoint_key="target_encoder",
 ):
     """
     Load a pretrained data2vec 2.0 vision model.
@@ -231,8 +232,19 @@ def load_pretrained_model(
     print(f"=> loading checkpoint '{weight_path}'")
     checkpoint = torch.load(weight_path, weights_only=False, map_location="cpu")
 
-    # Get state dict
-    state_dict = checkpoint["model"]
+    # Get state dict based on checkpoint_key
+    if checkpoint_key in ("target_encoder", "ema"):
+        # Load EMA teacher weights
+        if "_ema" in checkpoint["model"]:
+            state_dict = checkpoint["model"]["_ema"]
+            print(f"Loading EMA teacher weights (checkpoint_key={checkpoint_key})")
+        else:
+            print("Warning: No _ema weights found, falling back to student weights")
+            state_dict = checkpoint["model"]
+    else:
+        # Load student weights
+        state_dict = checkpoint["model"]
+        print(f"Loading student weights (checkpoint_key={checkpoint_key})")
 
     # Convert state dict keys
     state_dict = convert_data2vec2_state_dict(state_dict, embed_dim=embed_dim, is_finetuned=is_finetuned)

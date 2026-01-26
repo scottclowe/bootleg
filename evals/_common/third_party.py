@@ -42,6 +42,7 @@ def load_pretrained_model(
     global_pool=False,
     device=None,
     download=True,
+    checkpoint_key="target_encoder",
 ):
     """
     Load a pretrained third-party vision model.
@@ -104,6 +105,7 @@ def load_pretrained_model(
             global_pool=global_pool,
             device=device,
             download=download,
+            checkpoint_key=checkpoint_key,
         )
     elif model_type == "capi":
         model, config = load_capi_model(

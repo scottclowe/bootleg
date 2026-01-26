@@ -191,7 +191,11 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
             model_name=pretrained_checkpoint,
             img_size=resolution,
             device=device,
+            checkpoint_key=checkpoint_key,
         )
+        # Apply remove_final_norm (same as init_model does)
+        if remove_final_norm:
+            encoder.norm = torch.nn.Identity()
     else:
         encoder, pretraining_info = init_model(
             crop_size=resolution,
