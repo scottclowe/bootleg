@@ -549,8 +549,37 @@ def extract_features(
     return features.reshape(dataset_len, ih, iw, dim), all_labels.reshape(dataset_len, ih, iw, patch_size**2)
 
 
+def save_features(
+    features: dict[str, Tensor],
+    labels: dict[str, Tensor],
+    features_path: str,
+    train_indices: list[int] | None = None,
+    val_indices: list[int] | None = None,
+) -> None:
+    """Save extracted features to disk."""
+    logger.info(f"Saving features to {features_path}")
+    save_dict = {
+        "features": features,
+        "labels": labels,
+    }
+    if train_indices is not None:
+        save_dict["train_indices"] = train_indices
+    if val_indices is not None:
+        save_dict["val_indices"] = val_indices
+    torch.save(save_dict, features_path)
+    logger.info(f"Features saved to {features_path}")
+
+
+def load_features(features_path: str) -> tuple[dict[str, Tensor], dict[str, Tensor]]:
+    """Load extracted features from disk."""
+    logger.info(f"Loading features from {features_path}")
+    data = torch.load(features_path, map_location="cpu", weights_only=True)
+    logger.info(f"Features loaded from {features_path}")
+    return data["features"], data["labels"]
+
+
 def eval_model(
-    model: nn.Module,
+    model: nn.Module | None,
     train_loader,
     val_loader,
     test_loader,
@@ -561,29 +590,85 @@ def eval_model(
     autocast_dtype: torch.dtype | None = None,
     classifiers_kwargs: dict[str, dict[str, float]] | None = None,
     ignore_labels: Sequence[int] = (0, 255),
+    features_path: str | None = None,
+    extract_features_only: bool = False,
+    train_indices: list[int] | None = None,
+    val_indices: list[int] | None = None,
 ) -> dict[str, float]:
-    """Evaluate model on semantic segmentation using CAPI methodology."""
+    """Evaluate model on semantic segmentation using CAPI methodology.
 
-    logger.info("Extracting features from train set...")
-    features_train, labels_train = extract_features(
-        model, train_loader, device, patch_size=patch_size, amp_dtype=autocast_dtype, gather_on_cpu=True
-    )
-    features_train = features_train.flatten(0, -2)
-    labels_train = labels_train.flatten(0, -2)
+    Parameters
+    ----------
+    model : nn.Module or None
+        Encoder model. Can be None if loading features from disk.
+    features_path : str, optional
+        Path to save/load features. If the file exists and extract_features_only=False,
+        features will be loaded from disk instead of extracted.
+    extract_features_only : bool, default=False
+        If True, extract features, save to features_path, and return early.
+        Useful for splitting GPU feature extraction from CPU classifier fitting.
+    train_indices, val_indices : list[int], optional
+        Indices used for train/val split, saved with features for reproducibility.
+    """
+    features = {}
+    labels = {}
 
-    logger.info("Extracting features from validation set...")
-    features_val, labels_val = extract_features(
-        model, val_loader, device, patch_size=patch_size, amp_dtype=autocast_dtype, gather_on_cpu=True
-    )
-    features_val = features_val.flatten(0, -2)
-    labels_val = labels_val.flatten(0, -2)
+    # Check if we should load features from disk
+    if features_path is not None and os.path.exists(features_path) and not extract_features_only:
+        features, labels = load_features(features_path)
+        features_train = features["train"]
+        labels_train = labels["train"]
+        features_val = features["val"]
+        labels_val = labels["val"]
+        features_test = features["test"]
+        labels_test = labels["test"]
+    else:
+        # Extract features from model
+        if model is None:
+            raise ValueError("Model must be provided for feature extraction")
 
-    logger.info("Extracting features from test set...")
-    features_test, labels_test = extract_features(
-        model, test_loader, device, patch_size=patch_size, amp_dtype=autocast_dtype, gather_on_cpu=True
-    )
-    features_test = features_test.flatten(0, -2)
-    labels_test = labels_test.flatten(0, -2)
+        logger.info("Extracting features from train set...")
+        features_train, labels_train = extract_features(
+            model, train_loader, device, patch_size=patch_size, amp_dtype=autocast_dtype, gather_on_cpu=True
+        )
+        features_train = features_train.flatten(0, -2)
+        labels_train = labels_train.flatten(0, -2)
+
+        logger.info("Extracting features from validation set...")
+        features_val, labels_val = extract_features(
+            model, val_loader, device, patch_size=patch_size, amp_dtype=autocast_dtype, gather_on_cpu=True
+        )
+        features_val = features_val.flatten(0, -2)
+        labels_val = labels_val.flatten(0, -2)
+
+        logger.info("Extracting features from test set...")
+        features_test, labels_test = extract_features(
+            model, test_loader, device, patch_size=patch_size, amp_dtype=autocast_dtype, gather_on_cpu=True
+        )
+        features_test = features_test.flatten(0, -2)
+        labels_test = labels_test.flatten(0, -2)
+
+        # Save features if path provided
+        if features_path is not None:
+            rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
+            if rank == 0:
+                features = {"train": features_train, "val": features_val, "test": features_test}
+                labels = {"train": labels_train, "val": labels_val, "test": labels_test}
+                save_features(features, labels, features_path, train_indices, val_indices)
+
+            if torch.distributed.is_initialized():
+                torch.distributed.barrier()
+
+        # Free up model memory
+        if model is not None:
+            model.cpu()
+        gc.collect()
+        torch.cuda.empty_cache()
+
+        # Exit early if only extracting features
+        if extract_features_only:
+            logger.info("Feature extraction complete. Exiting.")
+            return {}
 
     # Standardize features
     if standardization is not None:
@@ -594,11 +679,6 @@ def eval_model(
         features_train = torch.tensor(preproc.transform(features_train.numpy()))
         features_val = torch.tensor(preproc.transform(features_val.numpy()))
         features_test = torch.tensor(preproc.transform(features_test.numpy()))
-
-    # Free up model memory
-    model.cpu()
-    gc.collect()
-    torch.cuda.empty_cache()
 
     results_dict = {}
 
@@ -711,6 +791,9 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
     standardization = args_eval.get("standardization", "StandardScaler")
     ignore_labels = args_eval.get("ignore_labels", [IGNORE_CLASS_INDEX])
 
+    # -- FEATURE CACHING
+    extract_features_only = args_eval.get("extract_features_only", False)
+
     # -- ENCODER OVERWRITE ARGS
     encoder_args = args_eval.get("encoder", {})
     drop_path_rate = encoder_args.get("drop_path_rate", 0.0)
@@ -744,8 +827,31 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
         logger.setLevel(logging.ERROR)
         use_wandb = False
 
-    # Initialize model
-    if third_party_checkpoint is not None:
+    # -- output folder and features path (computed early for skip_model_loading check)
+    folder = os.path.join(pretrain_folder, "semantic_segmentation_capi/")
+    if eval_tag is not None:
+        folder = os.path.join(folder, eval_tag)
+
+    # Auto-derive features_path from folder if not specified in config
+    features_path = args_eval.get("features_path", None)
+    if features_path is None:
+        features_path = os.path.join(folder, "features.pt")
+    logger.info(f"Features path: {features_path}")
+
+    # Check if we can skip model loading (when loading features from disk)
+    skip_model_loading = os.path.exists(features_path) and not extract_features_only
+
+    # Initialize model (skip if loading features from disk)
+    encoder = None
+    pretraining_info = {"config": {"meta": {}}}
+    if skip_model_loading:
+        logger.info(f"Skipping model loading - will load features from {features_path}")
+        # We still need patch_size for label reshaping if not provided
+        if patch_size is None:
+            # Try to infer from features file or use default
+            logger.warning("patch_size not provided and model not loaded. Using default patch_size=16.")
+            patch_size = 16
+    elif third_party_checkpoint is not None:
         encoder, pretraining_info = load_third_party_model(
             model_type=third_party_checkpoint,
             model_name=pretrained_checkpoint,
@@ -775,100 +881,108 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
         )
         encoder.grid_size = grid_size
 
-    encoder.eval()
-    for p in encoder.parameters():
-        p.requires_grad = False
+    if encoder is not None:
+        encoder.eval()
+        for p in encoder.parameters():
+            p.requires_grad = False
 
-    if model_name is None:
+    if model_name is None and pretraining_info["config"]["meta"].get("model_name"):
         model_name = pretraining_info["config"]["meta"]["model_name"]
     if pretraining_info["config"] is not None:
         if "epoch" in pretraining_info:
             args_eval["pretrain"]["epoch"] = pretraining_info["epoch"]
 
-    # -- init data-loaders
-    # For CAPI methodology, we use the validation set for hyperparameter tuning
-    # and test on the validation set (ADE20K doesn't have a separate test set)
-    # We split the training set for train/val
+    # -- init data-loaders (skip if loading features from disk)
+    train_loader = None
+    val_loader = None
+    test_loader = None
+    train_indices = None
+    val_indices = None
 
-    # Get full training set
-    train_loader_full = get_ADE(
-        is_train=True,
-        img_size=resolution,
-        batch_size=batch_size,
-        num_workers=num_workers,
-        persistent_workers=persistent_workers,
-        world_size=world_size,
-        rank=rank,
-        augmentation_args={"scale_limit": (1.0, 1.0), "hflip_prob": 0.0},  # No augmentation for feature extraction
-    )
+    if not skip_model_loading:
+        # For CAPI methodology, we use the validation set for hyperparameter tuning
+        # and test on the validation set (ADE20K doesn't have a separate test set)
+        # We split the training set for train/val
 
-    # Split training data: 90% train, 10% val (for hparam search)
-    n_train = len(train_loader_full.dataset)
-    n_val = n_train // 10
-    n_train = n_train - n_val
+        # Get full training set
+        train_loader_full = get_ADE(
+            is_train=True,
+            img_size=resolution,
+            batch_size=batch_size,
+            num_workers=num_workers,
+            persistent_workers=persistent_workers,
+            world_size=world_size,
+            rank=rank,
+            augmentation_args={"scale_limit": (1.0, 1.0), "hflip_prob": 0.0},  # No augmentation for feature extraction
+        )
 
-    # Create subset datasets
-    indices = torch.randperm(len(train_loader_full.dataset))
-    if torch.distributed.is_initialized():
-        # Broadcast indices from rank 0 to ensure consistent split
-        indices = indices.cuda()
-        torch.distributed.broadcast(indices, 0)
-        indices = indices.cpu()
-    train_indices = indices[:n_train].tolist()
-    val_indices = indices[n_train:].tolist()
+        # Split training data: 90% train, 10% val (for hparam search)
+        n_train = len(train_loader_full.dataset)
+        n_val = n_train // 10
+        n_train = n_train - n_val
 
-    train_subset = torch.utils.data.Subset(train_loader_full.dataset, train_indices)
-    val_subset = torch.utils.data.Subset(train_loader_full.dataset, val_indices)
+        # Create subset datasets
+        indices = torch.randperm(len(train_loader_full.dataset))
+        if torch.distributed.is_initialized():
+            # Broadcast indices from rank 0 to ensure consistent split
+            indices = indices.cuda()
+            torch.distributed.broadcast(indices, 0)
+            indices = indices.cpu()
+        train_indices = indices[:n_train].tolist()
+        val_indices = indices[n_train:].tolist()
 
-    train_sampler = torch.utils.data.distributed.DistributedSampler(
-        train_subset, num_replicas=world_size, rank=rank, shuffle=False
-    )
-    val_sampler = torch.utils.data.distributed.DistributedSampler(
-        val_subset, num_replicas=world_size, rank=rank, shuffle=False
-    )
+        train_subset = torch.utils.data.Subset(train_loader_full.dataset, train_indices)
+        val_subset = torch.utils.data.Subset(train_loader_full.dataset, val_indices)
 
-    # Handle persistent_workers when num_workers=0
-    use_persistent_workers = persistent_workers and num_workers > 0
+        train_sampler = torch.utils.data.distributed.DistributedSampler(
+            train_subset, num_replicas=world_size, rank=rank, shuffle=False
+        )
+        val_sampler = torch.utils.data.distributed.DistributedSampler(
+            val_subset, num_replicas=world_size, rank=rank, shuffle=False
+        )
 
-    train_loader = torch.utils.data.DataLoader(
-        train_subset,
-        sampler=train_sampler,
-        batch_size=batch_size,
-        num_workers=num_workers,
-        persistent_workers=use_persistent_workers,
-        pin_memory=True,
-        drop_last=False,
-    )
-    val_loader = torch.utils.data.DataLoader(
-        val_subset,
-        sampler=val_sampler,
-        batch_size=batch_size,
-        num_workers=num_workers,
-        persistent_workers=use_persistent_workers,
-        pin_memory=True,
-        drop_last=False,
-    )
+        # Handle persistent_workers when num_workers=0
+        use_persistent_workers = persistent_workers and num_workers > 0
 
-    # Test set is the ADE20K validation split
-    test_loader = get_ADE(
-        is_train=False,
-        img_size=resolution,
-        batch_size=batch_size,
-        num_workers=num_workers,
-        persistent_workers=persistent_workers,
-        world_size=world_size,
-        rank=rank,
-    )
+        train_loader = torch.utils.data.DataLoader(
+            train_subset,
+            sampler=train_sampler,
+            batch_size=batch_size,
+            num_workers=num_workers,
+            persistent_workers=use_persistent_workers,
+            pin_memory=True,
+            drop_last=False,
+        )
+        val_loader = torch.utils.data.DataLoader(
+            val_subset,
+            sampler=val_sampler,
+            batch_size=batch_size,
+            num_workers=num_workers,
+            persistent_workers=use_persistent_workers,
+            pin_memory=True,
+            drop_last=False,
+        )
 
-    logger.info(
-        f"Train samples: {len(train_subset)}, Val samples: {len(val_subset)}, Test samples: {len(test_loader.dataset)}"
-    )
+        # Test set is the ADE20K validation split
+        test_loader = get_ADE(
+            is_train=False,
+            img_size=resolution,
+            batch_size=batch_size,
+            num_workers=num_workers,
+            persistent_workers=persistent_workers,
+            world_size=world_size,
+            rank=rank,
+        )
 
-    # -- log/checkpointing paths
-    folder = os.path.join(pretrain_folder, "semantic_segmentation_capi/")
-    if eval_tag is not None:
-        folder = os.path.join(folder, eval_tag)
-    if not os.path.exists(folder):
+        logger.info(
+            f"Train samples: {len(train_subset)}, Val samples: {len(val_subset)}, "
+            f"Test samples: {len(test_loader.dataset)}"
+        )
+    else:
+        logger.info("Skipping data loader creation - loading features from disk")
+
+    # -- create output folder (folder and features_path computed earlier)
+    if rank == 0 and not os.path.exists(folder):
         os.makedirs(folder, exist_ok=True)
 
     # -- wandb logging
@@ -908,6 +1022,10 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
         autocast_dtype=amp_dtype,
         classifiers_kwargs=classifiers_kwargs,
         ignore_labels=ignore_labels,
+        features_path=features_path,
+        extract_features_only=extract_features_only,
+        train_indices=train_indices,
+        val_indices=val_indices,
     )
     elapsed = time.time() - start_time
     logger.info(f"Total evaluation time: {elapsed:.2f}s")

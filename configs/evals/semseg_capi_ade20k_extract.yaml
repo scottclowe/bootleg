@@ -1,0 +1,37 @@
+# CAPI-style semantic segmentation - Phase 1: Feature Extraction (GPU)
+# Extracts features and saves to disk, then exits.
+# Run phase 2 (semseg_capi_ade20k_classify.yaml) after this completes.
+#
+# Features are saved to: {pretrain_folder}/semantic_segmentation_capi/{tag}/features.pt
+
+eval_name: semantic_segmentation_capi
+
+pretrain:
+  folder: /path/to/pretrained/model/
+  checkpoint: checkpoint.pth.tar
+  checkpoint_key: target_encoder
+  use_sdpa: true
+
+data:
+  dataset_name: ADE20k
+  resolution: 224
+  batch_size: 128
+  num_workers: 8
+  persistent_workers: true
+
+optimization:
+  use_bfloat16: bfloat16
+
+encoder:
+  drop_path_rate: 0.0
+  remove_final_norm: false
+
+# Feature extraction mode - extract and save features, then exit
+extract_features_only: true
+
+# Classifiers not run in extraction phase
+classifiers: []
+
+logging:
+  tag: semseg_capi
+  use_wandb: false
