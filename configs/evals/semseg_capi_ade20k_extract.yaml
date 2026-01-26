@@ -16,7 +16,7 @@ data:
   dataset_name: ADE20k
   resolution: 224
   batch_size: 128
-  num_workers: 8
+  num_workers: 16
   persistent_workers: true
 
 optimization:
@@ -24,7 +24,7 @@ optimization:
 
 encoder:
   drop_path_rate: 0.0
-  remove_final_norm: false
+  remove_final_norm: true
 
 # Feature extraction mode - extract and save features, then exit
 extract_features_only: true

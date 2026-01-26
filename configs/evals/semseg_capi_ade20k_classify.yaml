@@ -17,7 +17,7 @@ data:
   dataset_name: ADE20k
   resolution: 224
   batch_size: 128
-  num_workers: 8
+  num_workers: 16
 
 # Classification mode - load features from disk (no GPU needed)
 extract_features_only: false
@@ -46,4 +46,4 @@ ignore_labels: [255]
 
 logging:
   tag: semseg_capi
-  use_wandb: false
+  use_wandb: true
