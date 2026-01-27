@@ -129,10 +129,10 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
     classifiers_kwargs = args_eval["classifiers"] = args_eval.get("classifiers", args_opt.get("multihead_kwargs"))
 
     # -- ENCODER OVERWRITE ARGS
-    drop_path_rate = args_eval["encoder"]["drop_path_rate"] = args_eval.get("encoder", {}).get("drop_path_rate", 0.0)
-    remove_final_norm = args_eval["encoder"]["remove_final_norm"] = args_eval.get("encoder", {}).get(
-        "remove_final_norm", False
-    )
+    # Ensure encoder section exists (use defaults if not specified in config)
+    args_eval.setdefault("encoder", {})
+    drop_path_rate = args_eval["encoder"]["drop_path_rate"] = args_eval["encoder"].get("drop_path_rate", 0.0)
+    remove_final_norm = args_eval["encoder"]["remove_final_norm"] = args_eval["encoder"].get("remove_final_norm", False)
 
     # seed each GPU worker with the same seed, so we generate the same initial parameters (reseeded later)
     global_seed = args_eval.get("seed", 0)
