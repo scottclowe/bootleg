@@ -40,6 +40,7 @@ from torch.nn.parallel import DistributedDataParallel
 
 from src.datasets.image_dataset import make_image_dataloader
 from src.helper import init_model, init_opt, load_checkpoint
+from src.masks.inverseblock import MaskCollator as InverseBlockMaskCollator
 from src.masks.multiblock import MaskCollator as MBMaskCollator
 from src.masks.random import MaskCollator as RandomMaskCollator
 from src.masks.utils import apply_masks
@@ -97,6 +98,11 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
     )
     multitarget_standardization = args["meta"]["multitarget_standardization"] = args["meta"].get(
         "multitarget_standardization", True
+    )
+    use_predictor = args["meta"]["use_predictor"] = args["meta"].get("use_predictor", True)
+    target_combine_method = args["meta"]["target_combine_method"] = args["meta"].get("target_combine_method", "concat")
+    target_combine_standardization = args["meta"]["target_combine_standardization"] = args["meta"].get(
+        "target_combine_standardization", "noop"
     )
     if not torch.cuda.is_available():
         device = torch.device("cpu")
@@ -162,6 +168,18 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
         )  # method for truncating masks
         decorrelate_rng = args["mask"]["decorrelate_rng"] = args["mask"].get("decorrelate_rng", False)
         conditional_hw = args["mask"]["conditional_hw"] = args["mask"].get("conditional_hw", False)
+    elif mask_strategy == "inverseblock":
+        # Data2Vec 2.0 style inverse block masking
+        # Seeds are expanded into blocks; blocks become visible, rest is masked
+        # num_seeds >= 1: exact number of seed points
+        # num_seeds 0 < n < 1: fraction of patches as seeds
+        # num_seeds = 1 gives a single contiguous block (like inverseblock)
+        inverseblock_num_seeds = args["mask"]["num_seeds"] = args["mask"].get("num_seeds", 0.2)
+        block_size = args["mask"]["block_size"] = args["mask"].get("block_size", 3)
+        mask_ratio = args["mask"]["mask_ratio"] = args["mask"].get("mask_ratio", None)
+        aspect_ratio = args["mask"]["aspect_ratio"] = args["mask"].get("aspect_ratio", None)
+        num_enc_masks = 1
+        num_pred_masks = 1
     else:
         mask_ratio = args["mask"]["mask_out_ratio"]  # ratio of patches to mask out in random masking
         num_enc_masks = 1
@@ -234,6 +252,7 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
         target_names = [target_names]
     else:
         pass
+
     args["meta"]["targets"] = target_names
     num_target_groups = len(target_names)
     u_target_names = sorted({name for sublist in target_names for name in sublist})
@@ -325,6 +344,7 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
         reg_tokens=reg_tokens,
         pred_reg_tokens=pred_reg_tokens,
         target_names=target_names,
+        target_combine_method=target_combine_method,
         num_global_targets=num_global_targets,
         zero_init_mask_tokens=zero_init_mask_tokens,
         use_rope=use_rope,
@@ -333,6 +353,7 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
         use_layer_scale=use_layer_scale,
         use_layer_scale_pred=use_layer_scale_pred,
         layer_scale_init_values=layer_scale_init_values,
+        use_predictor=use_predictor,
     )
     target_encoder = copy.deepcopy(encoder)
     if zero_init_teacher:
@@ -388,6 +409,18 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
             input_size=crop_size,
             patch_size=patch_size,
             ratio=mask_ratio,
+            world_size=world_size,
+            rank=seed_offset,
+            seed=global_seed,
+        )
+    elif mask_strategy == "inverseblock":
+        mask_collator = InverseBlockMaskCollator(
+            input_size=crop_size,
+            patch_size=patch_size,
+            num_seeds=inverseblock_num_seeds,
+            block_size=block_size,
+            mask_ratio=mask_ratio,
+            aspect_ratio=aspect_ratio,
             world_size=world_size,
             rank=seed_offset,
             seed=global_seed,
@@ -487,7 +520,10 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
     # We don't need to use DDP wrapper for the target_encoder because we don't take
     # gradients for it.
     encoder_ddp = DistributedDataParallel(encoder, static_graph=True, device_ids=[device], output_device=device)
-    predictor_ddp = DistributedDataParallel(predictor, static_graph=True, device_ids=[device], output_device=device)
+    if predictor is not None:
+        predictor_ddp = DistributedDataParallel(predictor, static_graph=True, device_ids=[device], output_device=device)
+    else:
+        predictor_ddp = None
 
     # -- make wandb logger
     if use_wandb:
@@ -535,7 +571,7 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
     def save_checkpoint(epoch):
         save_dict = {
             "encoder": encoder.state_dict(),
-            "predictor": predictor.state_dict(),
+            "predictor": predictor.state_dict() if predictor is not None else None,
             "target_encoder": target_encoder.state_dict(),
             "opt": optimizer.state_dict(),
             "scaler": None if scaler is None else scaler.state_dict(),
@@ -551,6 +587,23 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
             if epoch % checkpoint_freq == 0:
                 torch.save(save_dict, save_path.format(epoch=f"{epoch}"))
 
+    def _apply_standardization(tensors, method, eps=1e-05):
+        """Apply standardization to a list of tensors."""
+        if method == "layer_norm":
+            return [F.layer_norm(h, (h.size(-1),), eps=eps) for h in tensors]
+        elif method == "instance_norm":
+            # Instance norm: normalize each sample's features independently
+            # Shape: (batch, tokens, features) -> transpose to (batch, features, tokens)
+            return [F.instance_norm(h.transpose(-1, -2)).transpose(-1, -2) for h in tensors]
+        elif method == "vector_norm":
+            return [F.normalize(h, dim=-1, eps=eps) for h in tensors]
+        elif method == "vector_norm_scale_sqrt":
+            return [F.normalize(h, dim=-1, eps=eps) * (h.size(-1) ** 0.5) for h in tensors]
+        elif method == "noop":
+            return tensors
+        else:
+            raise ValueError(f"Unknown standardization method: {method}")
+
     @torch.no_grad()
     def prepare_targets(
         hs,
@@ -560,6 +613,8 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
         num_global_targets=num_global_targets,
         target_standardization=target_standardization,
         multitarget_standardization=multitarget_standardization,
+        target_combine_method=target_combine_method,
+        target_combine_standardization=target_combine_standardization,
         eps=1e-05,
     ):
         # Apply masks to each target (need to cut out global targets first)
@@ -579,46 +634,48 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
                 if num_global_targets != 0:
                     hs_group[k] = torch.cat([hs_global[k], hs_group[k]], dim=-2)
             hs_groups.append(hs_group)
+
         if multitarget_standardization:
-            # Merge features together and standardize jointly
-            # -- Concat all target features first
-            hs_groups = [
-                torch.cat([hs_group[k] for k in target_names[(i * num_target_groups) // num_pred_masks]], dim=-1)
-                for i, hs_group in enumerate(hs_groups)
-            ]
-            # -- Standardize targets simultaneously
-            if target_standardization == "layer_norm":
-                # Normalize over feature-dim
-                hs_groups = [F.layer_norm(h, (h.size(-1),), eps=eps) for h in hs_groups]
-            elif target_standardization == "vector_norm":
-                hs_groups = [F.normalize(h, dim=-1, eps=eps) for h in hs_groups]
-            elif target_standardization == "vector_norm_scale_sqrt":
-                hs_groups = [F.normalize(h, dim=-1, eps=eps) * (h.size(-1) ** 0.5) for h in hs_groups]
-            elif target_standardization == "noop":
-                pass
-            else:
-                raise ValueError(f"Unknown target standardization: {target_standardization}")
+            # Combine features first, then standardize jointly
+            # -- Concat or average all target features first
+            if target_combine_method == "average":
+                hs_groups = [
+                    torch.stack(
+                        [hs_group[k] for k in target_names[(i * num_target_groups) // num_pred_masks]], dim=0
+                    ).mean(dim=0)
+                    for i, hs_group in enumerate(hs_groups)
+                ]
+            else:  # concat (default)
+                hs_groups = [
+                    torch.cat([hs_group[k] for k in target_names[(i * num_target_groups) // num_pred_masks]], dim=-1)
+                    for i, hs_group in enumerate(hs_groups)
+                ]
+            # -- Standardize combined targets
+            hs_groups = _apply_standardization(hs_groups, target_standardization, eps)
+
         else:
-            # Standardize each target individually, then merge features
+            # Standardize each target individually, then combine features
             # -- Standardize each target
             for hs_group in hs_groups:
                 for k in hs_group:
-                    # normalize over feature-dim
-                    if target_standardization == "layer_norm":
-                        hs_group[k] = F.layer_norm(hs_group[k], (hs_group[k].size(-1),), eps=eps)
-                    elif target_standardization == "vector_norm":
-                        hs_group[k] = F.normalize(hs_group[k], dim=-1, eps=eps)
-                    elif target_standardization == "vector_norm_scale_sqrt":
-                        hs_group[k] = F.normalize(hs_group[k], dim=-1, eps=eps) * (hs_group[k].size(-1) ** 0.5)
-                    elif target_standardization == "noop":
-                        pass
-                    else:
-                        raise ValueError(f"Unknown target standardization: {target_standardization}")
-            # -- Concat standardized target features
-            hs_groups = [
-                torch.cat([hs_group[k] for k in target_names[(i * num_target_groups) // num_pred_masks]], dim=-1)
-                for i, hs_group in enumerate(hs_groups)
-            ]
+                    [hs_group[k]] = _apply_standardization([hs_group[k]], target_standardization, eps)
+            # -- Concat or average standardized target features
+            if target_combine_method == "average":
+                hs_groups = [
+                    torch.stack(
+                        [hs_group[k] for k in target_names[(i * num_target_groups) // num_pred_masks]], dim=0
+                    ).mean(dim=0)
+                    for i, hs_group in enumerate(hs_groups)
+                ]
+            else:  # concat (default)
+                hs_groups = [
+                    torch.cat([hs_group[k] for k in target_names[(i * num_target_groups) // num_pred_masks]], dim=-1)
+                    for i, hs_group in enumerate(hs_groups)
+                ]
+
+        # Apply standardization after combining targets
+        hs_groups = _apply_standardization(hs_groups, target_combine_standardization, eps)
+
         # Merge targets for each prediction mask
         if stack_pred_masks:
             h = torch.stack(hs_groups, dim=0)
@@ -728,7 +785,8 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
         # Use training mode for trainable modules; use eval mode for target_encoder
         target_encoder.eval()
         encoder_ddp.train()
-        predictor_ddp.train()
+        if predictor_ddp is not None:
+            predictor_ddp.train()
 
         # Initialize batch timer
         t_end_batch = time.time()
@@ -797,10 +855,17 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
                         logger.info(f"encoder output shape.......: {len(context)} x {list(context.values())[-1].shape}")
                 if log_timings:
                     event_end_enc_fwd.record()
-                # -- Step 1.4. Forward pass of predictor
-                pred = predictor_ddp(context, masks_enc, masks_pred)
-                if itr == 0:
-                    logger.info(f"predictor output shape.....: {pred.shape}")
+                # -- Step 1.4. Forward pass of predictor (or direct matching if no predictor)
+                if predictor_ddp is not None:
+                    pred = predictor_ddp(context, masks_enc, masks_pred)
+                    if itr == 0:
+                        logger.info(f"predictor output shape.....: {pred.shape}")
+                else:
+                    # Data2Vec 2.0 style: direct matching without predictor
+                    # Use encoder output at context positions for prediction
+                    pred = context
+                    if itr == 0:
+                        logger.info(f"direct matching mode, encoder output used as pred: {pred.shape}")
                 if log_timings:
                     event_end_pred_fwd.record()
 

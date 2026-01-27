@@ -1,0 +1,90 @@
+# Data2Vec 2.0 configuration for ViT-Base on ImageNet-1k
+# Based on official fairseq config: examples/data2vec/config/v2/base_images_only_task.yaml
+# https://github.com/facebookresearch/fairseq/blob/main/examples/data2vec/config/v2/base_images_only_task.yaml
+#
+# Key differences from I-JEPA:
+#   - Multi-layer target averaging (top 10 layers)
+#   - Scheduled EMA (0.9998 -> 0.99999)
+#   - Instance norm per layer, layer norm after averaging
+#   - Higher mask ratio (80% vs ~75%)
+#   - Different optimizer betas [0.9, 0.95]
+
+data:
+  batch_size: 2048
+  color_jitter_strength: 0.0
+  crop_scale:
+  - 0.3
+  - 1.0
+  crop_size: 224
+  image_folder: imagenet/
+  num_workers: 10
+  pin_mem: true
+  root_path: ~/datasets/
+  use_color_distortion: false
+  use_gaussian_blur: false
+  use_horizontal_flip: false
+
+logging:
+  folder: checkpoints/in1k_vitb16_data2vec2_ep200/
+  write_tag: data2vec2
+  use_wandb: true
+
+mask:
+  # Data2Vec 2.0 uses block masking with 80% mask ratio
+  # (mask_prob: 0.8, mask_length: 3, inverse_mask: true in fairseq)
+  # Seeds are expanded to 3x3 blocks; blocks become visible, rest is masked
+  strategy: inverseblock
+  num_seeds: 0.2       # 20% of patches as seed points
+  block_size: 3        # 3x3 block expansion
+  mask_ratio:          # Force exactly 80% masked
+  - 0.8
+  - 0.8
+  patch_size: 16
+
+meta:
+  copy_data: false
+  load_checkpoint: false
+  model_name: vit_base
+  read_checkpoint: null
+  use_bfloat16: true
+  use_sdpa: true
+  reg_tokens: 0
+  pred_reg_tokens: 0
+  # Target layers: average top 10 layers (blocks 2-11 of 12 total, 0-indexed)
+  targets:
+  - block2.out
+  - block3.out
+  - block4.out
+  - block5.out
+  - block6.out
+  - block7.out
+  - block8.out
+  - block9.out
+  - block10.out
+  - block11.out
+  target_combine_method: average
+  multitarget_standardization: false
+  target_standardization: instance_norm
+  target_combine_standardization: layer_norm
+  # Predictor settings
+  use_predictor: true
+  pred_depth: 6
+  pred_emb_dim: 384
+
+optimization:
+  # EMA annealed from 0.9998 to 0.99999 over 100k steps (~160 epochs at batch 2048)
+  ema: [0.9998, 0.99999]
+  debias_ema: false
+  epochs: 200
+  loss: mse_loss
+  # Learning rate with 20 epoch warmup
+  lr: 0.001
+  start_lr: 0.0
+  final_lr: 0.0
+  warmup: 20
+  ipe_scale: 1.0
+  # Weight decay
+  weight_decay: 0.05
+  final_weight_decay: 0.05
+  # Optimizer betas (Data2Vec 2.0 uses [0.9, 0.95] vs default [0.9, 0.999])
+  optimizer_betas: [0.9, 0.95]

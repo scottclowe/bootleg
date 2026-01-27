@@ -50,10 +50,11 @@ def load_checkpoint(
         logger.info(f"loaded pretrained encoder from epoch {epoch} with msg: {msg}")
 
         # -- loading predictor
-        pretrained_dict = checkpoint["predictor"]
-        pretrained_dict = {k.replace("module.", ""): v for k, v in pretrained_dict.items()}
-        msg = predictor.load_state_dict(pretrained_dict)
-        logger.info(f"loaded pretrained encoder from epoch {epoch} with msg: {msg}")
+        if predictor is not None:
+            pretrained_dict = checkpoint["predictor"]
+            pretrained_dict = {k.replace("module.", ""): v for k, v in pretrained_dict.items()}
+            msg = predictor.load_state_dict(pretrained_dict)
+            logger.info(f"loaded pretrained predictor from epoch {epoch} with msg: {msg}")
 
         # -- loading target_encoder
         if target_encoder is not None:
@@ -150,6 +151,7 @@ def init_model(
     reg_tokens=0,
     pred_reg_tokens=None,
     target_names=None,
+    target_combine_method="concat",
     num_global_targets=0,
     zero_init_mask_tokens=False,
     use_rope=False,
@@ -158,6 +160,7 @@ def init_model(
     use_layer_scale=False,
     use_layer_scale_pred=None,
     layer_scale_init_values=1e-5,
+    use_predictor=True,
 ):
     if pred_reg_tokens is None:
         pred_reg_tokens = reg_tokens
@@ -178,6 +181,7 @@ def init_model(
 
     if target_names is None:
         target_dim = encoder.embed_dim
+        num_target_groups = 1
     else:
         if isinstance(target_names[0], str):
             target_names = [target_names]
@@ -185,46 +189,60 @@ def init_model(
         input_dim = (patch_size**2) * 3
         target_dim_per_group = []
         for tn_i in target_names:
-            target_dim = 0
-            for k in tn_i:
-                if "image" in k:
-                    target_dim += input_dim
-                else:
-                    target_dim += encoder.embed_dim
+            if target_combine_method == "average":
+                # When averaging, all targets must have same dim, output is single embed_dim
+                has_image = any("image" in k for k in tn_i)
+                if has_image:
+                    raise NotImplementedError("Cannot average targets that include image patches")
+                target_dim = encoder.embed_dim
+            elif target_combine_method == "concat":
+                # When concatenating, sum up all target dimensions
+                target_dim = 0
+                for k in tn_i:
+                    if "image" in k:
+                        target_dim += input_dim
+                    else:
+                        target_dim += encoder.embed_dim
+            else:
+                raise ValueError(f"Unknown target_combine_method: {target_combine_method}")
             target_dim_per_group.append(target_dim)
         target_dim = max(target_dim_per_group)
         if any(td != target_dim for td in target_dim_per_group):
             raise NotImplementedError("Target groups that have different dimensions are not yet supported.")
 
-    pred_name = "vit_predictor_cross_attention" if pred_cross_attention else "vit_predictor"
-    predictor_kwargs = {}
-    if pred_cross_attention:
-        predictor_kwargs["self_attn"] = pred_self_attn
-        if not pred_weight_fm:
-            predictor_kwargs["weight_fm"] = pred_weight_fm
-        else:
-            predictor_kwargs["weight_fm"] = len(encoder.blocks)
-            if pred_weight_fm_use_tok:
-                predictor_kwargs["weight_fm"] += 1
-    predictor = vit.__dict__[pred_name](
-        grid_size=encoder.grid_size,
-        embed_dim=encoder.embed_dim,
-        predictor_embed_dim=pred_emb_dim,
-        depth=pred_depth,
-        num_heads=pred_attn_heads or encoder.num_heads,
-        zero_init_mask_tokens=zero_init_mask_tokens,
-        prefix_tokens=cls_tokens,
-        reg_tokens=pred_reg_tokens,
-        num_global_targets=num_global_targets,
-        target_dim=target_dim,
-        num_target_groups=num_target_groups,
-        use_rope=use_rope,
-        learnable_pos_emb=learnable_pos_emb,
-        use_sdpa=use_sdpa,
-        use_layer_scale=use_layer_scale_pred,
-        layer_scale_init_values=layer_scale_init_values,
-        **predictor_kwargs,
-    )
+    if use_predictor:
+        pred_name = "vit_predictor_cross_attention" if pred_cross_attention else "vit_predictor"
+        predictor_kwargs = {}
+        if pred_cross_attention:
+            predictor_kwargs["self_attn"] = pred_self_attn
+            if not pred_weight_fm:
+                predictor_kwargs["weight_fm"] = pred_weight_fm
+            else:
+                predictor_kwargs["weight_fm"] = len(encoder.blocks)
+                if pred_weight_fm_use_tok:
+                    predictor_kwargs["weight_fm"] += 1
+        predictor = vit.__dict__[pred_name](
+            grid_size=encoder.grid_size,
+            embed_dim=encoder.embed_dim,
+            predictor_embed_dim=pred_emb_dim,
+            depth=pred_depth,
+            num_heads=pred_attn_heads or encoder.num_heads,
+            zero_init_mask_tokens=zero_init_mask_tokens,
+            prefix_tokens=cls_tokens,
+            reg_tokens=pred_reg_tokens,
+            num_global_targets=num_global_targets,
+            target_dim=target_dim,
+            num_target_groups=num_target_groups,
+            use_rope=use_rope,
+            learnable_pos_emb=learnable_pos_emb,
+            use_sdpa=use_sdpa,
+            use_layer_scale=use_layer_scale_pred,
+            layer_scale_init_values=layer_scale_init_values,
+            **predictor_kwargs,
+        )
+    else:
+        # Data2Vec 2.0 mode: no predictor, direct matching
+        predictor = None
 
     def init_weights(m):
         if isinstance(m, torch.nn.Linear):
@@ -238,11 +256,13 @@ def init_model(
     for m in encoder.modules():
         init_weights(m)
 
-    for m in predictor.modules():
-        init_weights(m)
+    if predictor is not None:
+        for m in predictor.modules():
+            init_weights(m)
 
     encoder.to(device)
-    predictor.to(device)
+    if predictor is not None:
+        predictor.to(device)
     logger.info(encoder)
     return encoder, predictor
 
@@ -288,26 +308,33 @@ def init_opt(
         },
         {
             "params": (
-                p
-                for n, p in predictor.named_parameters()
-                if ("bias" not in n) and ("token" not in n) and (len(p.shape) != 1)
-            )
-        },
-        {
-            "params": (
                 p for n, p in encoder.named_parameters() if ("bias" in n) or ("token" in n) or (len(p.shape) == 1)
             ),
             "WD_exclude": True,
             "weight_decay": 0,
         },
-        {
-            "params": (
-                p for n, p in predictor.named_parameters() if ("bias" in n) or ("token" in n) or (len(p.shape) == 1)
-            ),
-            "WD_exclude": True,
-            "weight_decay": 0,
-        },
     ]
+    if predictor is not None:
+        param_groups.extend(
+            [
+                {
+                    "params": (
+                        p
+                        for n, p in predictor.named_parameters()
+                        if ("bias" not in n) and ("token" not in n) and (len(p.shape) != 1)
+                    )
+                },
+                {
+                    "params": (
+                        p
+                        for n, p in predictor.named_parameters()
+                        if ("bias" in n) or ("token" in n) or (len(p.shape) == 1)
+                    ),
+                    "WD_exclude": True,
+                    "weight_decay": 0,
+                },
+            ]
+        )
 
     if opt_name != "AdamW":
         raise ValueError(f"Unsupported optimizer: {opt_name}")
