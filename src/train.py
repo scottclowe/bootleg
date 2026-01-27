@@ -705,6 +705,9 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
         z_components = []
         for group_target_names, zg in zip(target_names, z):
             n_hidden_targets = len(group_target_names)
+            # When targets are averaged, they become a single combined target
+            if target_combine_method == "average":
+                n_hidden_targets = 1
             if group_target_names[0].startswith("image"):
                 n_hidden_targets -= 1
                 z_component_img = zg[:input_dim].mean(dim=-1, keepdim=True)
@@ -979,8 +982,12 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
             time_teacher_ema_meter.update(etime_teacher_ema)
             if loss_components is not None:
                 for group_target_names, group_losses in zip(target_names, loss_components):
-                    for k, v in zip(group_target_names, group_losses):
-                        loss_component_meters[k].update(v)
+                    if target_combine_method == "average":
+                        # All targets averaged into one - assign to first target name
+                        loss_component_meters[group_target_names[0]].update(group_losses[0])
+                    else:
+                        for k, v in zip(group_target_names, group_losses):
+                            loss_component_meters[k].update(v)
 
             # -- Logging
             if log_this_step or (loss is not None and (np.isnan(loss) or np.isinf(loss))):
