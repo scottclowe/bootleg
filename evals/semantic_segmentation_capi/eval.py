@@ -69,8 +69,8 @@ def mIoU(y_true, y_pred, ignore_labels: Sequence[int]):
 
 
 metrics_dict = {
-    "mIoU": mIoU,
-    "acc": accuracy,
+    "iou": mIoU,
+    "top1": accuracy,
 }
 
 
@@ -145,7 +145,7 @@ class Classifier:
         labels_train: Tensor,
         features_val: Tensor,
         labels_val: Tensor,
-        metric_name: str = "mIoU",
+        metric_name: str = "iou",
     ) -> dict[str, float]:
         hparam_names, grids = zip(*self.hparam_grids.items(), strict=False)
         hparam_grid = list(itertools.product(*grids))
@@ -701,7 +701,7 @@ def eval_model(
             labels_val,
         )
         for k, v in hparam_metrics.items():
-            results_dict[f"hparam_fitting.{classifier_name}.{k}"] = v
+            results_dict[f"SemSeg/{classifier_name}/val/{k}"] = v
 
         rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
         if rank == 0:
@@ -714,7 +714,7 @@ def eval_model(
             logger.info(f"Predictions shape: {preds.shape}")
 
             for metric_name, metric in metrics_dict.items():
-                result_name = f"{classifier_name}_{metric_name}"
+                result_name = f"SemSeg/{classifier_name}/test/{metric_name}"
                 results_dict[result_name] = float(metric(labels_test, preds, ignore_labels))
                 logger.info(f"{result_name}: {results_dict[result_name]:.4f}")
 
@@ -834,7 +834,7 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
     # -- output folders and features path (computed early for skip_model_loading check)
     # Features are stored at the base level (shared across eval configs)
     # Results are stored in tag-specific subfolders
-    base_folder = os.path.join(pretrain_folder, "semantic_segmentation_capi/")
+    base_folder = os.path.join(pretrain_folder, "semantic_segmentation/")
     folder = os.path.join(base_folder, eval_tag) if eval_tag is not None else base_folder
 
     # Auto-derive features_path from base_folder (not tag-specific folder)
@@ -1005,7 +1005,7 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
         wandb_run_id = os.environ.get("SLURM_JOB_ID", None)
         if wandb_run_id is not None and os.environ.get("SLURM_CLUSTER_NAME", "") != "":
             wandb_run_id = os.environ["SLURM_CLUSTER_NAME"] + "." + wandb_run_id
-        tags = ["eval", "semantic_segmentation", "semantic_segmentation_capi", "knn", "logreg", eval_tag]
+        tags = ["eval", "semantic_segmentation", "knn", "logreg", eval_tag]
 
         wandb_args = {
             "project": "bootleg",
@@ -1013,7 +1013,7 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
             "id": wandb_run_id,
             "config": args_eval,
             "dir": folder,
-            "job_type": "semseg_capi",
+            "job_type": "semseg",
             "tags": tags,
             "resume": "never",
         }

@@ -1,8 +1,8 @@
-# CAPI-style semantic segmentation - Phase 1: Feature Extraction (GPU)
+# Semantic segmentation - Phase 1: Feature Extraction (GPU)
 # Extracts features and saves to disk, then exits.
-# Run phase 2 (semseg_capi_ade20k_classify.yaml) after this completes.
+# Run phase 2 (semseg_ade20k_classify.yaml) after this completes.
 #
-# Features are saved to: {pretrain_folder}/semantic_segmentation_capi/{tag}/features.pt
+# Features are saved to: {pretrain_folder}/semantic_segmentation/features.pt
 
 eval_name: semantic_segmentation_capi
 
@@ -33,5 +33,5 @@ extract_features_only: true
 classifiers: []
 
 logging:
-  tag: semseg_capi
+  tag: semseg_extract
   use_wandb: false

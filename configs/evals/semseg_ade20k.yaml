@@ -1,6 +1,6 @@
-# CAPI-style semantic segmentation evaluation on ADE20K
+# Semantic segmentation evaluation on ADE20K
 # Uses kNN and logistic regression classifiers on frozen patch features
-# Methodology from: https://github.com/facebookresearch/capi
+# Methodology based on: https://github.com/facebookresearch/capi
 
 eval_name: semantic_segmentation_capi
 
@@ -53,12 +53,12 @@ standardization: StandardScaler
 ignore_labels: [255]
 
 # Optional: Two-phase workflow for better cluster utilization
-# Features are auto-saved/loaded from: {pretrain_folder}/semantic_segmentation_capi/{tag}/features.pt
+# Features are auto-saved/loaded from: {pretrain_folder}/semantic_segmentation/features.pt
 # Phase 1 (GPU): Set extract_features_only: true to extract and save features, then exit
 # Phase 2 (CPU): Run with extract_features_only: false (default) - loads features if they exist
-# See semseg_capi_ade20k_extract.yaml and semseg_capi_ade20k_classify.yaml for examples
+# See semseg_ade20k_extract.yaml and semseg_ade20k_classify.yaml for examples
 # extract_features_only: false
 
 logging:
-  tag: semseg_capi
+  tag: semseg
   use_wandb: false

@@ -1,6 +1,6 @@
-# CAPI-style semantic segmentation evaluation on ADE20K - kNN only
+# Semantic segmentation evaluation on ADE20K - kNN only
 # Uses kNN classifier on frozen patch features (faster than full eval)
-# Methodology from: https://github.com/facebookresearch/capi
+# Methodology based on: https://github.com/facebookresearch/capi
 
 eval_name: semantic_segmentation_capi
 
@@ -44,5 +44,5 @@ standardization: StandardScaler
 ignore_labels: [255]
 
 logging:
-  tag: semseg_capi_knn
+  tag: semseg_knn
   use_wandb: true

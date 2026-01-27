@@ -1,8 +1,8 @@
-# CAPI-style semantic segmentation - Phase 2: Classification (CPU)
+# Semantic segmentation - Phase 2: Classification (CPU)
 # Loads pre-extracted features and fits classifiers.
-# Run after phase 1 (semseg_capi_ade20k_extract.yaml) completes.
+# Run after phase 1 (semseg_ade20k_extract.yaml) completes.
 #
-# Features are loaded from: {pretrain_folder}/semantic_segmentation_capi/{tag}/features.pt
+# Features are loaded from: {pretrain_folder}/semantic_segmentation/features.pt
 # This job can run on CPU-only nodes (no GPU required).
 
 eval_name: semantic_segmentation_capi
@@ -45,5 +45,5 @@ standardization: StandardScaler
 ignore_labels: [255]
 
 logging:
-  tag: semseg_capi
+  tag: semseg
   use_wandb: true

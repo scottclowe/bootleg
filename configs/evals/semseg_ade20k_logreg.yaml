@@ -1,6 +1,6 @@
-# CAPI-style semantic segmentation evaluation on ADE20K - Logistic Regression only
+# Semantic segmentation evaluation on ADE20K - Logistic Regression only
 # Uses logistic regression classifier on frozen patch features
-# Methodology from: https://github.com/facebookresearch/capi
+# Methodology based on: https://github.com/facebookresearch/capi
 
 eval_name: semantic_segmentation_capi
 
@@ -47,5 +47,5 @@ standardization: StandardScaler
 ignore_labels: [255]
 
 logging:
-  tag: semseg_capi_logreg
+  tag: semseg_logreg
   use_wandb: true
