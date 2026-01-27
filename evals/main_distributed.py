@@ -136,6 +136,7 @@ class Trainer:
             True,
             timeout=self.timeout,
             pretrained_checkpoint=self.pretrained_checkpoint,
+            third_party_checkpoint=self.third_party_checkpoint,
         )
         return submitit.helpers.DelayedSubmission(
             fb_trainer,
