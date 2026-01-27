@@ -132,8 +132,12 @@ def concat_all_gather(tensor, dim=0, **kwargs):
         The contents of ``tensor`` from every distributed process, gathered
         together. None of the entries support a gradient.
     """
-    world_size = torch.distributed.get_world_size()
+    if not (dist.is_available() and dist.is_initialized()):
+        return tensor
+    world_size = dist.get_world_size()
+    if world_size == 1:
+        return tensor
     tensors_gather = [torch.zeros_like(tensor) for _ in range(world_size)]
-    torch.distributed.all_gather(tensors_gather, tensor, **kwargs)
+    dist.all_gather(tensors_gather, tensor, **kwargs)
     output = torch.cat(tensors_gather, dim=dim)
     return output
