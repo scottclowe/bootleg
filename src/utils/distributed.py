@@ -14,7 +14,7 @@ import torch.distributed as dist
 logger = getLogger()
 
 
-def init_distributed(port=None, rank_and_world_size=(None, None), device_id=None):
+def init_distributed(port=None, rank_and_world_size=(None, None)):
 
     if port is not None:
         pass
@@ -44,12 +44,7 @@ def init_distributed(port=None, rank_and_world_size=(None, None), device_id=None
 
     try:
         os.environ["MASTER_PORT"] = str(port)
-        # Determine device_id for NCCL if not specified
-        if device_id is None and torch.cuda.is_available():
-            # Use local rank (SLURM_LOCALID) if available, otherwise default to 0
-            local_rank = int(os.environ.get("SLURM_LOCALID", 0))
-            device_id = torch.device("cuda", local_rank)
-        torch.distributed.init_process_group(backend="nccl", world_size=world_size, rank=rank, device_id=device_id)
+        torch.distributed.init_process_group(backend="nccl", world_size=world_size, rank=rank)
     except Exception as e:
         world_size, rank = 1, 0
         logger.info(f"distributed training not available {e}")
