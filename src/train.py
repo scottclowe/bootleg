@@ -40,6 +40,7 @@ from torch.nn.parallel import DistributedDataParallel
 
 from src.datasets.image_dataset import make_image_dataloader
 from src.helper import init_model, init_opt, load_checkpoint
+from src.masks.colornoise import MaskCollator as ColorNoiseMaskCollator
 from src.masks.inverseblock import MaskCollator as InverseBlockMaskCollator
 from src.masks.multiblock import MaskCollator as MBMaskCollator
 from src.masks.random import MaskCollator as RandomMaskCollator
@@ -184,6 +185,10 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
         mask_ratio = args["mask"]["mask_out_ratio"]  # ratio of patches to mask out in random masking
         num_enc_masks = 1
         num_pred_masks = 1
+        if mask_strategy == "colornoise":
+            # ColorMAE-style colored noise masking
+            noise_color = args["mask"]["noise_color"] = args["mask"].get("noise_color", "green")
+            noise_data_path = args["mask"]["noise_data_path"] = args["mask"].get("noise_data_path", None)
     # --
 
     # -- OPTIMIZATION
@@ -421,6 +426,17 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
             block_size=block_size,
             mask_ratio=mask_ratio,
             aspect_ratio=aspect_ratio,
+            world_size=world_size,
+            rank=seed_offset,
+            seed=global_seed,
+        )
+    elif mask_strategy == "colornoise":
+        mask_collator = ColorNoiseMaskCollator(
+            color=noise_color,
+            ratio=mask_ratio,
+            input_size=crop_size,
+            patch_size=patch_size,
+            noise_data_path=noise_data_path,
             world_size=world_size,
             rank=seed_offset,
             seed=global_seed,
