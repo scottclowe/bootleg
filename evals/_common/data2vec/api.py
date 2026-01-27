@@ -52,7 +52,7 @@ DEFAULT_CACHE = os.path.join(DATA2VEC_SOURCE_DIR, ".cache")
 
 def convert_data2vec2_state_dict(state_dict, embed_dim, is_finetuned=False):
     """
-    Convert data2vec 2.0 state dict keys to match timm VisionTransformer format.
+    Convert data2vec 2.0 state dict keys to match our VisionTransformer format.
 
     Parameters
     ----------
@@ -66,7 +66,7 @@ def convert_data2vec2_state_dict(state_dict, embed_dim, is_finetuned=False):
     Returns
     -------
     dict
-        Converted state dict with timm-compatible keys.
+        Converted state dict with compatible keys.
 
     Notes
     -----
@@ -75,7 +75,10 @@ def convert_data2vec2_state_dict(state_dict, embed_dim, is_finetuned=False):
         - modality_encoders.IMAGE.local_encoder.proj.* -> patch_embed.proj.*
         - modality_encoders.IMAGE.fixed_positional_encoder.positions [1, N, D] -> pos_embed [1, N+1, D]
         - modality_encoders.IMAGE.context_encoder.norm.* -> norm.*
-        - blocks.{i}.* -> blocks.{i}.*
+        - blocks.{i}.attn.{q,k,v}_proj.* -> blocks.{i}.attn.qkv.* (combined)
+        - blocks.{i}.attn.out_proj.* -> blocks.{i}.attn.proj.*
+        - blocks.{i}.mlp.* -> blocks.{i}.mlp.*
+        - blocks.{i}.norm*.* -> blocks.{i}.norm*.*
         - _ema -> (EMA teacher weights, same structure)
 
     Data2Vec 2.0 format (finetuned):
@@ -84,10 +87,17 @@ def convert_data2vec2_state_dict(state_dict, embed_dim, is_finetuned=False):
         - fc_norm.* -> (classification norm, ignored)
         - head.* -> (classification head, ignored)
 
-    Data2vec's pos_embed doesn't include CLS token position, but timm expects it.
+    Data2vec's pos_embed doesn't include CLS token position, but we expect it.
     We prepend a zero vector for the CLS token position.
+
+    Fairseq uses separate q_proj, k_proj, v_proj while we use combined qkv.
+    We concatenate them: qkv = cat([q, k, v], dim=0).
     """
     new_state_dict = {}
+
+    # First pass: collect all keys and handle non-attention keys
+    # We need to buffer q/k/v projections to combine them
+    qkv_buffers = {}  # {block_idx: {'q': ..., 'k': ..., 'v': ...}}
 
     for key, value in state_dict.items():
         new_key = None
@@ -109,7 +119,7 @@ def convert_data2vec2_state_dict(state_dict, embed_dim, is_finetuned=False):
             elif suffix.startswith("local_encoder.proj."):
                 new_key = "patch_embed.proj." + suffix[len("local_encoder.proj.") :]
             elif suffix == "fixed_positional_encoder.positions":
-                # Data2vec pos_embed is [1, num_patches, D], timm expects [1, num_patches+1, D]
+                # Data2vec pos_embed is [1, num_patches, D], we expect [1, num_patches+1, D]
                 # Prepend zeros for CLS token position
                 cls_pos = torch.zeros(1, 1, embed_dim, dtype=value.dtype)
                 value = torch.cat([cls_pos, value], dim=1)
@@ -118,12 +128,64 @@ def convert_data2vec2_state_dict(state_dict, embed_dim, is_finetuned=False):
                 new_key = "norm." + suffix[len("context_encoder.norm.") :]
             # Skip other modality encoder keys (decoder, etc.)
 
-        # Map transformer blocks (already in correct format)
+        # Map transformer blocks - need special handling for attention
         elif key.startswith("blocks."):
-            new_key = key
+            # Parse block index and rest of key
+            parts = key.split(".", 2)  # ['blocks', '{i}', 'rest...']
+            if len(parts) < 3:
+                new_key = key
+            else:
+                block_idx = parts[1]
+                rest = parts[2]
+
+                # Handle attention projections - need to combine q/k/v
+                if rest.startswith("attn.q_proj."):
+                    suffix = rest[len("attn.q_proj.") :]
+                    if block_idx not in qkv_buffers:
+                        qkv_buffers[block_idx] = {}
+                    if suffix not in qkv_buffers[block_idx]:
+                        qkv_buffers[block_idx][suffix] = {}
+                    qkv_buffers[block_idx][suffix]["q"] = value
+                    # Don't set new_key - will handle after collecting all q/k/v
+
+                elif rest.startswith("attn.k_proj."):
+                    suffix = rest[len("attn.k_proj.") :]
+                    if block_idx not in qkv_buffers:
+                        qkv_buffers[block_idx] = {}
+                    if suffix not in qkv_buffers[block_idx]:
+                        qkv_buffers[block_idx][suffix] = {}
+                    qkv_buffers[block_idx][suffix]["k"] = value
+
+                elif rest.startswith("attn.v_proj."):
+                    suffix = rest[len("attn.v_proj.") :]
+                    if block_idx not in qkv_buffers:
+                        qkv_buffers[block_idx] = {}
+                    if suffix not in qkv_buffers[block_idx]:
+                        qkv_buffers[block_idx][suffix] = {}
+                    qkv_buffers[block_idx][suffix]["v"] = value
+
+                elif rest.startswith("attn.out_proj."):
+                    # Rename out_proj to proj
+                    suffix = rest[len("attn.out_proj.") :]
+                    new_key = f"blocks.{block_idx}.attn.proj.{suffix}"
+
+                else:
+                    # Other block keys pass through unchanged (norm1, norm2, mlp)
+                    new_key = key
 
         if new_key is not None:
             new_state_dict[new_key] = value
+
+    # Second pass: combine q/k/v projections into qkv
+    for block_idx, suffixes in qkv_buffers.items():
+        for suffix, qkv_dict in suffixes.items():
+            if "q" in qkv_dict and "k" in qkv_dict and "v" in qkv_dict:
+                # Concatenate q, k, v along dim 0 to create combined qkv
+                qkv_combined = torch.cat([qkv_dict["q"], qkv_dict["k"], qkv_dict["v"]], dim=0)
+                new_key = f"blocks.{block_idx}.attn.qkv.{suffix}"
+                new_state_dict[new_key] = qkv_combined
+            else:
+                print(f"Warning: incomplete q/k/v for block {block_idx}, suffix {suffix}: {list(qkv_dict.keys())}")
 
     return new_state_dict
 
