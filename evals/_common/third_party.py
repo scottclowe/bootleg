@@ -33,6 +33,47 @@ MODEL_TYPE_ALIASES = {
     "dino2": "dinov2",
 }
 
+# Prefixes used to auto-detect model type from checkpoint name
+MODEL_TYPE_PREFIXES = {
+    "mae": ["mae_", "imagenet-mae-cross-"],
+    "data2vec": ["data2vec2_", "data2vec_"],
+    "capi": ["capi_"],
+    "dinov2": ["dinov2_"],
+}
+
+
+def infer_model_type(model_name: str) -> str | None:
+    """
+    Infer the model type from a checkpoint/model name based on its prefix.
+
+    Parameters
+    ----------
+    model_name : str
+        The name of the model checkpoint.
+
+    Returns
+    -------
+    str or None
+        The inferred model type, or None if no match found.
+
+    Examples
+    --------
+    >>> infer_model_type("mae_pretrain_vit_base")
+    'mae'
+    >>> infer_model_type("dinov2_vitl14_reg")
+    'dinov2'
+    >>> infer_model_type("capi_vitl14_in1k")
+    'capi'
+    >>> infer_model_type("data2vec2_vit_large")
+    'data2vec'
+    """
+    model_name_lower = model_name.lower()
+    for model_type, prefixes in MODEL_TYPE_PREFIXES.items():
+        for prefix in prefixes:
+            if model_name_lower.startswith(prefix):
+                return model_type
+    return None
+
 
 def load_pretrained_model(
     model_type,

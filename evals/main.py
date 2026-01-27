@@ -23,9 +23,14 @@ parser = argparse.ArgumentParser()
 parser.add_argument("--fname", type=str, help="name of config file to load", default="configs.yaml")
 parser.add_argument("--devices", type=str, nargs="+", default=["cuda:0"], help="which devices to use on local machine")
 parser.add_argument("--pretrained-checkpoint", type=str, help="path to pretrained checkpoint")
+parser.add_argument(
+    "--third-party-checkpoint",
+    type=str,
+    help="load a third-party checkpoint (e.g., 'dinov2', 'mae', 'capi', 'data2vec', or 'True' to auto-infer from name)",
+)
 
 
-def process_main(rank, fname, world_size, devices, pretrained_checkpoint=None):
+def process_main(rank, fname, world_size, devices, pretrained_checkpoint=None, third_party_checkpoint=None):
     import os
 
     os.environ["CUDA_VISIBLE_DEVICES"] = str(devices[rank].split(":")[-1])
@@ -57,7 +62,12 @@ def process_main(rank, fname, world_size, devices, pretrained_checkpoint=None):
     logger.info(f"Running... (rank: {rank}/{world_size})")
 
     # Launch the eval with loaded config
-    eval_main(params["eval_name"], args_eval=params, pretrained_checkpoint=pretrained_checkpoint)
+    eval_main(
+        params["eval_name"],
+        args_eval=params,
+        pretrained_checkpoint=pretrained_checkpoint,
+        third_party_checkpoint=third_party_checkpoint,
+    )
 
 
 if __name__ == "__main__":
@@ -66,5 +76,6 @@ if __name__ == "__main__":
     mp.set_start_method("spawn")
     for rank in range(num_gpus):
         mp.Process(
-            target=process_main, args=(rank, args.fname, num_gpus, args.devices, args.pretrained_checkpoint)
+            target=process_main,
+            args=(rank, args.fname, num_gpus, args.devices, args.pretrained_checkpoint, args.third_party_checkpoint),
         ).start()
