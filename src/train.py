@@ -651,16 +651,19 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
                     hs_group[k] = torch.cat([hs_global[k], hs_group[k]], dim=-2)
             hs_groups.append(hs_group)
 
+        # Store individual targets before combining (for per-target loss computation when averaging)
+        hs_individual_groups = None
+
         if multitarget_standardization:
             # Combine features first, then standardize jointly
             # -- Concat or average all target features first
             if target_combine_method == "average":
-                hs_groups = [
-                    torch.stack(
-                        [hs_group[k] for k in target_names[(i * num_target_groups) // num_pred_masks]], dim=0
-                    ).mean(dim=0)
+                # Store individual targets before averaging (after standardization will be applied)
+                hs_individual_groups = [
+                    torch.stack([hs_group[k] for k in target_names[(i * num_target_groups) // num_pred_masks]], dim=0)
                     for i, hs_group in enumerate(hs_groups)
                 ]
+                hs_groups = [h.mean(dim=0) for h in hs_individual_groups]
             else:  # concat (default)
                 hs_groups = [
                     torch.cat([hs_group[k] for k in target_names[(i * num_target_groups) // num_pred_masks]], dim=-1)
@@ -668,6 +671,12 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
                 ]
             # -- Standardize combined targets
             hs_groups = _apply_standardization(hs_groups, target_standardization, eps)
+            # Also standardize individual targets if we have them
+            if hs_individual_groups is not None:
+                hs_individual_groups = [
+                    _apply_standardization(list(h), target_standardization, eps) for h in hs_individual_groups
+                ]
+                hs_individual_groups = [torch.stack(h, dim=0) for h in hs_individual_groups]
 
         else:
             # Standardize each target individually, then combine features
@@ -677,12 +686,12 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
                     [hs_group[k]] = _apply_standardization([hs_group[k]], target_standardization, eps)
             # -- Concat or average standardized target features
             if target_combine_method == "average":
-                hs_groups = [
-                    torch.stack(
-                        [hs_group[k] for k in target_names[(i * num_target_groups) // num_pred_masks]], dim=0
-                    ).mean(dim=0)
+                # Store individual targets before averaging
+                hs_individual_groups = [
+                    torch.stack([hs_group[k] for k in target_names[(i * num_target_groups) // num_pred_masks]], dim=0)
                     for i, hs_group in enumerate(hs_groups)
                 ]
+                hs_groups = [h.mean(dim=0) for h in hs_individual_groups]
             else:  # concat (default)
                 hs_groups = [
                     torch.cat([hs_group[k] for k in target_names[(i * num_target_groups) // num_pred_masks]], dim=-1)
@@ -699,7 +708,10 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
             h = torch.cat(hs_groups, dim=0)
         # Repeat targets for each encoder mask
         h = repeat_interleave_batch(h, len(h), repeat=len(masks_enc))
-        return h
+
+        # Also return individual targets (before averaging) for per-target loss computation
+        hs_individual = hs_individual_groups if target_combine_method == "average" else None
+        return h, hs_individual
 
     def split_into_target_components(z):
         z_components = []
@@ -722,7 +734,63 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
         z_components = torch.stack(z_components, dim=0)
         return z_components
 
-    def generalized_loss_fn(z, h, loss_name, compute_components=True):
+    def compute_per_target_losses(z, h_individual, loss_name):
+        """
+        Compute loss between prediction z and each individual target.
+        Used when target_combine_method == "average" to show per-target breakdown.
+
+        Args:
+            z: prediction tensor, shape depends on stack_pred_masks
+            h_individual: list of tensors, each with shape (n_targets, ...) for each pred mask group
+            loss_name: name of the loss function to use
+
+        Returns:
+            loss_components: tensor of shape (num_target_groups, n_targets_per_group)
+        """
+
+        def l1_plus_l2_loss(x, y):
+            return 0.5 * (F.l1_loss(x, y) + F.mse_loss(x, y))
+
+        # Get the appropriate loss function
+        if loss_name == "mse_loss_no_forward" or loss_name == "mse_loss":
+            loss_func = F.mse_loss
+        elif loss_name == "l1_loss":
+            loss_func = F.l1_loss
+        elif loss_name == "l1+l2":
+            loss_func = l1_plus_l2_loss
+        elif hasattr(F, loss_name):
+            loss_func = getattr(F, loss_name)
+        else:
+            loss_func = F.mse_loss
+
+        loss_components = []
+        # Reshape z to separate pred mask groups
+        if not stack_pred_masks:
+            z_groups = z.unflatten(0, (num_target_groups, num_pred_masks // num_target_groups, -1))
+        else:
+            z_groups = z.unflatten(0, (num_target_groups, num_pred_masks // num_target_groups))
+
+        for z_group, h_ind in zip(z_groups, h_individual):
+            # z_group: (num_pred_masks_per_group, batch, tokens, features) or similar
+            # h_ind: (n_targets, batch, tokens, features) - individual targets before averaging
+            n_targets = h_ind.shape[0]
+            group_losses = []
+            for i_target in range(n_targets):
+                # Get this individual target
+                h_target = h_ind[i_target]  # (batch, tokens, features)
+                # Compute mean loss across all pred masks in this group
+                target_loss = 0.0
+                for z_pred in z_group:
+                    target_loss = target_loss + loss_func(z_pred, h_target)
+                target_loss = target_loss / len(z_group)
+                group_losses.append(target_loss)
+            loss_components.append(torch.stack(group_losses))
+
+        # Stack across target groups
+        loss_components = torch.stack(loss_components, dim=0)
+        return loss_components
+
+    def generalized_loss_fn(z, h, loss_name, compute_components=True, h_individual=None):
         reduction = "none" if compute_components else "mean"
         dummy_loss = None
         if loss_name == "mse_loss_no_forward":
@@ -751,7 +819,11 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
             loss = loss.mean(dim=tuple(range(1, loss.ndim - 1)))
             # Compute mean of each loss component for logging
             with torch.no_grad():
-                loss_components = split_into_target_components(loss.detach().clone())
+                if target_combine_method == "average" and h_individual is not None:
+                    # Compute per-target losses: MSE between prediction and each individual target
+                    loss_components = compute_per_target_losses(z, h_individual, loss_name)
+                else:
+                    loss_components = split_into_target_components(loss.detach().clone())
             if dist.is_initialized() and world_size > 1:
                 loss_components /= world_size
                 async_handles.append(dist.reduce(loss_components, dst=0, async_op=True))
@@ -858,9 +930,13 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
                     if log_timings:
                         event_end_target_fwd.record()
                     # -- Step 1.2. Prepare targets
-                    targets = prepare_targets(hs, masks_enc, masks_pred)
+                    targets, targets_individual = prepare_targets(hs, masks_enc, masks_pred)
                     if itr == 0:
                         logger.info(f"target encoder reshaped....: {targets.shape}")
+                        if targets_individual is not None:
+                            n_ind = len(targets_individual)
+                            ind_shape = targets_individual[0].shape
+                            logger.info(f"individual targets.........: {n_ind} x {ind_shape}")
                     if log_timings:
                         event_end_target_prep.record()
 
@@ -890,7 +966,7 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
 
                 # -- Step 1.5. Loss calculation
                 dummy_loss, loss, loss_components, error_bounds = loss_fn(
-                    pred, targets, compute_components=decompose_loss
+                    pred, targets, compute_components=decompose_loss, h_individual=targets_individual
                 )
                 if log_timings:
                     event_end_loss.record()
@@ -982,12 +1058,8 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
             time_teacher_ema_meter.update(etime_teacher_ema)
             if loss_components is not None:
                 for group_target_names, group_losses in zip(target_names, loss_components):
-                    if target_combine_method == "average":
-                        # All targets averaged into one - assign to first target name
-                        loss_component_meters[group_target_names[0]].update(group_losses[0])
-                    else:
-                        for k, v in zip(group_target_names, group_losses):
-                            loss_component_meters[k].update(v)
+                    for k, v in zip(group_target_names, group_losses):
+                        loss_component_meters[k].update(v)
 
             # -- Logging
             if log_this_step or (loss is not None and (np.isnan(loss) or np.isinf(loss))):
