@@ -831,16 +831,17 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
         logger.setLevel(logging.ERROR)
         use_wandb = False
 
-    # -- output folder and features path (computed early for skip_model_loading check)
-    folder = os.path.join(pretrain_folder, "semantic_segmentation_capi/")
-    if eval_tag is not None:
-        folder = os.path.join(folder, eval_tag)
+    # -- output folders and features path (computed early for skip_model_loading check)
+    # Features are stored at the base level (shared across eval configs)
+    # Results are stored in tag-specific subfolders
+    base_folder = os.path.join(pretrain_folder, "semantic_segmentation_capi/")
+    folder = os.path.join(base_folder, eval_tag) if eval_tag is not None else base_folder
 
-    # Auto-derive features_path from folder if not specified in config
+    # Auto-derive features_path from base_folder (not tag-specific folder)
     features_path = args_eval.get("features_path", None)
     if features_path is None:
         features_fname = "features_nonorm.pt" if remove_final_norm else "features.pt"
-        features_path = os.path.join(folder, features_fname)
+        features_path = os.path.join(base_folder, features_fname)
     logger.info(f"Features path: {features_path}")
 
     # Check if we can skip model loading (when loading features from disk)
@@ -990,8 +991,9 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
     else:
         logger.info("Skipping data loader creation - loading features from disk")
 
-    # -- create output folder (folder and features_path computed earlier)
-    if rank == 0 and not os.path.exists(folder):
+    # -- create output folders (base_folder for features, folder for results)
+    if rank == 0:
+        os.makedirs(base_folder, exist_ok=True)
         os.makedirs(folder, exist_ok=True)
 
     # -- wandb logging
