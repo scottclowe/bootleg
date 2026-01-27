@@ -251,7 +251,9 @@ class MaskCollator:
 
         # Sort by noise value (descending - keep highest values)
         # Add small random noise to break ties
-        noise_with_tiebreaker = noise_flat + torch.rand_like(noise_flat, generator=generator) * 1e-6
+        noise_with_tiebreaker = noise_flat + 1e-6 * torch.rand(
+            noise_flat.size(), dtype=noise_flat.dtype, device=noise_flat.device, generator=generator
+        )
         ids_sorted = torch.argsort(noise_with_tiebreaker, descending=True)
 
         # Split into keep (encoder) and mask (predictor) sets
