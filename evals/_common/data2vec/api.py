@@ -126,6 +126,49 @@ def convert_data2vec2_state_dict(state_dict, embed_dim, is_finetuned=False):
                 new_key = "pos_embed"
             elif suffix.startswith("context_encoder.norm."):
                 new_key = "norm." + suffix[len("context_encoder.norm.") :]
+            elif suffix.startswith("context_encoder.blocks."):
+                # Handle blocks inside context_encoder
+                # Strip "context_encoder." prefix to get "blocks.{i}.rest"
+                block_key = suffix[len("context_encoder.") :]
+                # Now process as if it were a top-level blocks.* key
+                parts = block_key.split(".", 2)  # ['blocks', '{i}', 'rest...']
+                if len(parts) >= 3:
+                    block_idx = parts[1]
+                    rest = parts[2]
+
+                    # Handle attention projections - need to combine q/k/v
+                    if rest.startswith("attn.q_proj."):
+                        param_suffix = rest[len("attn.q_proj.") :]
+                        if block_idx not in qkv_buffers:
+                            qkv_buffers[block_idx] = {}
+                        if param_suffix not in qkv_buffers[block_idx]:
+                            qkv_buffers[block_idx][param_suffix] = {}
+                        qkv_buffers[block_idx][param_suffix]["q"] = value
+
+                    elif rest.startswith("attn.k_proj."):
+                        param_suffix = rest[len("attn.k_proj.") :]
+                        if block_idx not in qkv_buffers:
+                            qkv_buffers[block_idx] = {}
+                        if param_suffix not in qkv_buffers[block_idx]:
+                            qkv_buffers[block_idx][param_suffix] = {}
+                        qkv_buffers[block_idx][param_suffix]["k"] = value
+
+                    elif rest.startswith("attn.v_proj."):
+                        param_suffix = rest[len("attn.v_proj.") :]
+                        if block_idx not in qkv_buffers:
+                            qkv_buffers[block_idx] = {}
+                        if param_suffix not in qkv_buffers[block_idx]:
+                            qkv_buffers[block_idx][param_suffix] = {}
+                        qkv_buffers[block_idx][param_suffix]["v"] = value
+
+                    elif rest.startswith("attn.out_proj."):
+                        # Rename out_proj to proj
+                        param_suffix = rest[len("attn.out_proj.") :]
+                        new_key = f"blocks.{block_idx}.attn.proj.{param_suffix}"
+
+                    else:
+                        # Other block keys (norm1, norm2, mlp) - pass through
+                        new_key = block_key
             # Skip other modality encoder keys (decoder, etc.)
 
         # Map transformer blocks - need special handling for attention
