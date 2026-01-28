@@ -171,14 +171,11 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
         conditional_hw = args["mask"]["conditional_hw"] = args["mask"].get("conditional_hw", False)
     elif mask_strategy == "inverseblock":
         # Data2Vec 2.0 style inverse block masking
+        # Seeds computed as num_seeds = L * ((1 - R) + A) / B
         # Seeds are expanded into blocks; blocks become visible, rest is masked
-        # num_seeds >= 1: exact number of seed points
-        # num_seeds 0 < n < 1: fraction of patches as seeds
-        # num_seeds = 1 gives a single contiguous block (like inverseblock)
-        inverseblock_num_seeds = args["mask"]["num_seeds"] = args["mask"].get("num_seeds", 0.2)
         block_size = args["mask"]["block_size"] = args["mask"].get("block_size", 3)
-        mask_ratio = args["mask"]["mask_ratio"] = args["mask"].get("mask_ratio", None)
-        aspect_ratio = args["mask"]["aspect_ratio"] = args["mask"].get("aspect_ratio", None)
+        mask_ratio = args["mask"]["mask_ratio"] = args["mask"].get("mask_ratio", 0.8)
+        mask_prob_adjust = args["mask"]["mask_prob_adjust"] = args["mask"].get("mask_prob_adjust", 0.07)
         # num_masks: number of different masks per image (Data2Vec 2.0 multi-mask training)
         # This allows amortizing teacher forward pass across multiple student mask variations
         inverseblock_num_masks = args["mask"]["num_masks"] = args["mask"].get("num_masks", 1)
@@ -425,10 +422,9 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
         mask_collator = InverseBlockMaskCollator(
             input_size=crop_size,
             patch_size=patch_size,
-            num_seeds=inverseblock_num_seeds,
             block_size=block_size,
             mask_ratio=mask_ratio,
-            aspect_ratio=aspect_ratio,
+            mask_prob_adjust=mask_prob_adjust,
             num_masks=inverseblock_num_masks,
             world_size=world_size,
             rank=seed_offset,
