@@ -76,7 +76,7 @@ meta:
 
 optimization:
   # EMA annealed from 0.9998 to 0.99999 over 100k steps (~160 epochs at batch 2048)
-  ema: [0.9998, 0.99999]
+  ema: [0.9998, 0.99999, 0.99999]
   debias_ema: false
   epochs: 200
   loss: mse_loss
