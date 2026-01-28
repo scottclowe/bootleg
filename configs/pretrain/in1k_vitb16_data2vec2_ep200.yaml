@@ -33,16 +33,15 @@ mask:
   # Data2Vec 2.0 uses block masking with 80% mask ratio
   # (mask_prob: 0.8, mask_length: 3, inverse_mask: true in fairseq)
   # Seeds are expanded to 3x3 blocks; blocks become visible, rest is masked
+  # num_seeds = L * ((1 - R) + A) / B computed internally
   strategy: inverseblock
-  num_seeds: 0.2       # 20% of patches as seed points
-  block_size: 3        # 3x3 block expansion
-  mask_ratio:          # Force exactly 80% masked
-  - 0.8
-  - 0.8
+  block_size: 3            # 3x3 block expansion
+  mask_ratio: 0.8          # 80% masked (20% visible)
+  mask_prob_adjust: 0.07   # Adjustment factor A in Data2Vec 2.0 formula
   patch_size: 16
   # Multi-mask training: one teacher forward, multiple student mask variations
   # This amortizes teacher compute across K different masking patterns per image
-  num_masks: 4         # 4 different masks per image (Data2Vec 2.0 efficiency trick)
+  num_masks: 4             # 4 different masks per image (Data2Vec 2.0 efficiency trick)
 
 meta:
   copy_data: false
