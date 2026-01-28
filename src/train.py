@@ -522,6 +522,7 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
     # -- load checkpoint state dicts
     wandb_run_id = None
     ema_bias = 1.0
+    loaded_grad_history = None
     if load_model:
         encoder, predictor, target_encoder, optimizer, scaler, _, wandb_run_id = load_checkpoint(
             checkpoint=checkpoint,
@@ -531,6 +532,7 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
             opt=optimizer,
             scaler=scaler,
         )
+        loaded_grad_history = checkpoint.get("grad_history", None)
         del checkpoint
         for _ in range(start_epoch * ipe):
             scheduler.step()
@@ -608,6 +610,7 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
             "world_size": world_size,
             "config": args,
             "run_id": wandb_run_id,
+            "grad_history": grad_history,
         }
         if rank == 0:
             torch.save(save_dict, latest_path)
@@ -837,8 +840,11 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
 
     loss_fn = partial(generalized_loss_fn, loss_name=loss_name)
 
-    # Initialize gradient history for AutoClip
-    grad_history = [] if clip_grad_autoclip else None
+    # Initialize gradient history for AutoClip (restore from checkpoint if available)
+    if clip_grad_autoclip:
+        grad_history = loaded_grad_history if loaded_grad_history is not None else []
+    else:
+        grad_history = None
 
     # -- TRAINING LOOP
     for epoch in range(start_epoch, num_epochs):
