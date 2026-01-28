@@ -214,13 +214,28 @@ def load_pretrained_model(
         global_pool=global_pool,
     )
 
-    # Download weights if needed
+    # Download weights if needed (only rank 0 downloads, others wait)
     weight_path = os.path.join(pretrained_dir, model_name_to_weights[model_name])
 
+    is_distributed = torch.distributed.is_available() and torch.distributed.is_initialized()
+    is_rank0 = not is_distributed or torch.distributed.get_rank() == 0
+
     if not os.path.isfile(weight_path) and download:
-        print(f"Downloading weights from\n\t{model_name_to_url[model_name]}\n\tto {weight_path}")
-        os.makedirs(pretrained_dir, exist_ok=True)
-        urllib.request.urlretrieve(model_name_to_url[model_name], weight_path)
+        if is_rank0:
+            print(f"Downloading weights from\n\t{model_name_to_url[model_name]}\n\tto {weight_path}")
+            os.makedirs(pretrained_dir, exist_ok=True)
+            # Download to temp file first, then rename atomically to avoid partial files
+            temp_path = weight_path + ".downloading"
+            try:
+                urllib.request.urlretrieve(model_name_to_url[model_name], temp_path)
+                os.rename(temp_path, weight_path)
+            except Exception:
+                if os.path.exists(temp_path):
+                    os.remove(temp_path)
+                raise
+        # Synchronize: other ranks wait for rank 0 to finish downloading
+        if is_distributed:
+            torch.distributed.barrier()
 
     if not os.path.isfile(weight_path):
         raise FileNotFoundError(f"Weight file not found: {weight_path}")
