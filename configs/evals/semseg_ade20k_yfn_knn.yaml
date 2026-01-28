@@ -44,5 +44,4 @@ standardization: StandardScaler
 ignore_labels: [255]
 
 logging:
-  tag: semseg_knn
   use_wandb: true

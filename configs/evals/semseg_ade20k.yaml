@@ -60,5 +60,4 @@ ignore_labels: [255]
 # extract_features_only: false
 
 logging:
-  tag: semseg
   use_wandb: false

@@ -33,5 +33,4 @@ extract_features_only: true
 classifiers: []
 
 logging:
-  tag: semseg_extract
   use_wandb: false
