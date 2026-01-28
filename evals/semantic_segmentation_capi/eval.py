@@ -146,6 +146,7 @@ class Classifier:
         features_val: Tensor,
         labels_val: Tensor,
         metric_name: str = "iou",
+        checkpoint_path: str | None = None,
     ) -> dict[str, float]:
         hparam_names, grids = zip(*self.hparam_grids.items(), strict=False)
         hparam_grid = list(itertools.product(*grids))
@@ -154,9 +155,35 @@ class Classifier:
         n = torch.distributed.get_world_size() if torch.distributed.is_initialized() else 1
         rank_results: dict[int, float] = {}
 
+        # Load existing checkpoint if available
+        completed_indices: set[int] = set()
+        if checkpoint_path is not None and os.path.exists(checkpoint_path):
+            try:
+                checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
+                # Verify the grid matches
+                if checkpoint.get("hparam_grid") == hparam_grid:
+                    rank_results = checkpoint.get("rank_results", {})
+                    # Find all completed indices across all ranks
+                    completed_indices = set(rank_results.keys())
+                    logger.info(f"Rank {r} loaded checkpoint with {len(completed_indices)} completed hparam sets")
+                else:
+                    logger.warning("Checkpoint grid doesn't match current grid, starting fresh")
+            except Exception as e:
+                logger.warning(f"Failed to load checkpoint: {e}, starting fresh")
+
         if len(hparam_grid) > 1:
-            # Split the grid among ranks
-            for hparam_idx, hparam_set in list(enumerate(hparam_grid))[r::n]:
+            # Split the grid among ranks, skipping already completed indices
+            my_indices = [
+                (hparam_idx, hparam_set)
+                for hparam_idx, hparam_set in list(enumerate(hparam_grid))[r::n]
+                if hparam_idx not in completed_indices
+            ]
+            logger.info(
+                f"Rank {r} has {len(my_indices)} hparam sets to evaluate "
+                f"(skipped {len(list(enumerate(hparam_grid))[r::n]) - len(my_indices)} already completed)"
+            )
+
+            for hparam_idx, hparam_set in my_indices:
                 logger.info(f"Rank {r} testing hparam set {hparam_idx}/{len(hparam_grid)}")
                 gc.collect()
                 torch.cuda.empty_cache()
@@ -175,6 +202,26 @@ class Classifier:
                 self.unfit()
                 gc.collect()
                 torch.cuda.empty_cache()
+
+                # Save checkpoint after each iteration (rank 0 gathers and saves)
+                if checkpoint_path is not None:
+                    if torch.distributed.is_initialized():
+                        torch.distributed.barrier()
+                        gathered_results = [{} for _ in range(torch.distributed.get_world_size())]
+                        torch.distributed.all_gather_object(gathered_results, rank_results)
+                        combined_results = reduce(lambda x, y: {**x, **y}, gathered_results)
+                        if r == 0:
+                            torch.save(
+                                {"hparam_grid": hparam_grid, "rank_results": combined_results},
+                                checkpoint_path,
+                            )
+                            logger.info(f"Saved checkpoint with {len(combined_results)} completed hparam sets")
+                    else:
+                        torch.save(
+                            {"hparam_grid": hparam_grid, "rank_results": rank_results},
+                            checkpoint_path,
+                        )
+                        logger.info(f"Saved checkpoint with {len(rank_results)} completed hparam sets")
 
             if torch.distributed.is_initialized():
                 torch.distributed.barrier()
@@ -598,6 +645,7 @@ def eval_model(
     extract_features_only: bool = False,
     train_indices: list[int] | None = None,
     val_indices: list[int] | None = None,
+    hparam_checkpoint_folder: str | None = None,
 ) -> dict[str, float]:
     """Evaluate model on semantic segmentation using CAPI methodology.
 
@@ -613,6 +661,9 @@ def eval_model(
         Useful for splitting GPU feature extraction from CPU classifier fitting.
     train_indices, val_indices : list[int], optional
         Indices used for train/val split, saved with features for reproducibility.
+    hparam_checkpoint_folder : str, optional
+        Folder to save hyperparameter search checkpoints. Enables resumption after
+        preemption. Checkpoint files are saved as `{classifier}_hparam_checkpoint.pt`.
     """
     features = {}
     labels = {}
@@ -694,11 +745,15 @@ def eval_model(
         classifier = classifiers_dict[classifier_name](ignore_labels=ignore_labels, **kw)
 
         # Hyperparameter search on validation set
+        hparam_checkpoint_path = None
+        if hparam_checkpoint_folder is not None:
+            hparam_checkpoint_path = os.path.join(hparam_checkpoint_folder, f"{classifier_name}_hparam_checkpoint.pt")
         hparam_metrics = classifier.select_hparams(
             features_train,
             labels_train,
             features_val,
             labels_val,
+            checkpoint_path=hparam_checkpoint_path,
         )
         for k, v in hparam_metrics.items():
             results_dict[f"SemSeg/{classifier_name}/val/{k}"] = v
@@ -1041,6 +1096,7 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
         extract_features_only=extract_features_only,
         train_indices=train_indices,
         val_indices=val_indices,
+        hparam_checkpoint_folder=folder,
     )
     elapsed = time.time() - start_time
     logger.info(f"Total evaluation time: {elapsed:.2f}s")
