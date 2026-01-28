@@ -169,8 +169,6 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
         )  # method for truncating masks
         decorrelate_rng = args["mask"]["decorrelate_rng"] = args["mask"].get("decorrelate_rng", False)
         conditional_hw = args["mask"]["conditional_hw"] = args["mask"].get("conditional_hw", False)
-        # I-JEPA uses all M*N combinations (not paired)
-        paired_masks = args["mask"]["paired_masks"] = args["mask"].get("paired_masks", False)
     elif mask_strategy == "inverseblock":
         # Data2Vec 2.0 style inverse block masking
         # Seeds are expanded into blocks; blocks become visible, rest is masked
@@ -184,16 +182,12 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
         # num_masks: number of different masks per image (Data2Vec 2.0 multi-mask training)
         # This allows amortizing teacher forward pass across multiple student mask variations
         inverseblock_num_masks = args["mask"]["num_masks"] = args["mask"].get("num_masks", 1)
-        # paired_masks: when True, encoder mask k is paired with predictor mask k (1-to-1)
-        # When False (default), all M*N combinations are used (I-JEPA style)
-        paired_masks = args["mask"]["paired_masks"] = args["mask"].get("paired_masks", True)
         num_enc_masks = inverseblock_num_masks
         num_pred_masks = inverseblock_num_masks
     else:
         mask_ratio = args["mask"]["mask_out_ratio"]  # ratio of patches to mask out in random masking
         num_enc_masks = 1
         num_pred_masks = 1
-        paired_masks = args["mask"]["paired_masks"] = args["mask"].get("paired_masks", False)
         if mask_strategy == "colornoise":
             # ColorMAE-style colored noise masking
             noise_color = args["mask"]["noise_color"] = args["mask"].get("noise_color", "green")
@@ -641,7 +635,6 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
         multitarget_standardization=multitarget_standardization,
         target_combine_method=target_combine_method,
         target_combine_standardization=target_combine_standardization,
-        paired_masks=paired_masks,
         eps=1e-05,
     ):
         # Apply masks to each target (need to cut out global targets first)
@@ -717,9 +710,8 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
             h = torch.stack(hs_groups, dim=0)
         else:
             h = torch.cat(hs_groups, dim=0)
-        # Repeat targets for each encoder mask (skip for paired masks since 1-to-1 pairing)
-        if not paired_masks:
-            h = repeat_interleave_batch(h, len(h), repeat=len(masks_enc))
+        # Repeat targets for each encoder mask (no-op when len(masks_enc)=1)
+        h = repeat_interleave_batch(h, len(h), repeat=len(masks_enc))
 
         # Also return individual targets (before averaging) for per-target loss computation
         hs_individual = hs_individual_groups if target_combine_method == "average" else None
@@ -941,6 +933,19 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
                     hs = target_encoder(imgs, target_names=target_names, remove_reg_tokens=not target_reg_tokens)
                     if log_timings:
                         event_end_target_fwd.record()
+
+                    # -- Step 1.1b. For multi-mask training, repeat teacher outputs K times
+                    # This amortizes the teacher forward pass across K student mask variations
+                    if num_enc_masks > 1 and len(masks_enc) == 1:
+                        # Data2Vec 2.0 style: masks are (B*K, num_patches), need to repeat targets
+                        K = masks_enc[0].shape[0] // len(imgs)
+                        if isinstance(hs, dict):
+                            hs = {k: v.repeat_interleave(K, dim=0) for k, v in hs.items()}
+                        else:
+                            hs = hs.repeat_interleave(K, dim=0)
+                        if itr == 0:
+                            logger.info(f"multi-mask mode (K={K}): repeated teacher outputs")
+
                     # -- Step 1.2. Prepare targets
                     targets, targets_individual = prepare_targets(hs, masks_enc, masks_pred)
                     if itr == 0:
@@ -953,7 +958,13 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
                         event_end_target_prep.record()
 
                 # -- Step 1.3. Forward pass of context encoder
-                context = encoder_ddp(imgs, masks_enc, target_names=enc_names, remove_cls_tokens=False)
+                # For multi-mask training, repeat images K times to match mask batch size
+                imgs_enc = imgs
+                if num_enc_masks > 1 and len(masks_enc) == 1:
+                    K = masks_enc[0].shape[0] // len(imgs)
+                    imgs_enc = imgs.repeat_interleave(K, dim=0)
+
+                context = encoder_ddp(imgs_enc, masks_enc, target_names=enc_names, remove_cls_tokens=False)
                 if itr == 0:
                     if enc_names is None:
                         logger.info(f"encoder output shape.......: {context.shape}")
@@ -964,27 +975,9 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
                     event_end_enc_fwd.record()
                 # -- Step 1.4. Forward pass of predictor (or direct matching if no predictor)
                 if predictor_ddp is not None:
-                    if paired_masks and len(masks_enc) > 1:
-                        # Data2Vec 2.0 multi-mask mode: process paired masks (enc_k, pred_k)
-                        # Each encoder mask k is paired with predictor mask k (1-to-1)
-                        # This avoids creating K*K combinations
-                        K = len(masks_enc)
-                        B = len(imgs)
-                        preds = []
-                        for k in range(K):
-                            # Extract context for mask k: shape (B, num_visible, D)
-                            context_k = context[k * B : (k + 1) * B]
-                            # Forward predictor with single mask pair
-                            pred_k = predictor_ddp(context_k, [masks_enc[k]], [masks_pred[k]])
-                            preds.append(pred_k)
-                        # Concatenate predictions: (B*K, num_pred_tokens, D)
-                        pred = torch.cat(preds, dim=0)
-                        if itr == 0:
-                            logger.info(f"predictor output (paired K={K}): {pred.shape}")
-                    else:
-                        pred = predictor_ddp(context, masks_enc, masks_pred)
-                        if itr == 0:
-                            logger.info(f"predictor output shape.....: {pred.shape}")
+                    pred = predictor_ddp(context, masks_enc, masks_pred)
+                    if itr == 0:
+                        logger.info(f"predictor output shape.....: {pred.shape}")
                 else:
                     # Data2Vec 2.0 style: direct matching without predictor
                     # Use encoder output at context positions for prediction
