@@ -1,0 +1,34 @@
+eval_name: embedding_correlation
+
+pretrain:
+  # model_name: auto-detected from checkpoint if not specified
+  checkpoint_key: target_encoder
+  folder: checkpoints/in1k_vitb16_ep300/
+  checkpoint: jepa-latest.pth.tar
+
+data:
+  root_path: ~/datasets/
+  image_folder: imagenet/
+  resolution: 224
+  batch_size: 64
+  num_samples: 10000  # null for full dataset
+  num_workers: 8
+
+correlation:
+  target_layers:
+    - "block0.out"
+    - "block3.out"
+    - "block6.out"
+    - "block9.out"
+    - "block11.out"
+    - "final"
+  standardization: "layer_norm"  # layer_norm, instance_norm, vector_norm, vector_norm_scale_sqrt, noop
+  include_prefix_tokens: false
+  save_matrices: true
+
+optimization:
+  use_bfloat16: true
+
+logging:
+  # tag: auto-generated from config filename if not specified
+  use_wandb: true

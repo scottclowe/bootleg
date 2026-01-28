@@ -51,7 +51,7 @@ from src.utils.logging import AverageMeter, CSVLogger, grad_logger, weight_logge
 from src.utils.loss_functions import MSELossNoForward
 from src.utils.optim import adaptive_clip_grad, autoclip_grad
 from src.utils.schedulers import update_ema_decoupled
-from src.utils.standardization import apply_standardization as _apply_standardization
+from src.utils.standardization import apply_standardization
 from src.utils.tensors import repeat_interleave_batch
 
 logging.basicConfig(stream=sys.stdout, level=logging.INFO)
@@ -664,11 +664,11 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
                     for i, hs_group in enumerate(hs_groups)
                 ]
             # -- Standardize combined targets
-            hs_groups = _apply_standardization(hs_groups, target_standardization, eps)
+            hs_groups = apply_standardization(hs_groups, target_standardization, eps)
             # Also standardize individual targets if we have them
             if hs_individual_groups is not None:
                 hs_individual_groups = [
-                    _apply_standardization(list(h), target_standardization, eps) for h in hs_individual_groups
+                    apply_standardization(list(h), target_standardization, eps) for h in hs_individual_groups
                 ]
                 hs_individual_groups = [torch.stack(h, dim=0) for h in hs_individual_groups]
 
@@ -677,7 +677,7 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
             # -- Standardize each target
             for hs_group in hs_groups:
                 for k in hs_group:
-                    [hs_group[k]] = _apply_standardization([hs_group[k]], target_standardization, eps)
+                    [hs_group[k]] = apply_standardization([hs_group[k]], target_standardization, eps)
             # -- Concat or average standardized target features
             if target_combine_method == "average":
                 # Store individual targets before averaging
@@ -693,7 +693,7 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
                 ]
 
         # Apply standardization after combining targets
-        hs_groups = _apply_standardization(hs_groups, target_combine_standardization, eps)
+        hs_groups = apply_standardization(hs_groups, target_combine_standardization, eps)
 
         # Merge targets for each prediction mask
         if stack_pred_masks:
