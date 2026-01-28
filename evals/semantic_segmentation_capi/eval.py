@@ -519,16 +519,26 @@ def extract_features(
                 # Remove CLS/register tokens if present
                 num_prefix = getattr(model, "num_prefix_tokens", 0)
                 if num_prefix == 0:
+                    # Try various attribute names for CLS token count
                     num_cls = getattr(model, "num_cls_tokens", 0)
                     if num_cls == 0:
-                        num_cls = getattr(model, "cls_tokens", 0)
+                        # Check for cls_tokens (plural) tensor
                         if hasattr(model, "cls_tokens") and model.cls_tokens is not None:
-                            num_cls = model.cls_tokens.shape[1] if hasattr(model.cls_tokens, "shape") else num_cls
+                            num_cls = model.cls_tokens.shape[1] if hasattr(model.cls_tokens, "shape") else 0
+                    if num_cls == 0:
+                        # Check for cls_token (singular) tensor - used by timm/data2vec models
+                        if hasattr(model, "cls_token") and model.cls_token is not None:
+                            num_cls = model.cls_token.shape[1] if hasattr(model.cls_token, "shape") else 0
+                    # Try various attribute names for register token count
                     num_reg = getattr(model, "num_reg_tokens", 0)
                     if num_reg == 0:
-                        num_reg = getattr(model, "reg_tokens", 0)
+                        # Check for reg_tokens tensor
                         if hasattr(model, "reg_tokens") and model.reg_tokens is not None:
-                            num_reg = model.reg_tokens.shape[1] if hasattr(model.reg_tokens, "shape") else num_reg
+                            num_reg = model.reg_tokens.shape[1] if hasattr(model.reg_tokens, "shape") else 0
+                    if num_reg == 0:
+                        # Check for register_tokens tensor (DINOv2 naming)
+                        if hasattr(model, "register_tokens") and model.register_tokens is not None:
+                            num_reg = model.register_tokens.shape[1] if hasattr(model.register_tokens, "shape") else 0
                     num_prefix = num_cls + num_reg
                 if num_prefix > 0:
                     output = output[:, num_prefix:]
