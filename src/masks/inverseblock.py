@@ -65,6 +65,7 @@ class MaskCollator:
         block_size=3,
         mask_ratio=None,
         aspect_ratio=None,
+        num_masks=1,
         world_size=None,
         rank=None,
         seed=0,
@@ -80,6 +81,7 @@ class MaskCollator:
         self.block_size = block_size
         self.mask_ratio = mask_ratio
         self.aspect_ratio = aspect_ratio
+        self.num_masks = num_masks
 
         if world_size is None:
             if dist.is_available() and dist.is_initialized():
@@ -232,16 +234,21 @@ class MaskCollator:
         """
         Create encoder and predictor masks when collating images into a batch.
 
+        For Data2Vec 2.0 multi-mask training, generates num_masks different masks
+        per image. This allows amortizing the teacher forward pass across multiple
+        student mask variations.
+
         Returns
         -------
         collated_batch : torch.Tensor
             Batch of images.
         collated_masks_enc : list
-            Encoder masks (visible patches) - list containing one tensor of shape (B, num_visible).
+            Encoder masks (visible patches) - list of num_masks tensors, each shape (B, num_visible).
         collated_masks_pred : list
-            Predictor masks (masked patches) - list containing one tensor of shape (B, num_masked).
+            Predictor masks (masked patches) - list of num_masks tensors, each shape (B, num_masked).
         """
         B = len(batch)
+        K = self.num_masks  # Number of different masks per image
 
         collated_batch = torch.utils.data.default_collate(batch)
 
@@ -251,24 +258,33 @@ class MaskCollator:
         g = torch.Generator()
         g.manual_seed(seed)
 
-        collated_masks_enc, collated_masks_pred = [], []
-        min_keep = self.num_patches
-        min_mask = self.num_patches
+        # Generate K masks per image
+        # Structure: collated_masks_enc[b][k] = encoder mask k for batch item b
+        collated_masks_enc = [[] for _ in range(B)]
+        collated_masks_pred = [[] for _ in range(B)]
+        min_keep = [self.num_patches] * K
+        min_mask = [self.num_patches] * K
 
-        for _ in range(B):
-            mask_enc, mask_pred = self._generate_mask(g)
-
-            collated_masks_enc.append([mask_enc])
-            collated_masks_pred.append([mask_pred])
-
-            min_keep = min(min_keep, len(mask_enc))
-            min_mask = min(min_mask, len(mask_pred))
+        for b in range(B):
+            for k in range(K):
+                mask_enc, mask_pred = self._generate_mask(g)
+                collated_masks_enc[b].append(mask_enc)
+                collated_masks_pred[b].append(mask_pred)
+                min_keep[k] = min(min_keep[k], len(mask_enc))
+                min_mask[k] = min(min_mask[k], len(mask_pred))
 
         # Truncate to minimum length for batching (masks may differ slightly due to edge effects)
-        collated_masks_enc = [[m[:min_keep] for m in masks] for masks in collated_masks_enc]
-        collated_masks_pred = [[m[:min_mask] for m in masks] for masks in collated_masks_pred]
+        # Each mask k has its own min_keep[k] and min_mask[k]
+        collated_masks_enc = [[m[: min_keep[k]] for k, m in enumerate(masks)] for masks in collated_masks_enc]
+        collated_masks_pred = [[m[: min_mask[k]] for k, m in enumerate(masks)] for masks in collated_masks_pred]
 
-        collated_masks_enc = torch.utils.data.default_collate(collated_masks_enc)
-        collated_masks_pred = torch.utils.data.default_collate(collated_masks_pred)
+        # Transpose structure: from [B][K] to [K][B]
+        # This matches the expected format where masks_enc/masks_pred is a list of K mask groups
+        collated_masks_enc = [[masks[k] for masks in collated_masks_enc] for k in range(K)]
+        collated_masks_pred = [[masks[k] for masks in collated_masks_pred] for k in range(K)]
+
+        # Stack each mask group into tensors: [K] x (B, num_patches)
+        collated_masks_enc = [torch.stack(group, dim=0) for group in collated_masks_enc]
+        collated_masks_pred = [torch.stack(group, dim=0) for group in collated_masks_pred]
 
         return collated_batch, collated_masks_enc, collated_masks_pred

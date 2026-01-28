@@ -40,6 +40,10 @@ mask:
   - 0.8
   - 0.8
   patch_size: 16
+  # Multi-mask training: one teacher forward, multiple student mask variations
+  # This amortizes teacher compute across K different masking patterns per image
+  num_masks: 4         # 4 different masks per image (Data2Vec 2.0 efficiency trick)
+  paired_masks: true   # Each encoder mask k paired with predictor mask k (1-to-1)
 
 meta:
   copy_data: false
