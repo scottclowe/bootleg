@@ -49,7 +49,9 @@ from src.transforms import make_transforms
 from src.utils.distributed import AllReduce, init_distributed
 from src.utils.logging import AverageMeter, CSVLogger, grad_logger, weight_logger
 from src.utils.loss_functions import MSELossNoForward
+from src.utils.optim import adaptive_clip_grad, autoclip_grad
 from src.utils.schedulers import update_ema_decoupled
+from src.utils.standardization import apply_standardization as _apply_standardization
 from src.utils.tensors import repeat_interleave_batch
 
 logging.basicConfig(stream=sys.stdout, level=logging.INFO)
@@ -225,6 +227,15 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
     lr_final = args["optimization"].get("lr_final", args["optimization"].get("final_lr", None))
     if lr_final is None:
         raise ValueError("lr_final must be specified in the config file")
+    # -- GRADIENT CLIPPING
+    clip_grad_norm = args["optimization"]["clip_grad_norm"] = args["optimization"].get("clip_grad_norm", None)
+    clip_grad_agc = args["optimization"]["clip_grad_agc"] = args["optimization"].get("clip_grad_agc", None)
+    clip_grad_autoclip = args["optimization"]["clip_grad_autoclip"] = args["optimization"].get(
+        "clip_grad_autoclip", None
+    )
+    clip_grad_autoclip_history = args["optimization"]["clip_grad_autoclip_history"] = args["optimization"].get(
+        "clip_grad_autoclip_history", 1000
+    )
 
     # -- LOGGING
     folder = args["logging"]["folder"]
@@ -603,23 +614,6 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
             if epoch % checkpoint_freq == 0:
                 torch.save(save_dict, save_path.format(epoch=f"{epoch}"))
 
-    def _apply_standardization(tensors, method, eps=1e-05):
-        """Apply standardization to a list of tensors."""
-        if method == "layer_norm":
-            return [F.layer_norm(h, (h.size(-1),), eps=eps) for h in tensors]
-        elif method == "instance_norm":
-            # Instance norm: normalize each sample's features independently
-            # Shape: (batch, tokens, features) -> transpose to (batch, features, tokens)
-            return [F.instance_norm(h.transpose(-1, -2)).transpose(-1, -2) for h in tensors]
-        elif method == "vector_norm":
-            return [F.normalize(h, dim=-1, eps=eps) for h in tensors]
-        elif method == "vector_norm_scale_sqrt":
-            return [F.normalize(h, dim=-1, eps=eps) * (h.size(-1) ** 0.5) for h in tensors]
-        elif method == "noop":
-            return tensors
-        else:
-            raise ValueError(f"Unknown standardization method: {method}")
-
     @torch.no_grad()
     def prepare_targets(
         hs,
@@ -843,6 +837,9 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
 
     loss_fn = partial(generalized_loss_fn, loss_name=loss_name)
 
+    # Initialize gradient history for AutoClip
+    grad_history = [] if clip_grad_autoclip else None
+
     # -- TRAINING LOOP
     for epoch in range(start_epoch, num_epochs):
         # Initialize epoch timer
@@ -998,15 +995,37 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
                 dummy_loss.backward()
             if log_timings:
                 event_end_backward.record()
-            # -- Step 2.2 Optimizer step
+
+            # -- Step 2.2 Gradient clipping
             if use_grad_scaler:
-                scaler.step(optimizer)
+                # Unscale gradients before clipping
+                scaler.unscale_(optimizer)
+
+            all_params = list(encoder.parameters()) + (list(predictor.parameters()) if predictor else [])
+
+            if clip_grad_norm is not None and clip_grad_norm > 0:
+                grad_norm = torch.nn.utils.clip_grad_norm_(all_params, max_norm=clip_grad_norm)
+            elif clip_grad_agc is not None and clip_grad_agc > 0:
+                grad_norm = adaptive_clip_grad(all_params, clip_factor=clip_grad_agc)
+            elif clip_grad_autoclip is not None and clip_grad_autoclip > 0:
+                grad_norm = autoclip_grad(
+                    all_params,
+                    grad_history,
+                    percentile=clip_grad_autoclip,
+                    history_size=clip_grad_autoclip_history,
+                )
+            else:
+                grad_norm = None
+
+            # -- Step 2.3 Optimizer step
+            if use_grad_scaler:
+                scaler.step(optimizer)  # skips step if gradients contain inf/nan
                 scaler.update()
             else:
                 optimizer.step()
             if log_timings:
                 event_end_optimizer.record()
-            # -- Step 2.3 Log gradient stats
+            # -- Step 2.4 Log gradient stats
             weight_stats = None
             weight_stats_teacher = None
             grad_stats = None
@@ -1015,7 +1034,7 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
                 weight_stats_teacher = weight_logger(target_encoder.named_parameters(), verbose=itr == 0)
             if log_this_step and log_gradients:
                 grad_stats = grad_logger(encoder.named_parameters(), verbose=itr == 0)
-            # -- Step 2.4 Clear gradients
+            # -- Step 2.5 Clear gradients
             optimizer.zero_grad()
 
             # Step 3. momentum update of target encoder
@@ -1173,6 +1192,10 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
                         log_dict["Pretraining/stepwise/grad_stats/last_layer"] = grad_stats.last_layer
                         log_dict["Pretraining/stepwise/grad_stats/min"] = grad_stats.min
                         log_dict["Pretraining/stepwise/grad_stats/max"] = grad_stats.max
+                    if grad_norm is not None:
+                        log_dict["Pretraining/stepwise/grad_norm"] = (
+                            grad_norm.item() if torch.is_tensor(grad_norm) else grad_norm
+                        )
                     with torch.no_grad():
                         log_dict["Pretraining/stepwise/target/min"] = targets.min()
                         log_dict["Pretraining/stepwise/target/max"] = targets.max()
