@@ -5,8 +5,15 @@
 # Reference: "Efficient Self-supervised Learning with Contextualized Target
 # Representations for Vision, Speech and Language"
 # https://arxiv.org/abs/2212.07525
+#
+# Algorithm:
+# 1. Sample num_seeds = L * ((1 - R) + A) / B seed locations
+#    where L = sequence length, R = mask_ratio, A = mask_prob_adjust, B = block_size^2
+# 2. Expand each seed into a sqrt(B) x sqrt(B) block
+# 3. Adjust to exact target: randomly add/remove patches to achieve exactly L * (1 - R) visible
+#
+# This ensures all masks have exactly the same size (no truncation needed).
 
-import math
 from logging import getLogger
 from multiprocessing import Value
 
@@ -22,14 +29,12 @@ class MaskCollator:
     Inverse block mask collator (Data2Vec 2.0 style).
 
     This generates masks by:
-    1. Sampling seed points on the patch grid
-    2. Expanding each seed into a block of size (block_size x block_size)
+    1. Computing num_seeds = L * ((1 - R) + A) / B
+    2. Sampling seed points and expanding each into a block_size x block_size block
     3. The union of expanded blocks becomes the visible (encoder) patches
-    4. Everything else becomes the masked (predictor) patches
+    4. Adjusting to exact target ratio by randomly adding/removing patches
 
-    When num_seeds=1, this produces a single contiguous visible block.
-    When num_seeds>1 or num_seeds is a fraction, this produces multiple
-    scattered visible blocks (Data2Vec 2.0 style).
+    This ensures all masks have exactly the same number of visible/masked patches.
 
     Parameters
     ----------
@@ -37,18 +42,15 @@ class MaskCollator:
         Input image size (H, W).
     patch_size : int
         Patch size for ViT.
-    num_seeds : int or float
-        Number of seed points to sample.
-        If >= 1 (int): exact number of seed points.
-        If 0 < n < 1 (float): fraction of total patches as seed points.
     block_size : int
-        Size of blocks to expand from each seed (block_size x block_size).
-    mask_ratio : tuple of float
-        Target (min, max) mask ratio. Used to adjust final mask if needed.
-        If None, no adjustment is made (mask ratio determined by seeds + block_size).
-    aspect_ratio : tuple of float, optional
-        Aspect ratio range for blocks. If provided, blocks can be rectangular.
-        Only used when num_seeds results in a single seed point.
+        Size of blocks to expand from each seed (block_size x block_size tokens).
+    mask_ratio : float or tuple of float
+        Target mask ratio. If tuple, samples uniformly between (min, max).
+        Default is 0.8 (80% masked, 20% visible).
+    mask_prob_adjust : float
+        Adjustment factor A in the seed formula. Default is 0.07.
+    num_masks : int
+        Number of different masks to generate per image. Default is 1.
     world_size : int, optional
         Number of distributed workers.
     rank : int, optional
@@ -61,10 +63,9 @@ class MaskCollator:
         self,
         input_size=(224, 224),
         patch_size=16,
-        num_seeds=0.2,
         block_size=3,
-        mask_ratio=None,
-        aspect_ratio=None,
+        mask_ratio=0.8,
+        mask_prob_adjust=0.07,
         num_masks=1,
         world_size=None,
         rank=None,
@@ -77,10 +78,16 @@ class MaskCollator:
         self.patch_size = patch_size
         self.height, self.width = input_size[0] // patch_size, input_size[1] // patch_size
         self.num_patches = self.height * self.width
-        self.num_seeds = num_seeds
         self.block_size = block_size
-        self.mask_ratio = mask_ratio
-        self.aspect_ratio = aspect_ratio
+        self.block_area = block_size * block_size
+
+        # Handle mask_ratio as float or tuple
+        if isinstance(mask_ratio, (list, tuple)):
+            self.mask_ratio_min, self.mask_ratio_max = mask_ratio[0], mask_ratio[1]
+        else:
+            self.mask_ratio_min = self.mask_ratio_max = mask_ratio
+
+        self.mask_prob_adjust = mask_prob_adjust
         self.num_masks = num_masks
 
         if world_size is None:
@@ -106,31 +113,23 @@ class MaskCollator:
             v = i.value
         return v
 
-    def _get_num_seeds(self, generator):
-        """Get the number of seed points to sample."""
-        if 0 < self.num_seeds < 1:
-            # Fraction of patches
-            return max(1, int(self.num_patches * self.num_seeds))
-        else:
-            # Exact number
-            return int(self.num_seeds)
+    def _get_num_seeds(self, mask_ratio):
+        """
+        Compute number of seeds using Data2Vec 2.0 formula.
 
-    def _sample_block_size(self, generator):
-        """Sample block size, optionally with aspect ratio variation."""
-        if self.aspect_ratio is not None:
-            min_ar, max_ar = self.aspect_ratio
-            ar = min_ar + torch.rand(1, generator=generator).item() * (max_ar - min_ar)
-            # Compute h, w such that h * w ≈ block_size^2 and h/w ≈ ar
-            area = self.block_size**2
-            h = int(round(math.sqrt(area * ar)))
-            w = int(round(math.sqrt(area / ar)))
-            h = max(1, min(h, self.height))
-            w = max(1, min(w, self.width))
-            return h, w
-        else:
-            return self.block_size, self.block_size
+        num_seeds = L * ((1 - R) + A) / B
 
-    def _expand_seeds_to_blocks(self, seed_positions, block_h, block_w):
+        where:
+            L = num_patches (sequence length)
+            R = mask_ratio
+            A = mask_prob_adjust
+            B = block_area (block_size^2)
+        """
+        visible_ratio = 1 - mask_ratio
+        num_seeds = self.num_patches * (visible_ratio + self.mask_prob_adjust) / self.block_area
+        return max(1, int(num_seeds))
+
+    def _expand_seeds_to_blocks(self, seed_positions):
         """
         Expand seed positions into blocks using convolution.
 
@@ -138,16 +137,14 @@ class MaskCollator:
         ----------
         seed_positions : torch.Tensor
             Binary tensor of shape (H, W) with 1s at seed positions.
-        block_h : int
-            Block height.
-        block_w : int
-            Block width.
 
         Returns
         -------
         torch.Tensor
             Binary tensor of shape (H, W) with 1s at all block positions.
         """
+        block_h = block_w = self.block_size
+
         # Use convolution to expand seeds into blocks
         # Kernel is all ones of size (block_h, block_w)
         kernel = torch.ones(1, 1, block_h, block_w, dtype=torch.float32)
@@ -170,19 +167,27 @@ class MaskCollator:
 
         return expanded
 
-    def _generate_mask(self, generator):
+    def _generate_mask(self, generator, target_visible):
         """
-        Generate encoder and predictor masks.
+        Generate encoder and predictor masks with exact target_visible patches.
+
+        Parameters
+        ----------
+        generator : torch.Generator
+            Random number generator.
+        target_visible : int
+            Exact number of visible patches to produce.
 
         Returns
         -------
         mask_enc : torch.Tensor
-            Indices of visible patches (encoder input).
+            Indices of visible patches (encoder input), shape (target_visible,).
         mask_pred : torch.Tensor
-            Indices of masked patches (prediction targets).
+            Indices of masked patches (prediction targets), shape (num_patches - target_visible,).
         """
-        num_seeds = self._get_num_seeds(generator)
-        block_h, block_w = self._sample_block_size(generator)
+        # Compute mask ratio from target_visible
+        mask_ratio = 1 - target_visible / self.num_patches
+        num_seeds = self._get_num_seeds(mask_ratio)
 
         # Sample seed positions
         all_positions = torch.arange(self.num_patches)
@@ -195,31 +200,26 @@ class MaskCollator:
         seed_grid[seed_rows, seed_cols] = True
 
         # Expand seeds to blocks
-        visible_grid = self._expand_seeds_to_blocks(seed_grid, block_h, block_w)
+        visible_grid = self._expand_seeds_to_blocks(seed_grid)
 
-        # Adjust mask ratio if specified
-        if self.mask_ratio is not None:
-            min_ratio, max_ratio = self.mask_ratio
-            target_ratio = min_ratio + torch.rand(1, generator=generator).item() * (max_ratio - min_ratio)
-            target_visible = int(self.num_patches * (1 - target_ratio))
+        # Adjust to exact target_visible
+        current_visible = visible_grid.sum().item()
 
-            current_visible = visible_grid.sum().item()
-
-            if current_visible > target_visible:
-                # Too many visible - randomly remove some
-                visible_indices = torch.where(visible_grid.flatten())[0]
-                keep = visible_indices[torch.randperm(len(visible_indices), generator=generator)[:target_visible]]
-                visible_grid = torch.zeros(self.num_patches, dtype=torch.bool)
-                visible_grid[keep] = True
-                visible_grid = visible_grid.reshape(self.height, self.width)
-            elif current_visible < target_visible:
-                # Too few visible - randomly add some from masked region
-                masked_indices = torch.where(~visible_grid.flatten())[0]
-                num_add = min(target_visible - current_visible, len(masked_indices))
-                add = masked_indices[torch.randperm(len(masked_indices), generator=generator)[:num_add]]
-                visible_flat = visible_grid.flatten()
-                visible_flat[add] = True
-                visible_grid = visible_flat.reshape(self.height, self.width)
+        if current_visible > target_visible:
+            # Too many visible - randomly remove some
+            visible_indices = torch.where(visible_grid.flatten())[0]
+            keep = visible_indices[torch.randperm(len(visible_indices), generator=generator)[:target_visible]]
+            visible_grid = torch.zeros(self.num_patches, dtype=torch.bool)
+            visible_grid[keep] = True
+            visible_grid = visible_grid.reshape(self.height, self.width)
+        elif current_visible < target_visible:
+            # Too few visible - randomly add some from masked region
+            masked_indices = torch.where(~visible_grid.flatten())[0]
+            num_add = target_visible - current_visible
+            add = masked_indices[torch.randperm(len(masked_indices), generator=generator)[:num_add]]
+            visible_flat = visible_grid.flatten()
+            visible_flat[add] = True
+            visible_grid = visible_flat.reshape(self.height, self.width)
 
         # Get indices
         visible_flat = visible_grid.flatten()
@@ -237,6 +237,8 @@ class MaskCollator:
         For Data2Vec 2.0 multi-mask training (num_masks > 1), generates K different
         masks per image and returns them as a single batch of B*K masks. This allows
         amortizing the teacher forward pass across multiple student mask variations.
+
+        All masks have exactly the same number of visible/masked patches (no truncation).
 
         Returns
         -------
@@ -258,26 +260,30 @@ class MaskCollator:
         g = torch.Generator()
         g.manual_seed(seed)
 
+        # Sample mask ratio (same for all masks in this batch to ensure uniform size)
+        if self.mask_ratio_min == self.mask_ratio_max:
+            mask_ratio = self.mask_ratio_min
+        else:
+            mask_ratio = self.mask_ratio_min + torch.rand(1, generator=g).item() * (
+                self.mask_ratio_max - self.mask_ratio_min
+            )
+
+        # Compute exact target_visible (same for all masks)
+        target_visible = int(self.num_patches * (1 - mask_ratio))
+
         # Generate K masks per image, flattened to B*K total masks
         # Order: [img0_mask0, img0_mask1, ..., img0_maskK-1, img1_mask0, ...]
         all_masks_enc = []
         all_masks_pred = []
-        min_keep = self.num_patches
-        min_mask = self.num_patches
 
         for _b in range(B):
             for _k in range(K):
-                mask_enc, mask_pred = self._generate_mask(g)
+                mask_enc, mask_pred = self._generate_mask(g, target_visible)
                 all_masks_enc.append(mask_enc)
                 all_masks_pred.append(mask_pred)
-                min_keep = min(min_keep, len(mask_enc))
-                min_mask = min(min_mask, len(mask_pred))
 
-        # Truncate all masks to global minimum for uniform batching
-        all_masks_enc = [m[:min_keep] for m in all_masks_enc]
-        all_masks_pred = [m[:min_mask] for m in all_masks_pred]
-
-        # Stack into single tensors: (B*K, num_patches)
+        # Stack into single tensors: (B*K, num_visible) and (B*K, num_masked)
+        # All masks have exactly the same size, no truncation needed
         collated_masks_enc = [torch.stack(all_masks_enc, dim=0)]
         collated_masks_pred = [torch.stack(all_masks_pred, dim=0)]
 
