@@ -41,6 +41,7 @@ from torch.nn.parallel import DistributedDataParallel
 from src.datasets.image_dataset import make_image_dataloader
 from src.helper import init_model, init_opt, load_checkpoint
 from src.masks.colornoise import MaskCollator as ColorNoiseMaskCollator
+from src.masks.cyclic import MaskCollator as CyclicMaskCollator
 from src.masks.inverseblock import MaskCollator as InverseBlockMaskCollator
 from src.masks.multiblock import MaskCollator as MBMaskCollator
 from src.masks.random import MaskCollator as RandomMaskCollator
@@ -183,6 +184,17 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
         inverseblock_num_masks = args["mask"]["num_masks"] = args["mask"].get("num_masks", 1)
         num_enc_masks = inverseblock_num_masks
         num_pred_masks = inverseblock_num_masks
+    elif mask_strategy == "cyclic":
+        # Franca CyclicMask-style masking with circular shifts
+        mask_ratio = args["mask"]["mask_ratio"] = args["mask"].get("mask_ratio", (0.7, 0.8))
+        cyclic_aspect_ratio = args["mask"]["aspect_ratio"] = args["mask"].get("aspect_ratio", (0.5, 2.0))
+        cyclic_log_uniform_aspect_ratio = args["mask"]["log_uniform_aspect_ratio"] = args["mask"].get(
+            "log_uniform_aspect_ratio", True
+        )
+        cyclic_use_inverse_block = args["mask"]["use_inverse_block"] = args["mask"].get("use_inverse_block", True)
+        cyclic_roll = args["mask"]["roll"] = args["mask"].get("roll", True)
+        num_enc_masks = 1
+        num_pred_masks = 1
     else:
         mask_ratio = args["mask"]["mask_out_ratio"]  # ratio of patches to mask out in random masking
         num_enc_masks = 1
@@ -448,6 +460,19 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
             input_size=crop_size,
             patch_size=patch_size,
             noise_data_path=noise_data_path,
+            world_size=world_size,
+            rank=seed_offset,
+            seed=global_seed,
+        )
+    elif mask_strategy == "cyclic":
+        mask_collator = CyclicMaskCollator(
+            input_size=crop_size,
+            patch_size=patch_size,
+            mask_ratio=mask_ratio,
+            aspect_ratio=cyclic_aspect_ratio,
+            log_uniform_aspect_ratio=cyclic_log_uniform_aspect_ratio,
+            use_inverse_block=cyclic_use_inverse_block,
+            roll=cyclic_roll,
             world_size=world_size,
             rank=seed_offset,
             seed=global_seed,
