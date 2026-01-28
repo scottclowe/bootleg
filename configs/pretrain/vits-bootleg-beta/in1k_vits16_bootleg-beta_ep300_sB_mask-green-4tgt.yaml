@@ -47,10 +47,8 @@ meta:
   - 'block3.out'
   - 'block7.out'
   - 'block11.out'
-  target_combine_method: average
+  target_standardization: layer_norm
   multitarget_standardization: false
-  target_standardization: instance_norm
-  target_combine_standardization: layer_norm
 optimization:
   loss: mse_loss_no_forward
   optimizer: AdamW
