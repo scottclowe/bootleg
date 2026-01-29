@@ -512,46 +512,27 @@ def extract_features(
                 # Model doesn't support these kwargs, call normally
                 output = model(samples)
 
-                # Handle different output formats
-                if isinstance(output, tuple):
-                    output = output[0]
-
-                # Remove CLS/register tokens if present
-                num_prefix = getattr(model, "num_prefix_tokens", 0)
-                if num_prefix == 0:
-                    # Try various attribute names for CLS token count
-                    num_cls = getattr(model, "num_cls_tokens", 0)
-                    if num_cls == 0:
-                        # Check for cls_tokens (plural) tensor
-                        if hasattr(model, "cls_tokens") and model.cls_tokens is not None:
-                            num_cls = model.cls_tokens.shape[1] if hasattr(model.cls_tokens, "shape") else 0
-                    if num_cls == 0:
-                        # Check for cls_token (singular) tensor - used by timm/data2vec models
-                        if hasattr(model, "cls_token") and model.cls_token is not None:
-                            num_cls = model.cls_token.shape[1] if hasattr(model.cls_token, "shape") else 0
-                    # Try various attribute names for register token count
-                    num_reg = getattr(model, "num_reg_tokens", 0)
-                    if num_reg == 0:
-                        # Check for reg_tokens tensor
-                        if hasattr(model, "reg_tokens") and model.reg_tokens is not None:
-                            num_reg = model.reg_tokens.shape[1] if hasattr(model.reg_tokens, "shape") else 0
-                    if num_reg == 0:
-                        # Check for register_tokens tensor (DINOv2 naming)
-                        if hasattr(model, "register_tokens") and model.register_tokens is not None:
-                            num_reg = model.register_tokens.shape[1] if hasattr(model.register_tokens, "shape") else 0
-                    num_prefix = num_cls + num_reg
-                if num_prefix > 0:
-                    output = output[:, num_prefix:]
-
             # Handle different output formats (in case forward returns tuple even with kwargs)
             if isinstance(output, tuple):
                 output = output[0]
 
             bs = output.shape[0]
-            # Infer grid size from sequence length
+            dim = output.shape[-1]
             seq_len = output.shape[1]
             ih = iw = int(np.sqrt(seq_len))
-            dim = output.shape[-1]
+
+            # If sequence length doesn't match a perfect grid, prefix tokens
+            # are still present (e.g. model silently ignored remove_cls_tokens)
+            if ih * iw != seq_len:
+                num_prefix = seq_len - ih * iw
+                if num_prefix <= 0:
+                    # Sequence is shorter than nearest grid — try rounding down
+                    ih = iw = int(np.sqrt(seq_len))
+                    num_prefix = seq_len - ih * iw
+                if num_prefix > 0:
+                    output = output[:, num_prefix:]
+                    seq_len = output.shape[1]
+                    ih = iw = int(np.sqrt(seq_len))
 
             # Reshape to [B, ih, iw, D]
             featmap = output.reshape(bs, ih, iw, dim)
