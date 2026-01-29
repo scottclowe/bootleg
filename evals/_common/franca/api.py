@@ -89,6 +89,7 @@ class FrancaWrapper(nn.Module):
         self.embed_dim = model.embed_dim
         self.num_heads = getattr(model, "num_heads", None)
         self.num_register_tokens = getattr(model, "num_register_tokens", 0)
+        self.num_prefix_tokens = 1 + self.num_register_tokens  # CLS + registers
 
     def forward(self, x):
         """
@@ -103,7 +104,7 @@ class FrancaWrapper(nn.Module):
         -------
         torch.Tensor
             If global_pool=True: (B, embed_dim) CLS token or averaged features.
-            If global_pool=False: (B, num_patches, embed_dim) patch tokens.
+            If global_pool=False: (B, 1 + num_reg + num_patches, embed_dim) all tokens.
         """
         if self.global_pool:
             # Franca's default forward returns CLS token
@@ -114,13 +115,22 @@ class FrancaWrapper(nn.Module):
             features = self.model.forward_features(x)
 
             if isinstance(features, dict):
-                # Franca/DINOv2 API returns a dict
-                return features.get("x_norm_patchtokens", features.get("x_patchtokens"))
+                # Reconstruct full sequence: [CLS | registers | patches]
+                cls_token = features.get("x_norm_clstoken", features.get("x_clstoken"))
+                if cls_token.dim() == 2:
+                    cls_token = cls_token.unsqueeze(1)  # (B, D) -> (B, 1, D)
+
+                patch_tokens = features.get("x_norm_patchtokens", features.get("x_patchtokens"))
+
+                if self.num_register_tokens > 0:
+                    reg_tokens = features.get("x_norm_regtokens", features.get("x_regtokens"))
+                    if reg_tokens is not None:
+                        return torch.cat([cls_token, reg_tokens, patch_tokens], dim=1)
+
+                return torch.cat([cls_token, patch_tokens], dim=1)
             else:
-                # Fallback: features is tensor [B, 1 + num_reg + num_patches, D]
-                # Skip CLS and register tokens
-                num_prefix = 1 + self.num_register_tokens
-                return features[:, num_prefix:]
+                # Fallback: features already tensor [B, 1 + num_reg + num_patches, D]
+                return features
 
     def forward_features(self, x):
         """Alias for forward() for compatibility with timm-style models."""

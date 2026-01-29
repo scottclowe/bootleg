@@ -71,6 +71,7 @@ class CAPIEncoderWrapper(nn.Module):
         self.patch_size = model.patch_size
         self.embed_dim = model.embed_dim
         self.n_registers = model.n_registers
+        self.num_prefix_tokens = model.n_registers  # No CLS token, only registers
         # Attention is inside residual1.fn in our implementation
         self.num_heads = model.encoder.blocks[0].residual1.fn.num_heads
 
@@ -87,7 +88,7 @@ class CAPIEncoderWrapper(nn.Module):
         -------
         torch.Tensor
             If global_pool=True: (B, embed_dim) averaged features.
-            If global_pool=False: (B, num_patches, embed_dim) spatial features.
+            If global_pool=False: (B, num_reg + num_patches, embed_dim) all tokens.
         """
         # Use the model's evaluation forward which returns (global_repr, registers, feature_map)
         global_repr, registers, feature_map = self.model(x)
@@ -95,9 +96,11 @@ class CAPIEncoderWrapper(nn.Module):
         if self.global_pool:
             return global_repr
         else:
-            # feature_map is (B, H, W, D), reshape to (B, H*W, D)
+            # Return full sequence: [registers | patches]
+            # Note: CaPI has NO CLS token (cls_tokens=0), only 16 registers
             B, H, W, D = feature_map.shape
-            return feature_map.reshape(B, H * W, D)
+            patch_tokens = feature_map.reshape(B, H * W, D)
+            return torch.cat([registers, patch_tokens], dim=1)
 
     def forward_features(self, x):
         """Alias for forward() for compatibility with timm-style models."""
