@@ -208,23 +208,17 @@ def load_pretrained_model(
     checkpoint = torch.load(weight_path, weights_only=True, map_location="cpu")
 
     # Remove 'backbone.' prefix from state dict keys (CaPI training wrapper adds this)
+    # Also filter out training head weights which aren't needed for evaluation
+    IGNORED_KEYS = {"head.last_layer.weight_g", "head.last_layer.weight_v"}
     state_dict = {}
     for key, value in checkpoint.items():
         if key.startswith("backbone."):
             state_dict[key[9:]] = value  # Remove 'backbone.' prefix
-        else:
+        elif key not in IGNORED_KEYS:
             state_dict[key] = value
 
-    # Load weights
-    msg = model.load_state_dict(state_dict, strict=False)
-    print(msg)
-
-    if not msg.missing_keys and not msg.unexpected_keys:
-        print("Successfully loaded pretrained model")
-    elif msg.missing_keys:
-        print(f"Warning: missing keys: {msg.missing_keys}")
-    if msg.unexpected_keys:
-        print(f"Warning: unexpected keys: {msg.unexpected_keys}")
+    # Load weights with strict=True to catch any real errors
+    model.load_state_dict(state_dict, strict=True)
 
     print(f"=> loaded pretrained CaPI model '{model_name}'")
 
