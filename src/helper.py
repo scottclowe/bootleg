@@ -298,6 +298,8 @@ def init_opt(
     warmup_steps = int(warmup * iterations_per_epoch)
 
     # Optimizer schedule
+    # Parameter group order must be: enc_wd, pred_wd, enc_no_wd, pred_no_wd
+    # This interleaved order is required for backward compatibility with checkpoints
     param_groups = [
         {
             "params": (
@@ -306,34 +308,35 @@ def init_opt(
                 if ("bias" not in n) and ("token" not in n) and (len(p.shape) != 1)
             )
         },
+    ]
+    if predictor is not None:
+        param_groups.append(
+            {
+                "params": (
+                    p
+                    for n, p in predictor.named_parameters()
+                    if ("bias" not in n) and ("token" not in n) and (len(p.shape) != 1)
+                )
+            }
+        )
+    param_groups.append(
         {
             "params": (
                 p for n, p in encoder.named_parameters() if ("bias" in n) or ("token" in n) or (len(p.shape) == 1)
             ),
             "WD_exclude": True,
             "weight_decay": 0,
-        },
-    ]
+        }
+    )
     if predictor is not None:
-        param_groups.extend(
-            [
-                {
-                    "params": (
-                        p
-                        for n, p in predictor.named_parameters()
-                        if ("bias" not in n) and ("token" not in n) and (len(p.shape) != 1)
-                    )
-                },
-                {
-                    "params": (
-                        p
-                        for n, p in predictor.named_parameters()
-                        if ("bias" in n) or ("token" in n) or (len(p.shape) == 1)
-                    ),
-                    "WD_exclude": True,
-                    "weight_decay": 0,
-                },
-            ]
+        param_groups.append(
+            {
+                "params": (
+                    p for n, p in predictor.named_parameters() if ("bias" in n) or ("token" in n) or (len(p.shape) == 1)
+                ),
+                "WD_exclude": True,
+                "weight_decay": 0,
+            }
         )
 
     if opt_name != "AdamW":
