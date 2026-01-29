@@ -291,6 +291,9 @@ def load_pretrained_model(
     for variable image sizes. The models were trained at 518x518 but work
     well at other resolutions.
     """
+    if drop_path != 0.0:
+        raise ValueError(f"dinov2 pretrained models only support drop_path = 0.0, but {drop_path} was requested")
+
     original_model_name = model_name
 
     # Normalize model name
