@@ -59,6 +59,10 @@ def load_pretrained_model(
         )
 
     print(f"Loading MAE model '{model_name}', with global_pool={global_pool}")
+
+    # In distributed training, rank 0 downloads first, then others load from cache
+    is_distributed = torch.distributed.is_initialized()
+    rank = torch.distributed.get_rank() if is_distributed else 0
     if "vit_small" in model_name or "vits" in model_name:
         model = models_vit.vit_small_patch16(
             num_classes=0,
@@ -93,11 +97,16 @@ def load_pretrained_model(
     weight_path = os.path.join(pretrained_dir, model_name_to_weights[model_name])
 
     if not os.path.isfile(weight_path) and download:
-        print(f"Downloading weights from\n\t{model_name_to_url[model_name]}" f"\n\tto {weight_path}")
-        os.makedirs(pretrained_dir, exist_ok=True)
-        urllib.request.urlretrieve(model_name_to_url[model_name], weight_path)
+        if rank == 0:
+            print(f"Downloading weights from\n\t{model_name_to_url[model_name]}" f"\n\tto {weight_path}")
+            os.makedirs(pretrained_dir, exist_ok=True)
+            urllib.request.urlretrieve(model_name_to_url[model_name], weight_path)
+        # Synchronize: other ranks wait for rank 0 to finish downloading
+        if is_distributed:
+            torch.distributed.barrier()
 
-    assert os.path.isfile(weight_path)
+    if not os.path.isfile(weight_path):
+        raise FileNotFoundError(f"Weight file not found: {weight_path}")
 
     print(f"=> loading checkpoint '{weight_path}'")
     checkpoint = torch.load(weight_path, weights_only=False, map_location="cpu")

@@ -254,6 +254,13 @@ def load_pretrained_model(
 
     print(f"Loading Franca model '{model_name}' (weights={weights_variant}), with global_pool={global_pool}")
 
+    # In distributed training, rank 0 downloads first, then others load from cache
+    is_distributed = torch.distributed.is_initialized()
+    rank = torch.distributed.get_rank() if is_distributed else 0
+    if is_distributed and rank > 0:
+        # Wait for rank 0 to finish downloading
+        torch.distributed.barrier()
+
     # Load via PyTorch Hub
     try:
         model = torch.hub.load(
@@ -269,6 +276,10 @@ def load_pretrained_model(
                 f"Could not load Franca model '{model_name}'. " "Set download=True to download from PyTorch Hub."
             ) from e
         raise RuntimeError(f"Failed to load Franca model '{model_name}' from PyTorch Hub: {e}") from e
+
+    # Signal to other ranks that download is complete
+    if is_distributed and rank == 0:
+        torch.distributed.barrier()
 
     # Set model to eval mode
     model.eval()

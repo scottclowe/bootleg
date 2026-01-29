@@ -364,6 +364,13 @@ def load_pretrained_model(
 
     print(f"Loading DINOv2 model '{model_name}', with global_pool={global_pool}")
 
+    # In distributed training, rank 0 downloads first, then others load from cache
+    is_distributed = torch.distributed.is_initialized()
+    rank = torch.distributed.get_rank() if is_distributed else 0
+    if is_distributed and rank > 0:
+        # Wait for rank 0 to finish downloading
+        torch.distributed.barrier()
+
     # Check if this is a Google Drive model (SimDINO ImageNet-1k)
     is_gdrive_model = model_name in GDRIVE_MODELS
 
@@ -480,6 +487,10 @@ def load_pretrained_model(
             raise RuntimeError(f"Failed to load DINOv2 model '{model_name}' from PyTorch Hub: {e}") from e
 
         dataset_name = "LVD-142M"
+
+    # Signal to other ranks that download is complete
+    if is_distributed and rank == 0:
+        torch.distributed.barrier()
 
     # Set model to eval mode
     model.eval()

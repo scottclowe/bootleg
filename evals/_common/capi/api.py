@@ -190,6 +190,10 @@ def load_pretrained_model(
 
     print(f"Loading CaPI model '{model_name}', with global_pool={global_pool}")
 
+    # In distributed training, rank 0 downloads first, then others load from cache
+    is_distributed = torch.distributed.is_initialized()
+    rank = torch.distributed.get_rank() if is_distributed else 0
+
     # Create model
     model = models.create_vitl14_model()
 
@@ -197,9 +201,13 @@ def load_pretrained_model(
     weight_path = os.path.join(pretrained_dir, model_name_to_weights[model_name])
 
     if not os.path.isfile(weight_path) and download:
-        print(f"Downloading weights from\n\t{model_name_to_url[model_name]}\n\tto {weight_path}")
-        os.makedirs(pretrained_dir, exist_ok=True)
-        urllib.request.urlretrieve(model_name_to_url[model_name], weight_path)
+        if rank == 0:
+            print(f"Downloading weights from\n\t{model_name_to_url[model_name]}\n\tto {weight_path}")
+            os.makedirs(pretrained_dir, exist_ok=True)
+            urllib.request.urlretrieve(model_name_to_url[model_name], weight_path)
+        # Synchronize: other ranks wait for rank 0 to finish downloading
+        if is_distributed:
+            torch.distributed.barrier()
 
     if not os.path.isfile(weight_path):
         raise FileNotFoundError(f"Weight file not found: {weight_path}")
