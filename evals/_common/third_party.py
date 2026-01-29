@@ -6,6 +6,7 @@ Supports:
 - Data2Vec 2.0 vision models from Meta/fairseq
 - CaPI (Cluster and Predict latent patches) models from Meta
 - DINOv2 models from Meta
+- Franca (DINOv2 + CyclicMask) models from Valeo.ai
 """
 
 import logging
@@ -16,6 +17,8 @@ from .data2vec.api import load_pretrained_model as load_data2vec_model
 from .data2vec.api import model_name_to_url as data2vec_models
 from .dinov2.api import load_pretrained_model as load_dinov2_model
 from .dinov2.api import model_name_to_url as dinov2_models
+from .franca.api import load_pretrained_model as load_franca_model
+from .franca.api import model_name_to_url as franca_models
 from .mae.api import load_pretrained_model as load_mae_model
 from .mae.api import model_name_to_url as mae_models
 
@@ -31,6 +34,7 @@ MODEL_TYPE_ALIASES = {
     "capi": "capi",
     "dinov2": "dinov2",
     "dino2": "dinov2",
+    "franca": "franca",
 }
 
 # Prefixes used to auto-detect model type from checkpoint name
@@ -39,6 +43,7 @@ MODEL_TYPE_PREFIXES = {
     "data2vec": ["data2vec2_", "data2vec_"],
     "capi": ["capi_"],
     "dinov2": ["dinov2_"],
+    "franca": ["franca_"],
 }
 
 
@@ -66,6 +71,8 @@ def infer_model_type(model_name: str) -> str | None:
     'capi'
     >>> infer_model_type("data2vec2_vit_large")
     'data2vec'
+    >>> infer_model_type("franca_vitl14")
+    'franca'
     """
     model_name_lower = model_name.lower()
     for model_type, prefixes in MODEL_TYPE_PREFIXES.items():
@@ -91,7 +98,7 @@ def load_pretrained_model(
     Parameters
     ----------
     model_type : str
-        Type of model to load. One of: 'mae', 'data2vec', 'capi', 'dinov2'.
+        Type of model to load. One of: 'mae', 'data2vec', 'capi', 'dinov2', 'franca'.
     model_name : str
         Name of the model variant (e.g., 'vit_base', 'vit_large', 'vit_huge').
     img_size : int, default=224
@@ -119,6 +126,7 @@ def load_pretrained_model(
     >>> model, pretraining_info = load_pretrained_model('data2vec', 'vit_base', img_size=224)
     >>> model, pretraining_info = load_pretrained_model('capi', 'vitl14_in1k', img_size=224)
     >>> model, pretraining_info = load_pretrained_model('dinov2', 'vitl14', img_size=224)
+    >>> model, pretraining_info = load_pretrained_model('franca', 'vitl14', img_size=224)
     """
     # Normalize model type
     model_type = model_type.lower()
@@ -166,6 +174,15 @@ def load_pretrained_model(
             device=device,
             download=download,
         )
+    elif model_type == "franca":
+        model, config = load_franca_model(
+            model_name=model_name,
+            img_size=img_size,
+            drop_path=drop_path,
+            global_pool=global_pool,
+            device=device,
+            download=download,
+        )
     else:
         raise ValueError(f"Unsupported model type: {model_type}")
 
@@ -205,6 +222,7 @@ def get_available_models(model_type=None):
         "data2vec": list(data2vec_models.keys()),
         "capi": list(capi_models.keys()),
         "dinov2": list(dinov2_models.keys()),
+        "franca": list(franca_models.keys()),
     }
 
     if model_type is not None:
