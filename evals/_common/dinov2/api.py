@@ -466,7 +466,7 @@ def load_pretrained_model(
         except Exception as e:
             if not download:
                 raise FileNotFoundError(
-                    f"Could not load DINOv2 model '{model_name}'. " "Set download=True to download from PyTorch Hub."
+                    f"Could not load DINOv2 model '{model_name}'. Set download=True to download from PyTorch Hub."
                 ) from e
             raise RuntimeError(f"Failed to load DINOv2 model '{model_name}' from PyTorch Hub: {e}") from e
 
