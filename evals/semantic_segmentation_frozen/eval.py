@@ -187,7 +187,17 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
         )
         # Apply remove_final_norm (same as init_model does)
         if remove_final_norm:
-            encoder.norm = torch.nn.Identity()
+            # For POST-norm models (e.g. data2vec2), self.norm is the INITIAL norm
+            # (applied before blocks), not a final norm. Removing it would corrupt
+            # the input to the first transformer block.
+            is_post_norm = getattr(encoder, "layer_norm_first", True) is False
+            if is_post_norm:
+                logger.warning(
+                    "Skipping remove_final_norm for POST-norm model: "
+                    "self.norm is the initial norm, not a final norm."
+                )
+            else:
+                encoder.norm = torch.nn.Identity()
         patch_size = encoder.patch_size
         grid_size = encoder.grid_size
     else:
