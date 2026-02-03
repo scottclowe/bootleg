@@ -746,30 +746,33 @@ class VisionTransformer(nn.Module):
 
     def patchify(self, imgs, patch_size=None):
         """
-        imgs: (N, 3, H, W)
-        x: (N, L, patch_size**2 *3)
+        imgs: (N, C, H, W)
+        x: (N, L, patch_size**2 * C)
         """
         p = patch_size or self.patch_embed.patch_size
         assert imgs.shape[2] == imgs.shape[3] and imgs.shape[2] % p == 0
 
+        c = imgs.shape[1]
         h = w = imgs.shape[2] // p
-        x = imgs.reshape(shape=(imgs.shape[0], 3, h, p, w, p))
+        x = imgs.reshape(shape=(imgs.shape[0], c, h, p, w, p))
         x = torch.einsum("nchpwq->nhwpqc", x)
-        x = x.reshape(shape=(imgs.shape[0], h * w, p**2 * 3))
+        x = x.reshape(shape=(imgs.shape[0], h * w, p**2 * c))
         return x
 
-    def unpatchify(self, x, patch_size=None):
+    def unpatchify(self, x, patch_size=None, in_chans=None):
         """
-        x: (N, L, patch_size**2 *3)
-        imgs: (N, 3, H, W)
+        x: (N, L, patch_size**2 * C)
+        imgs: (N, C, H, W)
         """
         p = patch_size or self.patch_embed.patch_size
+        if in_chans is None:
+            in_chans = self.patch_embed.proj.in_channels
         h = w = int(x.shape[1] ** 0.5)
         assert h * w == x.shape[1]
 
-        x = x.reshape(shape=(x.shape[0], h, w, p, p, 3))
+        x = x.reshape(shape=(x.shape[0], h, w, p, p, in_chans))
         x = torch.einsum("nhwpqc->nchpwq", x)
-        imgs = x.reshape(shape=(x.shape[0], 3, h * p, h * p))
+        imgs = x.reshape(shape=(x.shape[0], in_chans, h * p, h * p))
         return imgs
 
     def forward_layers(self, x, masks=None, layers=None):
@@ -899,7 +902,7 @@ class VisionTransformer(nn.Module):
                 # by taking the mean of patches of the image, where each patch is sized the same as the grid size
                 grid_size = imgs.shape[2] // self.patch_size
                 im_grid = self.patchify(imgs, patch_size=grid_size)
-                im_grid = im_grid.reshape(imgs.shape[0], self.patch_size**2, grid_size**2, 3)
+                im_grid = im_grid.reshape(imgs.shape[0], self.patch_size**2, grid_size**2, imgs.shape[1])
                 im_globals = []
                 num_globals = 0
                 if not remove_cls_tokens:
