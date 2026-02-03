@@ -72,7 +72,7 @@ def make_image_dataset(
         logger.info("iNaturalist-2021 dataset created")
     elif u_dataset_name in {"eurosat"}:
         full_dataset = torchvision.datasets.EuroSAT(
-            root=root_path,
+            root=os.path.join(root_path, image_folder),
             transform=transform,
             download=False,
         )
