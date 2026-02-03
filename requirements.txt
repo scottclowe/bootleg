@@ -2,6 +2,7 @@ albumentations
 datasets<4
 einops
 filelock
+h5py
 numpy
 opencv-python
 pyyaml

@@ -28,6 +28,7 @@ fonttools==4.55.8
 frozenlist==1.8.0
 fsspec==2025.3.0
 gitdb==4.0.12
+h5py==3.15.0
 GitPython==3.1.44
 h11==0.16.0
 hatch-vcs==0.4.0
