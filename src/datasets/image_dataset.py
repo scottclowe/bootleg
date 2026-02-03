@@ -70,6 +70,22 @@ def make_image_dataset(
             transform=transform,
         )
         logger.info("iNaturalist-2021 dataset created")
+    elif u_dataset_name in {"eurosat"}:
+        full_dataset = torchvision.datasets.EuroSAT(
+            root=root_path,
+            transform=transform,
+            download=False,
+        )
+        train_fraction = 0.8
+        n_train = int(len(full_dataset) * train_fraction)
+        n_val = len(full_dataset) - n_train
+        train_set, val_set = torch.utils.data.random_split(
+            full_dataset,
+            [n_train, n_val],
+            generator=torch.Generator().manual_seed(42),
+        )
+        dataset = train_set if training else val_set
+        logger.info(f"EuroSAT dataset created (split={'train' if training else 'val'}, n={len(dataset)})")
     elif u_dataset_name in {"galileo"}:
         from .galileo import GalileoDataset
 

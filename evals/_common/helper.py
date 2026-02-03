@@ -71,6 +71,8 @@ def init_model(
     remove_final_norm=False,
     use_sdpa=True,
     checkpoint_key="target_encoder",
+    in_chans=None,
+    adapt_patch_embed=None,
 ):
     encoder_args = {
         "model_name": model_name,
@@ -80,9 +82,13 @@ def init_model(
         "reg_tokens": reg_tokens,
         "use_sdpa": use_sdpa,
         "drop_path_rate": drop_path_rate,
+        "in_chans": in_chans,
     }
     encoder, pretraining_info = load_pretrained(
-        pretrained=pretrained, encoder_args=encoder_args, checkpoint_key=checkpoint_key
+        pretrained=pretrained,
+        encoder_args=encoder_args,
+        checkpoint_key=checkpoint_key,
+        adapt_patch_embed=adapt_patch_embed,
     )
     if remove_final_norm:
         encoder.norm = torch.nn.Identity()

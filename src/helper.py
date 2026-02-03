@@ -82,7 +82,9 @@ def load_checkpoint(
     return encoder, predictor, target_encoder, opt, scaler, epoch, run_id
 
 
-def load_pretrained(pretrained, encoder=None, encoder_args=None, checkpoint_key="target_encoder"):
+def load_pretrained(
+    pretrained, encoder=None, encoder_args=None, checkpoint_key="target_encoder", adapt_patch_embed=None
+):
     logger.info(f"Loading pretrained model from {pretrained}")
     checkpoint = torch.load(pretrained, map_location="cpu")
     pretrained_dict = checkpoint[checkpoint_key]
@@ -106,7 +108,7 @@ def load_pretrained(pretrained, encoder=None, encoder_args=None, checkpoint_key=
             for k in auto_encoder_args:
                 if k not in encoder_args or encoder_args[k] is None:
                     encoder_args[k] = auto_encoder_args[k]
-                elif k not in {"img_size", "use_sdpa"}:
+                elif k not in {"img_size", "use_sdpa", "in_chans"}:
                     if encoder_args[k] != auto_encoder_args[k]:
                         raise ValueError(
                             f"Conflicting encoder architecture key found: '{k}'"
@@ -121,8 +123,12 @@ def load_pretrained(pretrained, encoder=None, encoder_args=None, checkpoint_key=
         if k not in pretrained_dict:
             logger.info(f'key "{k}" could not be found in loaded state dict')
         elif pretrained_dict[k].shape != v.shape:
-            logger.info(f'key "{k}" is of different shape in model and loaded state dict')
-            pretrained_dict[k] = v
+            if k == "patch_embed.proj.weight" and adapt_patch_embed is not None:
+                logger.info(f"Adapting patch embed: extracting channels {adapt_patch_embed}")
+                pretrained_dict[k] = pretrained_dict[k][:, adapt_patch_embed, :, :]
+            else:
+                logger.info(f'key "{k}" is of different shape in model and loaded state dict')
+                pretrained_dict[k] = v
     msg = encoder.load_state_dict(pretrained_dict, strict=True)
     print(encoder)
     logger.info(f"loaded pretrained model with msg: {msg}")

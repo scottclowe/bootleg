@@ -81,6 +81,8 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
     pretrain_folder = args_pretrain["folder"]
     ckp_fname = args_pretrain["checkpoint"]
     use_sdpa = args_pretrain["use_sdpa"] = args_pretrain.get("use_sdpa", True)
+    eval_in_chans = args_pretrain.get("eval_in_chans", None)
+    adapt_patch_embed = args_pretrain.get("adapt_patch_embed", None)
     pretrained_path = os.path.join(pretrain_folder, ckp_fname)
 
     # -- DATA
@@ -219,6 +221,8 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
             remove_final_norm=remove_final_norm,
             checkpoint_key=checkpoint_key,
             use_sdpa=use_sdpa,
+            in_chans=eval_in_chans,
+            adapt_patch_embed=adapt_patch_embed,
         )
     encoder.eval()
     # Ensure encoder is frozen
