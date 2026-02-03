@@ -46,6 +46,7 @@ def make_image_dataset(
     training=True,
     copy_data=False,
     subset_file=None,
+    galileo_bands=None,
 ):
     root_path = os.path.expanduser(root_path)
     u_dataset_name = dataset_name.lower().replace("-", "")
@@ -69,6 +70,16 @@ def make_image_dataset(
             transform=transform,
         )
         logger.info("iNaturalist-2021 dataset created")
+    elif u_dataset_name in {"galileo"}:
+        from .galileo import GalileoDataset
+
+        dataset = GalileoDataset(
+            root_path=root_path,
+            image_folder=image_folder,
+            bands=galileo_bands or "s_t_x",
+            transform=transform,
+        )
+        logger.info("Galileo dataset created")
     else:
         raise ValueError(f"Unrecognized dataset name: {dataset_name}")
     return dataset
@@ -94,6 +105,7 @@ def make_image_dataloader(
     use_multi_epochs_loader=False,
     epoch=None,
     seed=0,
+    galileo_bands=None,
 ):
     if drop_last is None:
         drop_last = training
@@ -107,6 +119,7 @@ def make_image_dataloader(
         training=training,
         copy_data=copy_data,
         subset_file=subset_file,
+        galileo_bands=galileo_bands,
     )
     dist_sampler = torch.utils.data.distributed.DistributedSampler(
         dataset=dataset,

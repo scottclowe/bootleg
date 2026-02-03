@@ -102,6 +102,7 @@ def load_pretrained(pretrained, encoder=None, encoder_args=None, checkpoint_key=
             auto_encoder_args["use_rope"] = checkpoint["config"]["meta"].get("use_rope", False)
             auto_encoder_args["use_layer_scale"] = checkpoint["config"]["meta"].get("use_layer_scale", False)
             auto_encoder_args["use_sdpa"] = checkpoint["config"]["meta"].get("use_sdpa", True)
+            auto_encoder_args["in_chans"] = checkpoint["config"]["meta"].get("in_chans", 3)
             for k in auto_encoder_args:
                 if k not in encoder_args or encoder_args[k] is None:
                     encoder_args[k] = auto_encoder_args[k]
@@ -161,6 +162,7 @@ def init_model(
     use_layer_scale_pred=None,
     layer_scale_init_values=1e-5,
     use_predictor=True,
+    in_chans=3,
 ):
     if pred_reg_tokens is None:
         pred_reg_tokens = reg_tokens
@@ -170,6 +172,7 @@ def init_model(
     encoder = vit.__dict__[model_name](
         img_size=(crop_size, crop_size),
         patch_size=patch_size,
+        in_chans=in_chans,
         cls_tokens=cls_tokens,
         reg_tokens=reg_tokens,
         use_rope=use_rope,
@@ -186,7 +189,7 @@ def init_model(
         if isinstance(target_names[0], str):
             target_names = [target_names]
         num_target_groups = len(target_names)
-        input_dim = (patch_size**2) * 3
+        input_dim = (patch_size**2) * in_chans
         target_dim_per_group = []
         for tn_i in target_names:
             if target_combine_method == "average":

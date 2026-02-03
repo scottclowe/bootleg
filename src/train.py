@@ -46,7 +46,7 @@ from src.masks.inverseblock import MaskCollator as InverseBlockMaskCollator
 from src.masks.multiblock import MaskCollator as MBMaskCollator
 from src.masks.random import MaskCollator as RandomMaskCollator
 from src.masks.utils import apply_masks
-from src.transforms import make_transforms
+from src.transforms import make_galileo_transforms, make_transforms
 from src.utils.distributed import AllReduce, init_distributed
 from src.utils.logging import AverageMeter, CSVLogger, grad_logger, weight_logger
 from src.utils.loss_functions import MSELossNoForward
@@ -123,6 +123,15 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
     torch.backends.cudnn.benchmark = True
 
     # -- DATA
+    dataset_name = args["data"]["dataset_name"] = args["data"].get("dataset_name", "ImageNet1k")
+    galileo_bands = args["data"]["galileo_bands"] = args["data"].get("galileo_bands", "s_t_x")
+    if dataset_name.lower() == "galileo":
+        from src.datasets.galileo import get_galileo_n_channels
+
+        in_chans = get_galileo_n_channels(galileo_bands)
+    else:
+        in_chans = args["meta"].get("in_chans", 3)
+    args["meta"]["in_chans"] = in_chans
     use_gaussian_blur = args["data"]["use_gaussian_blur"]
     use_horizontal_flip = args["data"]["use_horizontal_flip"]
     use_color_distortion = args["data"]["use_color_distortion"]
@@ -353,7 +362,7 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
     )
 
     # -- init model
-    input_dim = (patch_size**2) * 3
+    input_dim = (patch_size**2) * in_chans
     num_global_targets = reg_tokens if target_reg_tokens else 0
     stack_pred_masks = pred_cross_attention
     encoder, predictor = init_model(
@@ -382,6 +391,7 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
         use_layer_scale_pred=use_layer_scale_pred,
         layer_scale_init_values=layer_scale_init_values,
         use_predictor=use_predictor,
+        in_chans=in_chans,
     )
     target_encoder = copy.deepcopy(encoder)
     if zero_init_teacher:
@@ -481,25 +491,36 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
         raise ValueError(f"Unknown mask strategy: {mask_strategy}")
     n_step_forward_mask_collator = 0
     if load_model:
-        _ipe_estimate = 1281167 // total_batch_size  # Correct for ImageNet-1k; other datasets not yet implemented
+        _dataset_sizes = {"imagenet1k": 1281167, "galileo": 127155}
+        _ds_size = _dataset_sizes.get(dataset_name.lower(), 1281167)
+        _ipe_estimate = _ds_size // total_batch_size
         n_step_forward_mask_collator = start_epoch * _ipe_estimate
         for _ in range(n_step_forward_mask_collator):
             mask_collator.step()
 
-    transform = make_transforms(
-        crop_size=crop_size,
-        crop_scale=crop_scale,
-        gaussian_blur=use_gaussian_blur,
-        horizontal_flip=use_horizontal_flip,
-        color_distortion=use_color_distortion,
-        color_jitter=color_jitter,
-        interpolation=interpolation,
-    )
+    if dataset_name.lower() == "galileo":
+        transform = make_galileo_transforms(
+            crop_size=crop_size,
+            crop_scale=crop_scale,
+            horizontal_flip=use_horizontal_flip,
+            interpolation=interpolation,
+        )
+    else:
+        transform = make_transforms(
+            crop_size=crop_size,
+            crop_scale=crop_scale,
+            gaussian_blur=use_gaussian_blur,
+            horizontal_flip=use_horizontal_flip,
+            color_distortion=use_color_distortion,
+            color_jitter=color_jitter,
+            interpolation=interpolation,
+        )
 
     # -- init data-loaders/samplers
     _, unsupervised_loader, unsupervised_sampler = make_image_dataloader(
         transform=transform,
         batch_size=batch_size,
+        dataset_name=dataset_name,
         collator=mask_collator,
         pin_mem=pin_mem,
         training=True,
@@ -515,6 +536,7 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
         use_multi_epochs_loader=use_multi_epochs_loader,
         epoch=start_epoch,
         seed=global_seed,
+        galileo_bands=galileo_bands,
     )
     ipe = len(unsupervised_loader)
 
@@ -1235,7 +1257,7 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
                         log_dict["Pretraining/stepwise/error/max"] = error_bounds[1]
                     for k in u_target_names:
                         log_dict[f"Pretraining/stepwise/{loss_name_sh}/{k}"] = loss_component_meters[k].val
-                    if itr <= log_freq:
+                    if itr <= log_freq and in_chans <= 3:
                         log_dict["Pretraining/stepwise/stimuli"] = wandb.Image(imgs_cpu[:8])
                     # Send to wandb
                     wandb.log(log_dict, step=total_batches)

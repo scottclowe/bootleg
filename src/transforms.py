@@ -61,6 +61,23 @@ def make_transforms(
     return transform
 
 
+def make_galileo_transforms(
+    crop_size=96,
+    crop_scale=(0.3, 1.0),
+    horizontal_flip=False,
+    interpolation="bilinear",
+):
+    """Transforms for multi-channel tensor data (no PIL conversion)."""
+    from torchvision.transforms import v2
+
+    torch_interpolation = _str_to_torch_interpolation[interpolation]
+    transform_list = []
+    transform_list.append(v2.RandomResizedCrop(crop_size, scale=crop_scale, interpolation=torch_interpolation))
+    if horizontal_flip:
+        transform_list.append(v2.RandomHorizontalFlip())
+    return v2.Compose(transform_list)
+
+
 class GaussianBlur(object):
     def __init__(self, p=0.5, radius_min=0.1, radius_max=2.0):
         self.prob = p
