@@ -100,6 +100,7 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
     normalization = args_data["normalization"] = args_data.get("normalization", None)
     persistent_workers = args_data["persistent_workers"] = args_data.get("persistent_workers", True)
     use_multi_epochs_loader = args_data["use_multi_epochs_loader"] = args_data.get("use_multi_epochs_loader", False)
+    random_rotation_90 = args_data["random_rotation_90"] = args_data.get("random_rotation_90", False)
 
     # -- OPTIMIZATION
     args_opt = args_eval["optimization"]
@@ -392,6 +393,7 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
         use_multi_epochs_loader=use_multi_epochs_loader,
         epoch=start_epoch,
         seed=global_seed,
+        random_rotation_90=random_rotation_90,
     )
     val_loader = make_dataloader(
         dataset_name=dataset_name,
@@ -926,6 +928,7 @@ def make_dataloader(
     use_multi_epochs_loader=False,
     epoch=None,
     seed=0,
+    random_rotation_90=False,
 ):
     if normalization is None:
         normalization = DEFAULT_NORMALIZATION
@@ -951,6 +954,21 @@ def make_dataloader(
                 transforms.CenterCrop(size=resolution),
                 transforms.ToTensor(),
                 transforms.Normalize(normalization[0], normalization[1]),
+            ]
+        )
+
+    if training and random_rotation_90:
+        transform = transforms.Compose(
+            [
+                transform,
+                transforms.RandomChoice(
+                    [
+                        torch.nn.Identity(),
+                        transforms.Lambda(lambda x: torch.rot90(x, 1, [1, 2])),
+                        transforms.Lambda(lambda x: torch.rot90(x, 2, [1, 2])),
+                        transforms.Lambda(lambda x: torch.rot90(x, 3, [1, 2])),
+                    ]
+                ),
             ]
         )
 
