@@ -1,0 +1,52 @@
+eval_name: domain_generalization
+resume_checkpoint: false
+logging:
+  use_wandb: true
+data:
+  root_path: ~/datasets/
+  resolution: 224
+  crop_scale: [0.08, 1.0]
+  num_workers: 8
+domain_generalization:
+  dataset: pacs
+optimization:
+  num_epochs: 50
+  batch_size: 256
+  use_bfloat16: bfloat16
+  use_grad_scaler: false
+classifiers:
+  - classifier_type: linear
+    batchnorm_after_average: true
+    batchnorm_before_average: false
+    ipe_scale: 1.0
+    lr_final: 0.0
+    lr_ref: 0.001
+    lr_start: 0.0002
+    warmup: 5
+    wd_final: 0.004
+    wd_ref: 0.004
+  - classifier_type: linear
+    batchnorm_after_average: true
+    batchnorm_before_average: false
+    ipe_scale: 1.0
+    lr_final: 0.0
+    lr_ref: 0.002
+    lr_start: 0.0002
+    warmup: 5
+    wd_final: 0.004
+    wd_ref: 0.004
+  - classifier_type: linear
+    batchnorm_after_average: true
+    batchnorm_before_average: false
+    ipe_scale: 1.0
+    lr_final: 0.0
+    lr_ref: 0.004
+    lr_start: 0.0002
+    warmup: 5
+    wd_final: 0.004
+    wd_ref: 0.004
+pretrain:
+  checkpoint_key: target_encoder
+  use_sdpa: true
+  folder: checkpoints/in1k_vits16_ep300
+  checkpoint: model-latest.pth.tar

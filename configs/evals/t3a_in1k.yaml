@@ -1,0 +1,53 @@
+eval_name: t3a
+resume_checkpoint: true
+logging:
+  use_wandb: true
+data:
+  root_path: ~/datasets/
+  image_folder: imagenet/
+  num_classes: 1000
+  resolution: 224
+  dataset_name: ImageNet-1k
+  num_workers: 16
+  auto_augment: false
+  crop_scale: [0.3, 1.0]
+  interpolation: bicubic
+  re_prob: 0.0
+  persistent_workers: false
+  use_multi_epochs_loader: false
+t3a:
+  filter_k: 100
+  eval_datasets:
+    - imagenet-v2
+    - imagenet-r
+    - imagenet-sketch
+  eval_imagenet_c: true
+  imagenet_c_severities: [3, 5]
+  # Evaluate a representative subset of corruptions to save time
+  imagenet_c_corruptions:
+    - gaussian_noise
+    - defocus_blur
+    - snow
+    - contrast
+    - jpeg_compression
+optimization:
+  num_epochs: 50
+  batch_size: 1024
+  use_bfloat16: bfloat16
+  use_grad_scaler: false
+classifiers:
+  - classifier_type: linear
+    batchnorm_after_average: true
+    batchnorm_before_average: false
+    ipe_scale: 1.0
+    lr_final: 0.0
+    lr_ref: 0.001
+    lr_start: 0.0002
+    warmup: 5
+    wd_final: 0.004
+    wd_ref: 0.004
+pretrain:
+  checkpoint_key: target_encoder
+  use_sdpa: true
+  folder: checkpoints/in1k_vits16_ep300
+  checkpoint: model-latest.pth.tar

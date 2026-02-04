@@ -86,6 +86,86 @@ def make_image_dataset(
         )
         dataset = train_set if training else val_set
         logger.info(f"EuroSAT dataset created (split={'train' if training else 'val'}, n={len(dataset)})")
+    elif u_dataset_name.startswith("imagenetc"):
+        # ImageNet-C corruption robustness benchmark
+        # Supports: imagenetc, imagenetc{corruption}, imagenetc{corruption}{severity}
+        from .api import IMAGENET_C_CORRUPTION_TYPES
+
+        base_root = os.path.join(root_path, image_folder if image_folder else "imagenet-c")
+        suffix = u_dataset_name[len("imagenetc") :]
+        corruption_type = None
+        severity = None
+        if suffix:
+            if suffix[-1].isdigit():
+                severity = int(suffix[-1])
+                corruption_type = suffix[:-1] if len(suffix) > 1 else None
+            else:
+                corruption_type = suffix
+
+        if corruption_type is not None:
+            corruption_matches = [c for c in IMAGENET_C_CORRUPTION_TYPES if c.replace("_", "") == corruption_type]
+            if not corruption_matches:
+                raise ValueError(f"Unrecognised ImageNet-C corruption type: {corruption_type}")
+            corruption_type = corruption_matches[0]
+
+        if corruption_type is not None and severity is not None:
+            corruption_root = os.path.join(base_root, corruption_type, str(severity))
+            dataset = torchvision.datasets.ImageFolder(corruption_root, transform=transform)
+        elif corruption_type is not None:
+            datasets = []
+            for sev in range(1, 6):
+                corruption_root = os.path.join(base_root, corruption_type, str(sev))
+                datasets.append(torchvision.datasets.ImageFolder(corruption_root, transform=transform))
+            dataset = torch.utils.data.ConcatDataset(datasets)
+        else:
+            datasets = []
+            for ct in IMAGENET_C_CORRUPTION_TYPES:
+                for sev in range(1, 6):
+                    corruption_root = os.path.join(base_root, ct, str(sev))
+                    datasets.append(torchvision.datasets.ImageFolder(corruption_root, transform=transform))
+            dataset = torch.utils.data.ConcatDataset(datasets)
+        logger.info(f"ImageNet-C dataset created (corruption={corruption_type}, severity={severity})")
+
+    elif u_dataset_name in {"imagenetv2", "imagenetv2matchedfrequency"}:
+        v2_folder = image_folder if image_folder else "imagenetv2/imagenetv2-matched-frequency-format-val"
+        dataset = torchvision.datasets.ImageFolder(
+            os.path.join(root_path, v2_folder),
+            transform=transform,
+        )
+        logger.info("ImageNet-V2 dataset created")
+
+    elif u_dataset_name in {"imagenetr", "imagenetrendition"}:
+        r_folder = image_folder if image_folder else "imagenet-r"
+        dataset = torchvision.datasets.ImageFolder(
+            os.path.join(root_path, r_folder),
+            transform=transform,
+        )
+        logger.info("ImageNet-R dataset created")
+
+    elif u_dataset_name == "imagenetsketch":
+        sketch_folder = image_folder if image_folder else "imagenet-sketch"
+        dataset = torchvision.datasets.ImageFolder(
+            os.path.join(root_path, sketch_folder),
+            transform=transform,
+        )
+        logger.info("ImageNet-Sketch dataset created")
+
+    elif u_dataset_name == "imageneta":
+        a_folder = image_folder if image_folder else "imagenet-a"
+        dataset = torchvision.datasets.ImageFolder(
+            os.path.join(root_path, a_folder),
+            transform=transform,
+        )
+        logger.info("ImageNet-A dataset created")
+
+    elif u_dataset_name == "imageneto":
+        o_folder = image_folder if image_folder else "imagenet-o"
+        dataset = torchvision.datasets.ImageFolder(
+            os.path.join(root_path, o_folder),
+            transform=transform,
+        )
+        logger.info("ImageNet-O dataset created")
+
     elif u_dataset_name in {"galileo"}:
         from .galileo import GalileoDataset
 

@@ -87,7 +87,17 @@ def image_dataset_sizes(dataset):
         img_size = None
         num_channels = 3
 
+    elif dataset == "imageneta":
+        num_classes = 200
+        img_size = None
+        num_channels = 3
+
     elif dataset == "imagenetsketch":
+        num_classes = 1000
+        img_size = None
+        num_channels = 3
+
+    elif dataset.startswith("imagenetc"):
         num_classes = 1000
         img_size = None
         num_channels = 3
@@ -191,6 +201,26 @@ def image_dataset_sizes(dataset):
     elif dataset == "breakhis":
         num_classes = 32
         img_size = (700, 460)
+        num_channels = 3
+
+    elif dataset == "pacs":
+        num_classes = 7
+        img_size = None
+        num_channels = 3
+
+    elif dataset == "vlcs":
+        num_classes = 5
+        img_size = None
+        num_channels = 3
+
+    elif dataset == "officehome":
+        num_classes = 65
+        img_size = None
+        num_channels = 3
+
+    elif dataset == "terraincognita":
+        num_classes = 10
+        img_size = None
         num_channels = 3
 
     else:
@@ -319,6 +349,92 @@ def fetch_image_dataset(
         dataset_train = None
         dataset_val = None
         dataset_test = torchvision.datasets.ImageFolder(root, transform=transform_eval)
+
+    elif dataset == "imageneta":
+        if root:
+            pass
+        else:
+            root = "~/Datasets"
+        root = os.path.expanduser(root)
+        root = os.path.join(root, "imagenet-a")
+        dataset_train = None
+        dataset_val = None
+        dataset_test = torchvision.datasets.ImageFolder(root, transform=transform_eval)
+
+    elif dataset.startswith("imagenetc"):
+        if root:
+            pass
+        else:
+            root = "~/Datasets"
+        root = os.path.expanduser(root)
+        base_root = os.path.join(root, "imagenet-c")
+
+        # Parse corruption type and severity from dataset name
+        # Formats: "imagenetc", "imagenetc{corruption}", "imagenetc{corruption}{severity}"
+        suffix = dataset[len("imagenetc") :]
+        corruption_type = None
+        severity = None
+        if suffix:
+            # Check if the last character is a digit (severity level)
+            if suffix[-1].isdigit():
+                severity = int(suffix[-1])
+                corruption_type = suffix[:-1] if len(suffix) > 1 else None
+            else:
+                corruption_type = suffix
+
+        # Map short names to directory names
+        CORRUPTION_TYPES = [
+            "gaussian_noise",
+            "shot_noise",
+            "impulse_noise",
+            "defocus_blur",
+            "glass_blur",
+            "motion_blur",
+            "zoom_blur",
+            "snow",
+            "frost",
+            "fog",
+            "brightness",
+            "contrast",
+            "elastic_transform",
+            "pixelate",
+            "jpeg_compression",
+        ]
+
+        if corruption_type is not None:
+            # Normalize: remove underscores that were already stripped
+            corruption_matches = [c for c in CORRUPTION_TYPES if c.replace("_", "") == corruption_type]
+            if not corruption_matches:
+                raise ValueError(
+                    f"Unrecognised ImageNet-C corruption type: {corruption_type}. " f"Valid types: {CORRUPTION_TYPES}"
+                )
+            corruption_type = corruption_matches[0]
+
+        if corruption_type is not None and severity is not None:
+            # Single corruption + severity
+            corruption_root = os.path.join(base_root, corruption_type, str(severity))
+            dataset_train = None
+            dataset_val = None
+            dataset_test = torchvision.datasets.ImageFolder(corruption_root, transform=transform_eval)
+        elif corruption_type is not None:
+            # Single corruption, all severities concatenated
+            datasets = []
+            for sev in range(1, 6):
+                corruption_root = os.path.join(base_root, corruption_type, str(sev))
+                datasets.append(torchvision.datasets.ImageFolder(corruption_root, transform=transform_eval))
+            dataset_train = None
+            dataset_val = None
+            dataset_test = torch.utils.data.ConcatDataset(datasets)
+        else:
+            # All corruptions, all severities concatenated
+            datasets = []
+            for ct in CORRUPTION_TYPES:
+                for sev in range(1, 6):
+                    corruption_root = os.path.join(base_root, ct, str(sev))
+                    datasets.append(torchvision.datasets.ImageFolder(corruption_root, transform=transform_eval))
+            dataset_train = None
+            dataset_val = None
+            dataset_test = torch.utils.data.ConcatDataset(datasets)
 
     elif dataset in ["imagenetr", "imagenetrendition"]:
         if root:
@@ -795,6 +911,72 @@ def fetch_image_dataset(
         )
         dataset_val = None
 
+    elif dataset == "pacs":
+        # PACS dataset: 4 domains (photo, art_painting, cartoon, sketch), 7 classes
+        # Expected directory structure: {root}/PACS/{domain}/{class}/
+        if not root:
+            root = "~/Datasets"
+        root = os.path.expanduser(root)
+        root = os.path.join(root, "PACS")
+        # Load all domains as a single dataset (domain splitting handled by eval)
+        PACS_DOMAINS = ["photo", "art_painting", "cartoon", "sketch"]
+        datasets = []
+        for domain in PACS_DOMAINS:
+            domain_path = os.path.join(root, domain)
+            ds = torchvision.datasets.ImageFolder(domain_path, transform=transform_train)
+            datasets.append(ds)
+        dataset_train = torch.utils.data.ConcatDataset(datasets)
+        dataset_val = None
+        dataset_test = None
+
+    elif dataset == "vlcs":
+        # VLCS dataset: 4 domains (Caltech101, LabelMe, SUN09, VOCPascal2007), 5 classes
+        if not root:
+            root = "~/Datasets"
+        root = os.path.expanduser(root)
+        root = os.path.join(root, "VLCS")
+        VLCS_DOMAINS = ["Caltech101", "LabelMe", "SUN09", "VOCPascal2007"]
+        datasets = []
+        for domain in VLCS_DOMAINS:
+            domain_path = os.path.join(root, domain)
+            ds = torchvision.datasets.ImageFolder(domain_path, transform=transform_train)
+            datasets.append(ds)
+        dataset_train = torch.utils.data.ConcatDataset(datasets)
+        dataset_val = None
+        dataset_test = None
+
+    elif dataset == "officehome":
+        # OfficeHome dataset: 4 domains (Art, Clipart, Product, Real_World), 65 classes
+        if not root:
+            root = "~/Datasets"
+        root = os.path.expanduser(root)
+        root = os.path.join(root, "OfficeHome")
+        OH_DOMAINS = ["Art", "Clipart", "Product", "Real_World"]
+        datasets = []
+        for domain in OH_DOMAINS:
+            domain_path = os.path.join(root, domain)
+            ds = torchvision.datasets.ImageFolder(domain_path, transform=transform_train)
+            datasets.append(ds)
+        dataset_train = torch.utils.data.ConcatDataset(datasets)
+        dataset_val = None
+        dataset_test = None
+
+    elif dataset == "terraincognita":
+        # TerraIncognita dataset: 4 camera-trap locations, 10 classes
+        if not root:
+            root = "~/Datasets"
+        root = os.path.expanduser(root)
+        root = os.path.join(root, "terra_incognita")
+        TI_DOMAINS = ["location_38", "location_43", "location_46", "location_100"]
+        datasets = []
+        for domain in TI_DOMAINS:
+            domain_path = os.path.join(root, domain)
+            ds = torchvision.datasets.ImageFolder(domain_path, transform=transform_train)
+            datasets.append(ds)
+        dataset_train = torch.utils.data.ConcatDataset(datasets)
+        dataset_val = None
+        dataset_test = None
+
     elif dataset.startswith("breakhis"):
         from zs_ssl_clustering.datasets.breakhis import BreakHis
 
@@ -1004,6 +1186,85 @@ def create_train_val_split(
     dataset_train = torch.utils.data.Subset(dataset_train, train_indices)
     dataset_val = torch.utils.data.Subset(dataset_val, val_indices)
     return dataset_train, dataset_val
+
+
+DOMAINBED_DATASETS = {
+    "pacs": {
+        "domains": ["photo", "art_painting", "cartoon", "sketch"],
+        "num_classes": 7,
+        "subdir": "PACS",
+    },
+    "vlcs": {
+        "domains": ["Caltech101", "LabelMe", "SUN09", "VOCPascal2007"],
+        "num_classes": 5,
+        "subdir": "VLCS",
+    },
+    "officehome": {
+        "domains": ["Art", "Clipart", "Product", "Real_World"],
+        "num_classes": 65,
+        "subdir": "OfficeHome",
+    },
+    "terraincognita": {
+        "domains": ["location_38", "location_43", "location_46", "location_100"],
+        "num_classes": 10,
+        "subdir": "terra_incognita",
+    },
+}
+
+
+IMAGENET_C_CORRUPTION_TYPES = [
+    "gaussian_noise",
+    "shot_noise",
+    "impulse_noise",
+    "defocus_blur",
+    "glass_blur",
+    "motion_blur",
+    "zoom_blur",
+    "snow",
+    "frost",
+    "fog",
+    "brightness",
+    "contrast",
+    "elastic_transform",
+    "pixelate",
+    "jpeg_compression",
+]
+
+
+def fetch_domainbed_datasets(dataset, root=None, transform=None):
+    r"""
+    Fetch per-domain datasets for a DomainBed benchmark.
+
+    Parameters
+    ----------
+    dataset : str
+        Name of the DomainBed dataset (pacs, vlcs, officehome, terraincognita).
+    root : str, optional
+        Root directory for datasets.
+    transform : callable, optional
+        Transform to apply to images.
+
+    Returns
+    -------
+    domain_datasets : dict
+        Mapping from domain name to ImageFolder dataset.
+    """
+    dataset_key = dataset.lower().replace("-", "").replace("_", "").replace(" ", "")
+    if dataset_key not in DOMAINBED_DATASETS:
+        raise ValueError(
+            f"Unrecognised DomainBed dataset: {dataset}. " f"Valid options: {list(DOMAINBED_DATASETS.keys())}"
+        )
+    info = DOMAINBED_DATASETS[dataset_key]
+    if not root:
+        root = "~/Datasets"
+    root = os.path.expanduser(root)
+    base_path = os.path.join(root, info["subdir"])
+
+    domain_datasets = {}
+    for domain in info["domains"]:
+        domain_path = os.path.join(base_path, domain)
+        domain_datasets[domain] = torchvision.datasets.ImageFolder(domain_path, transform=transform)
+    return domain_datasets
 
 
 def get_dataset_labels(dataset):
