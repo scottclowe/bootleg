@@ -146,6 +146,4 @@ pretrain:
   use_sdpa: true
   folder: checkpoints/galileo_vits16
   checkpoint: jepa-latest.pth.tar
-  # For 13ch->3ch adaptation, uncomment:
-  # eval_in_chans: 3
-  # adapt_patch_embed: [4, 3, 2]  # S2 B4(R), B3(G), B2(B) indices in s_t_x
+  eval_in_chans: 3

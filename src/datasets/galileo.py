@@ -96,6 +96,29 @@ def get_galileo_n_channels(bands):
     return BAND_PRESETS[bands]["n_channels"]
 
 
+# s_t_x indices for Sentinel-2 RGB bands: B4(Red), B3(Green), B2(Blue)
+S_T_X_RGB_INDICES = [4, 3, 2]
+
+
+def get_galileo_rgb_channel_indices(bands):
+    """Return the positions of RGB channels within a given band preset.
+
+    For a model pretrained on the given band preset, returns the indices into
+    the model's input channels that correspond to R, G, B (Sentinel-2 B4, B3, B2).
+
+    Returns None if the preset does not contain all three RGB bands.
+    """
+    if bands not in BAND_PRESETS:
+        raise ValueError(f"Unknown Galileo band preset: {bands!r}. Available: {sorted(BAND_PRESETS.keys())}")
+    s_t_x_idx = BAND_PRESETS[bands]["s_t_x_idx"]
+    if s_t_x_idx is None:
+        return None
+    try:
+        return [s_t_x_idx.index(i) for i in S_T_X_RGB_INDICES]
+    except ValueError:
+        return None
+
+
 class GalileoDataset(torch.utils.data.Dataset):
     """
     Galileo satellite imagery dataset.

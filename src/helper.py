@@ -119,6 +119,20 @@ def load_pretrained(
 
     pretrained_dict = {k.replace("module.", ""): v for k, v in pretrained_dict.items()}
     pretrained_dict = {k.replace("backbone.", ""): v for k, v in pretrained_dict.items()}
+    # Auto-compute adapt_patch_embed from checkpoint metadata if not explicitly provided
+    if adapt_patch_embed is None and "config" in checkpoint:
+        ckpt_config = checkpoint["config"]
+        if ckpt_config.get("data", {}).get("dataset_name", "").lower() == "galileo":
+            galileo_bands = ckpt_config["data"].get("galileo_bands", "s_t_x")
+            from src.datasets.galileo import get_galileo_rgb_channel_indices
+
+            adapt_patch_embed = get_galileo_rgb_channel_indices(galileo_bands)
+            if adapt_patch_embed is not None:
+                logger.info(
+                    f"Auto-detected adapt_patch_embed={adapt_patch_embed}"
+                    f" from Galileo band preset '{galileo_bands}'"
+                )
+
     for k, v in encoder.state_dict().items():
         if k not in pretrained_dict:
             logger.info(f'key "{k}" could not be found in loaded state dict')

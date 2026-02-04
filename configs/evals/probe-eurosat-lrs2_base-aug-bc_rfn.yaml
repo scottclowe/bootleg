@@ -1202,3 +1202,4 @@ pretrain:
   use_sdpa: true
   folder: checkpoints/in1k_vits16_ep300
   checkpoint: model-latest.pth.tar  # name of pretrained model file inside folder
+  eval_in_chans: 3
