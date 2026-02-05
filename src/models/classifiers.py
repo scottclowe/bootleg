@@ -1,4 +1,7 @@
+from functools import partial
+
 import torch
+from torch import nn
 
 from src.models.attentive_pooler import AttentiveClassifier
 
@@ -27,14 +30,19 @@ class TransformerBatchNorm(torch.nn.Module):
 
 
 class CLSClassifier(torch.nn.Module):
-    def __init__(self, embed_dim, num_classes, cls_tokens=1):
+    def __init__(self, embed_dim, num_classes, cls_tokens=1, norm_layer=None):
         super().__init__()
         self.cls_tokens = cls_tokens
+        if norm_layer is None:
+            self.norm = nn.Identity()
+        else:
+            self.norm = norm_layer(embed_dim * cls_tokens)
         self.fc = torch.nn.Linear(embed_dim * cls_tokens, num_classes)
 
     def forward(self, x):
         x = x[:, : self.cls_tokens]
         x = x.flatten(1)
+        x = self.norm(x)
         return self.fc(x)
 
 
@@ -108,10 +116,23 @@ def make_classifier_head(classifier_type, ckwargs, encoder, num_cls_tokens=None,
             prefix_tokens_use = num_cls_tokens
             classifier_code = classifier_type_sh = "CLS"
 
+        norm_layer_name = ckwargs.get("norm", None)
+        if not norm_layer_name:
+            norm_layer = None
+        elif norm_layer_name == "batchnorm":
+            norm_layer = partial(nn.BatchNorm1d, affine=False)
+            classifier_type_sh += "-B"
+        elif norm_layer_name == "layernorm":
+            norm_layer = partial(nn.LayerNorm, elementwise_affine=False)
+            classifier_type_sh += "-N"
+        else:
+            raise ValueError(f"Unsupported norm layer type: {norm_layer_name}")
+
         if prefix_tokens_use < 1:
             print(f"Invalid number of CLS tokens: {prefix_tokens_use}. Skipping CLS classifier.")
             return None, None
 
-        classifier = CLSClassifier(encoder.embed_dim, num_classes, cls_tokens=prefix_tokens_use)
+        classifier = CLSClassifier(encoder.embed_dim, num_classes, cls_tokens=prefix_tokens_use, norm_layer=norm_layer)
+        classifier = torch.nn.SyncBatchNorm.convert_sync_batchnorm(classifier)
 
     return classifier, (classifier_type, classifier_type_sh, classifier_code)
