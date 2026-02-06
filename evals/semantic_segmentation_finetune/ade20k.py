@@ -37,7 +37,7 @@ class ADE(Dataset):
         cutout_holes=(1, 1),
         cutout_prob=0.0,
     ):
-        self.dataset = load_dataset("dankyr/ade20k", split=split)
+        self.dataset = load_dataset("dankyr/ade20k", split=split, trust_remote_code=True)
         self.split = split
         self.ignore_index = IGNORE_CLASS_INDEX
 
