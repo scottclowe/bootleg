@@ -12,6 +12,8 @@ import torch
 import torch.nn as nn
 from tqdm import tqdm
 
+from src.utils.distributed import concat_all_gather
+
 logger = logging.getLogger(__name__)
 
 
@@ -93,6 +95,8 @@ def extract_features_single_layer(
     amp_dtype: Optional[torch.dtype] = None,
     max_samples: Optional[int] = None,
     show_progress: bool = True,
+    world_size: int = 1,
+    rank: int = 0,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """
     Extract final-layer features from encoder.
@@ -102,7 +106,7 @@ def extract_features_single_layer(
     encoder : nn.Module
         Vision transformer encoder.
     dataloader : torch.utils.data.DataLoader
-        Data loader for images.
+        Data loader for images (should use DistributedSampler for DDP).
     device : torch.device
         Device to use.
     amp_dtype : torch.dtype, optional
@@ -111,22 +115,31 @@ def extract_features_single_layer(
         Maximum number of samples to extract. If None, extract all.
     show_progress : bool, default=True
         Whether to show progress bar.
+    world_size : int, default=1
+        Number of distributed processes.
+    rank : int, default=0
+        Rank of current process.
 
     Returns
     -------
     features : torch.Tensor
-        Features of shape (N, D).
+        Features of shape (N, D). Gathered from all ranks if world_size > 1.
     labels : torch.Tensor
-        Labels of shape (N,).
+        Labels of shape (N,). Gathered from all ranks if world_size > 1.
     """
     encoder.eval()
     use_amp = amp_dtype is not None
 
+    # Get dataset length for deduplication when using DistributedSampler
+    dataset_length = len(dataloader.dataset)
+    if max_samples is not None:
+        dataset_length = min(dataset_length, max_samples)
+
     all_features = []
     all_labels = []
-    total_samples = 0
+    running_total_samples = 0
 
-    iterator = tqdm(dataloader, desc="Extracting features") if show_progress else dataloader
+    iterator = tqdm(dataloader, desc="Extracting features", disable=(rank != 0 or not show_progress))
 
     with torch.no_grad():
         for batch in iterator:
@@ -134,6 +147,7 @@ def extract_features_single_layer(
 
             with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
                 imgs = imgs.to(device, non_blocking=True)
+                labels = labels.to(device, non_blocking=True)
 
                 # Handle different encoder types
                 encoder_kwargs = {}
@@ -164,19 +178,28 @@ def extract_features_single_layer(
                         # Mean pool patch tokens
                         features = features.mean(dim=1)
 
-            all_features.append(features.cpu())
-            all_labels.append(labels)
-            total_samples += len(labels)
+            # Gather from all ranks if distributed
+            if world_size > 1:
+                all_feats = concat_all_gather(features)
+                all_labs = concat_all_gather(labels)
+            else:
+                all_feats = features
+                all_labs = labels
 
-            if max_samples is not None and total_samples >= max_samples:
+            # Trim duplicates from DistributedSampler padding
+            real_samples = min(len(all_labs), dataset_length - running_total_samples)
+            all_feats = all_feats[:real_samples]
+            all_labs = all_labs[:real_samples]
+
+            all_features.append(all_feats.cpu())
+            all_labels.append(all_labs.cpu())
+            running_total_samples += real_samples
+
+            if running_total_samples >= dataset_length:
                 break
 
     features = torch.cat(all_features, dim=0)
     labels = torch.cat(all_labels, dim=0)
-
-    if max_samples is not None:
-        features = features[:max_samples]
-        labels = labels[:max_samples]
 
     return features, labels
 
@@ -189,6 +212,8 @@ def extract_features_multilayer(
     amp_dtype: Optional[torch.dtype] = None,
     max_samples: Optional[int] = None,
     show_progress: bool = True,
+    world_size: int = 1,
+    rank: int = 0,
 ) -> Dict[str, Tuple[torch.Tensor, torch.Tensor]]:
     """
     Extract features from multiple hidden layers of encoder.
@@ -198,7 +223,7 @@ def extract_features_multilayer(
     encoder : nn.Module
         Vision transformer encoder with forward_layers() method.
     dataloader : torch.utils.data.DataLoader
-        Data loader for images.
+        Data loader for images (should use DistributedSampler for DDP).
     layers : list of str
         Layer names to extract, e.g., ["block2.out", "block5.out", "final"].
     device : torch.device
@@ -209,16 +234,25 @@ def extract_features_multilayer(
         Maximum number of samples to extract. If None, extract all.
     show_progress : bool, default=True
         Whether to show progress bar.
+    world_size : int, default=1
+        Number of distributed processes.
+    rank : int, default=0
+        Rank of current process.
 
     Returns
     -------
     dict
         Mapping from layer name to (features, labels) tuple.
-        features: torch.Tensor of shape (N, D)
-        labels: torch.Tensor of shape (N,)
+        features: torch.Tensor of shape (N, D). Gathered from all ranks if world_size > 1.
+        labels: torch.Tensor of shape (N,). Gathered from all ranks if world_size > 1.
     """
     encoder.eval()
     use_amp = amp_dtype is not None
+
+    # Get dataset length for deduplication when using DistributedSampler
+    dataset_length = len(dataloader.dataset)
+    if max_samples is not None:
+        dataset_length = min(dataset_length, max_samples)
 
     # Check if encoder supports forward_layers
     has_forward_layers = hasattr(encoder, "forward_layers")
@@ -235,9 +269,9 @@ def extract_features_multilayer(
     # Initialize storage
     layer_features = {layer: [] for layer in layers}
     all_labels = []
-    total_samples = 0
+    running_total_samples = 0
 
-    iterator = tqdm(dataloader, desc="Extracting multi-layer features") if show_progress else dataloader
+    iterator = tqdm(dataloader, desc="Extracting multi-layer features", disable=(rank != 0 or not show_progress))
 
     with torch.no_grad():
         for batch in iterator:
@@ -245,6 +279,7 @@ def extract_features_multilayer(
 
             with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
                 imgs = imgs.to(device, non_blocking=True)
+                labels = labels.to(device, non_blocking=True)
 
                 if has_forward_layers:
                     # Use forward_layers for efficient multi-layer extraction
@@ -266,30 +301,47 @@ def extract_features_multilayer(
                                 else:
                                     feat = feat.mean(dim=1)
 
+                            # Gather from all ranks if distributed
+                            if world_size > 1:
+                                feat = concat_all_gather(feat)
+
                             layer_features[layer].append(feat.cpu())
                 else:
                     # Fallback: use hooks for models without forward_layers
                     features_dict = _extract_with_hooks(encoder, imgs, layers)
                     for layer, feat in features_dict.items():
+                        # Gather from all ranks if distributed
+                        if world_size > 1:
+                            feat = concat_all_gather(feat)
                         layer_features[layer].append(feat.cpu())
 
-            all_labels.append(labels)
-            total_samples += len(labels)
+            # Gather labels from all ranks
+            if world_size > 1:
+                all_labs = concat_all_gather(labels)
+            else:
+                all_labs = labels
 
-            if max_samples is not None and total_samples >= max_samples:
+            # Trim duplicates from DistributedSampler padding
+            real_samples = min(len(all_labs), dataset_length - running_total_samples)
+
+            # Trim features for each layer
+            for layer in layers:
+                if layer_features[layer]:
+                    layer_features[layer][-1] = layer_features[layer][-1][:real_samples]
+
+            all_labels.append(all_labs[:real_samples].cpu())
+            running_total_samples += real_samples
+
+            if running_total_samples >= dataset_length:
                 break
 
     # Concatenate all batches
     labels = torch.cat(all_labels, dim=0)
-    if max_samples is not None:
-        labels = labels[:max_samples]
 
     results = {}
     for layer in layers:
         if layer_features[layer]:
             feat = torch.cat(layer_features[layer], dim=0)
-            if max_samples is not None:
-                feat = feat[:max_samples]
             results[layer] = (feat, labels)
         else:
             logger.warning(f"No features extracted for layer '{layer}'")

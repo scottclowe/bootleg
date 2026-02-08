@@ -134,9 +134,11 @@ def load_ood_dataset(
     transform,
     batch_size: int,
     num_workers: int,
+    world_size: int = 1,
+    rank: int = 0,
 ) -> torch.utils.data.DataLoader:
     """
-    Load an OOD dataset.
+    Load an OOD dataset with distributed sampling support.
 
     Parameters
     ----------
@@ -147,9 +149,13 @@ def load_ood_dataset(
     transform : callable
         Image transform.
     batch_size : int
-        Batch size.
+        Batch size per GPU.
     num_workers : int
         Number of data loader workers.
+    world_size : int, default=1
+        Number of distributed processes.
+    rank : int, default=0
+        Rank of current process.
 
     Returns
     -------
@@ -170,10 +176,18 @@ def load_ood_dataset(
     dataset = datasets.ImageFolder(folder, transform=transform)
     logger.info(f"Loaded OOD dataset '{dataset_name}' with {len(dataset)} samples from {folder}")
 
+    sampler = torch.utils.data.distributed.DistributedSampler(
+        dataset=dataset,
+        num_replicas=world_size,
+        rank=rank,
+        shuffle=False,
+        drop_last=False,
+    )
+
     loader = torch.utils.data.DataLoader(
         dataset,
         batch_size=batch_size,
-        shuffle=False,
+        sampler=sampler,
         num_workers=num_workers,
         pin_memory=True,
         drop_last=False,
@@ -193,6 +207,8 @@ def evaluate_ood_detection(
     knn_k_values: Optional[List[int]] = None,
     id_max_samples: int = 50000,
     classifier: Optional[torch.nn.Module] = None,
+    world_size: int = 1,
+    rank: int = 0,
 ) -> Dict:
     """
     Run OOD detection evaluation.
@@ -202,7 +218,7 @@ def evaluate_ood_detection(
     encoder : nn.Module
         Vision transformer encoder.
     id_loader : DataLoader
-        In-distribution training data loader.
+        In-distribution training data loader (should use DistributedSampler).
     ood_loaders : dict
         Mapping from OOD dataset name to data loader.
     device : torch.device
@@ -219,6 +235,10 @@ def evaluate_ood_detection(
         Maximum ID samples to use for fitting.
     classifier : nn.Module, optional
         Classifier for energy score.
+    world_size : int, default=1
+        Number of distributed processes.
+    rank : int, default=0
+        Rank of current process.
 
     Returns
     -------
@@ -245,6 +265,8 @@ def evaluate_ood_detection(
             device=device,
             amp_dtype=amp_dtype,
             max_samples=id_max_samples,
+            world_size=world_size,
+            rank=rank,
         )
     else:
         # Single layer extraction
@@ -254,6 +276,8 @@ def evaluate_ood_detection(
             device=device,
             amp_dtype=amp_dtype,
             max_samples=id_max_samples,
+            world_size=world_size,
+            rank=rank,
         )
         id_features_by_layer = {"final": (features, labels)}
         if "final" not in layers:
@@ -305,6 +329,8 @@ def evaluate_ood_detection(
                 layers=layers,
                 device=device,
                 amp_dtype=amp_dtype,
+                world_size=world_size,
+                rank=rank,
             )
         else:
             features, labels = extract_features_single_layer(
@@ -312,6 +338,8 @@ def evaluate_ood_detection(
                 dataloader=ood_loader,
                 device=device,
                 amp_dtype=amp_dtype,
+                world_size=world_size,
+                rank=rank,
             )
             ood_features_by_layer = {"final": (features, labels)}
 
@@ -459,7 +487,14 @@ def main(
         torch.cuda.set_device(device)
 
     world_size, rank = init_distributed()
-    batch_size = total_batch_size // max(world_size, 1)
+    if world_size > 1 and not dist.is_initialized():
+        raise RuntimeError(
+            "DDP requested (world_size > 1) but torch.distributed is not initialized. "
+            "Run with torchrun or set up distributed manually."
+        )
+    if total_batch_size % world_size != 0:
+        raise ValueError(f"Total batch size {total_batch_size} must be divisible by world size {world_size}")
+    batch_size = total_batch_size // world_size
     logger.info(f"Initialized (rank/world-size) {rank}/{world_size}")
     if rank > 0:
         logger.setLevel(logging.ERROR)
@@ -519,13 +554,14 @@ def main(
     transform = make_eval_transform(resolution, normalization)
 
     # ID training data (ImageNet train subset)
+    # Use training=True for shuffle (random subset selection) but drop_last=False
     _, id_loader, _ = make_image_dataloader(
         dataset_name="ImageNet1k",
         transform=transform,
         batch_size=batch_size,
         num_workers=num_workers,
-        world_size=1,
-        rank=0,
+        world_size=world_size,
+        rank=rank,
         root_path=root_path,
         image_folder=image_folder,
         training=True,
@@ -543,6 +579,8 @@ def main(
                 transform=transform,
                 batch_size=batch_size,
                 num_workers=num_workers,
+                world_size=world_size,
+                rank=rank,
             )
             ood_loaders[ood_name] = ood_loader
         except FileNotFoundError as e:
@@ -617,6 +655,8 @@ def main(
         knn_k_values=knn_k_values,
         id_max_samples=id_subset_size,
         classifier=classifier,
+        world_size=world_size,
+        rank=rank,
     )
 
     # ===================================================================== #
