@@ -28,9 +28,16 @@ parser.add_argument(
     type=str,
     help="load a third-party checkpoint (e.g., 'dinov2', 'mae', 'capi', 'data2vec', or 'True' to auto-infer from name)",
 )
+parser.add_argument(
+    "--probe-checkpoint",
+    type=str,
+    help="path to pretrained probe checkpoint (for robustness evaluation)",
+)
 
 
-def process_main(rank, fname, world_size, devices, pretrained_checkpoint=None, third_party_checkpoint=None):
+def process_main(
+    rank, fname, world_size, devices, pretrained_checkpoint=None, third_party_checkpoint=None, probe_checkpoint=None
+):
     import os
 
     os.environ["CUDA_VISIBLE_DEVICES"] = str(devices[rank].split(":")[-1])
@@ -67,6 +74,7 @@ def process_main(rank, fname, world_size, devices, pretrained_checkpoint=None, t
         args_eval=params,
         pretrained_checkpoint=pretrained_checkpoint,
         third_party_checkpoint=third_party_checkpoint,
+        probe_checkpoint=probe_checkpoint,
     )
 
 
@@ -77,5 +85,13 @@ if __name__ == "__main__":
     for rank in range(num_gpus):
         mp.Process(
             target=process_main,
-            args=(rank, args.fname, num_gpus, args.devices, args.pretrained_checkpoint, args.third_party_checkpoint),
+            args=(
+                rank,
+                args.fname,
+                num_gpus,
+                args.devices,
+                args.pretrained_checkpoint,
+                args.third_party_checkpoint,
+                args.probe_checkpoint,
+            ),
         ).start()

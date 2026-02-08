@@ -1,7 +1,7 @@
 """
-Robustness evaluation: train probe on clean ImageNet, evaluate on shifted test sets.
+Robustness evaluation: evaluate pretrained probes on shifted test sets.
 
-Evaluates a frozen pretrained encoder on:
+Evaluates a frozen pretrained encoder with pretrained classifier heads on:
 - ImageNet-1k (clean validation)
 - ImageNet-V2 (reproduction shift)
 - ImageNet-R (rendition shift, 200 classes)
@@ -10,6 +10,10 @@ Evaluates a frozen pretrained encoder on:
 - ImageNet-C (15 corruption types x 5 severities)
 
 Reports top-1 accuracy on each shifted set and mCE for ImageNet-C.
+
+For each classifier type, reports:
+- Best accuracy across all heads of that type
+- Accuracy of the head that was best on IN-1k val
 """
 
 import os
@@ -30,19 +34,13 @@ import numpy as np
 import torch
 import torch.multiprocessing as mp
 import torchvision.transforms as transforms
-from torch.nn.parallel import DistributedDataParallel
 
-from evals._common.helper import init_model, load_checkpoint
+from evals._common.helper import init_model
 from evals._common.third_party import load_pretrained_model as load_third_party_model
-from evals.image_classification_frozen.eval import (
-    init_opt,
-    run_one_epoch,
-)
 from src.datasets.api import IMAGENET_C_CORRUPTION_TYPES
 from src.datasets.image_dataset import make_image_dataloader
 from src.models.classifiers import make_classifier_head
 from src.utils.distributed import concat_all_gather, init_distributed
-from src.utils.logging import CSVLogger
 
 logging.basicConfig()
 logger = logging.getLogger()
@@ -52,8 +50,8 @@ pp = pprint.PrettyPrinter(indent=4)
 
 DEFAULT_NORMALIZATION = ((0.485, 0.456, 0.406), (0.229, 0.224, 0.225))
 
-# AlexNet error rates on ImageNet-C for mCE normalization
-# From https://github.com/hendrycks/robustness (Hendrycks & Dietterich, 2019)
+# AlexNet error rates on ImageNet-C for mCE normalization (mean across 5 severities)
+# Source: https://github.com/hendrycks/robustness/issues/10
 ALEXNET_ERRORS = {
     "gaussian_noise": 0.886428,
     "shot_noise": 0.894468,
@@ -228,8 +226,70 @@ def evaluate_dataset(
     return top1_accs
 
 
-def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=None, third_party_checkpoint=None):
+def main(
+    args_eval,
+    resume_preempt=False,
+    timeout=None,
+    pretrained_checkpoint=None,
+    third_party_checkpoint=None,
+    probe_checkpoint=None,
+):
+    # ----------------------------------------------------------------------- #
+    # Load probe checkpoint first to infer/validate encoder path
+    # ----------------------------------------------------------------------- #
 
+    probe_checkpoint_path = probe_checkpoint or args_eval.get("probe_checkpoint")
+    if probe_checkpoint_path is None:
+        raise ValueError("--probe-checkpoint is required. Provide a path to a trained probe checkpoint.")
+    logger.info(f"Loading probe checkpoint from: {probe_checkpoint_path}")
+
+    probe_ckpt = torch.load(probe_checkpoint_path, map_location="cpu")
+    probe_config = probe_ckpt.get("config", {})
+    probe_pretrain = probe_config.get("pretrain", {})
+
+    # Infer encoder checkpoint from probe config if not provided
+    if pretrained_checkpoint is None and third_party_checkpoint is None:
+        probe_folder = probe_pretrain.get("folder")
+        probe_ckp = probe_pretrain.get("checkpoint")
+        if probe_folder and probe_ckp:
+            pretrained_checkpoint = os.path.join(probe_folder, probe_ckp)
+            logger.info(f"Inferred encoder checkpoint from probe config: {pretrained_checkpoint}")
+        else:
+            raise ValueError(
+                "No --pretrained-checkpoint provided and probe checkpoint does not contain encoder path. "
+                "Please provide --pretrained-checkpoint explicitly."
+            )
+
+    # Validate encoder checkpoint matches probe config if both are provided
+    if pretrained_checkpoint is not None and probe_pretrain:
+        probe_encoder_path = os.path.join(
+            probe_pretrain.get("folder", ""),
+            probe_pretrain.get("checkpoint", ""),
+        )
+        # Normalize paths for comparison
+        cli_path = os.path.normpath(os.path.expanduser(pretrained_checkpoint))
+        probe_path = os.path.normpath(os.path.expanduser(probe_encoder_path))
+        if cli_path != probe_path:
+            raise ValueError(
+                f"Encoder checkpoint mismatch!\n"
+                f"  --pretrained-checkpoint: {cli_path}\n"
+                f"  Probe was trained with:  {probe_path}\n"
+                f"Use the same encoder the probe was trained on, or omit --pretrained-checkpoint to auto-infer."
+            )
+
+    # Validate checkpoint_key matches probe config if specified in eval config
+    eval_checkpoint_key = args_eval.get("pretrain", {}).get("checkpoint_key")
+    probe_checkpoint_key = probe_pretrain.get("checkpoint_key")
+    if eval_checkpoint_key is not None and probe_checkpoint_key is not None:
+        if eval_checkpoint_key != probe_checkpoint_key:
+            raise ValueError(
+                f"checkpoint_key mismatch!\n"
+                f"  Eval config specifies: {eval_checkpoint_key}\n"
+                f"  Probe was trained with: {probe_checkpoint_key}\n"
+                f"Remove checkpoint_key from eval config to inherit from probe checkpoint."
+            )
+
+    # Now apply the checkpoint overrides
     if third_party_checkpoint is not None:
         logger.info(
             f"Using third-party checkpoint override: {third_party_checkpoint} with checkpoint {pretrained_checkpoint}"
@@ -237,7 +297,7 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
         args_eval["pretrain"]["folder"] = os.path.join(str(third_party_checkpoint), pretrained_checkpoint)
         args_eval["pretrain"]["checkpoint"] = pretrained_checkpoint
     elif pretrained_checkpoint is not None:
-        logger.info(f"Using pretrained checkpoint override: {pretrained_checkpoint}")
+        logger.info(f"Using pretrained checkpoint: {pretrained_checkpoint}")
         pretrain_folder, ckp_fname = os.path.split(pretrained_checkpoint)
         args_eval["pretrain"]["folder"] = pretrain_folder
         args_eval["pretrain"]["checkpoint"] = ckp_fname
@@ -247,15 +307,18 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
     # ----------------------------------------------------------------------- #
 
     # -- PRETRAIN
+    # Inherit checkpoint_key and use_sdpa from probe config if not specified in eval config
     args_pretrain = args_eval["pretrain"]
-    checkpoint_key = args_pretrain["checkpoint_key"] = args_pretrain.get("checkpoint_key", "target_encoder")
+    checkpoint_key = args_pretrain["checkpoint_key"] = args_pretrain.get(
+        "checkpoint_key", probe_pretrain.get("checkpoint_key", "target_encoder")
+    )
     model_name = args_pretrain.get("model_name", None)
     patch_size = args_pretrain.get("patch_size", None)
     cls_tokens = args_pretrain.get("cls_tokens", None)
     reg_tokens = args_pretrain.get("reg_tokens", None)
     pretrain_folder = args_pretrain["folder"]
     ckp_fname = args_pretrain["checkpoint"]
-    use_sdpa = args_pretrain["use_sdpa"] = args_pretrain.get("use_sdpa", True)
+    use_sdpa = args_pretrain["use_sdpa"] = args_pretrain.get("use_sdpa", probe_pretrain.get("use_sdpa", True))
     eval_in_chans = args_pretrain.get("eval_in_chans", None)
     adapt_patch_embed = args_pretrain.get("adapt_patch_embed", None)
     pretrained_path = os.path.join(pretrain_folder, ckp_fname)
@@ -268,45 +331,31 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
     root_path = args_data["root_path"]
     image_folder = args_data.get("image_folder", None)
     resolution = args_data["resolution"] = args_data.get("resolution", args_data.get("crop_size", 224))
-    crop_scale = args_data["crop_scale"] = args_data.get("crop_scale", (0.08, 1.0))
-    auto_augment = args_data["auto_augment"] = args_data.get("auto_augment", False)
-    interpolation = args_data["interpolation"] = args_data.get("interpolation", "bilinear")
-    re_prob = args_data["re_prob"] = args_data.get("re_prob", 0.0)
     normalization = args_data["normalization"] = args_data.get("normalization", None)
-    persistent_workers = args_data["persistent_workers"] = args_data.get("persistent_workers", True)
-    use_multi_epochs_loader = args_data["use_multi_epochs_loader"] = args_data.get("use_multi_epochs_loader", False)
-    random_rotation_90 = args_data["random_rotation_90"] = args_data.get("random_rotation_90", False)
 
     # -- ROBUSTNESS EVAL CONFIG
     args_robustness = args_eval.get("robustness", {})
-    eval_datasets = args_robustness.get(
+    eval_datasets = args_robustness["eval_datasets"] = args_robustness.get(
         "eval_datasets",
-        ["imagenet-v2", "imagenet-r", "imagenet-sketch", "imagenet-a"],
+        ["imagenet-v2", "imagenet-r", "imagenet-sketch", "imagenet-a", "imagenet-c"],
     )
-    eval_imagenet_c = args_robustness.get("eval_imagenet_c", True)
     imagenet_c_severities = args_robustness.get("imagenet_c_severities", [1, 2, 3, 4, 5])
 
-    # -- OPTIMIZATION
-    args_opt = args_eval["optimization"]
-    total_batch_size = args_opt["batch_size"]
-    num_epochs = args_opt["num_epochs"]
-    use_bfloat16 = args_opt["use_bfloat16"]
-    use_grad_scaler_default = False
+    # -- OPTIMIZATION (only for AMP dtype and batch size)
+    args_opt = args_eval.get("optimization", {})
+    total_batch_size = args_opt.get("batch_size", 256)
+    use_bfloat16 = args_opt.get("use_bfloat16", "bfloat16")
     if use_bfloat16 == "bfloat16":
-        amp_dtype = args_opt["use_bfloat16"] = torch.bfloat16
-    elif use_bfloat16:
-        if use_bfloat16 != "float16":
-            msg = "Defaulting to using AMP with float16 for legacy reasons."
-            logger.warning(msg)
-        amp_dtype = args_opt["use_bfloat16"] = torch.float16
-        use_grad_scaler_default = True
+        amp_dtype = torch.bfloat16
+    elif use_bfloat16 == "float16" or use_bfloat16 is True:
+        amp_dtype = torch.float16
     else:
         amp_dtype = None
-    use_grad_scaler = args_opt["use_grad_scaler"] = args_opt.get("use_grad_scaler", use_grad_scaler_default)
-    args_opt["label_smoothing"] = args_opt.get("label_smoothing", 0.0)
-    args_opt["mixup"] = args_opt.get("mixup", 0.0)
-    args_opt["cutmix"] = args_opt.get("cutmix", 0.0)
-    classifiers_kwargs = args_eval["classifiers"] = args_eval.get("classifiers", args_opt.get("multihead_kwargs"))
+
+    # Get classifiers config from probe checkpoint if not specified in eval config
+    classifiers_kwargs = args_eval.get("classifiers", [])
+    if not classifiers_kwargs:
+        classifiers_kwargs = probe_config.get("classifiers", [])
 
     # -- ENCODER OVERWRITE ARGS
     args_eval.setdefault("encoder", {})
@@ -319,14 +368,11 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
     torch.manual_seed(global_seed)
     torch.backends.cudnn.benchmark = True
 
-    resume_checkpoint = args_eval.get("resume_checkpoint", False) or resume_preempt
-    r_file = args_eval.get("read_checkpoint", None)
-
     # -- LOGGING
-    args_logging = args_eval["logging"]
+    args_logging = args_eval.get("logging", {})
     eval_tag = args_logging["tag"] = args_logging.get("tag", args_eval.get("tag", None))
     write_tag = "robustness"
-    use_wandb = args_logging["wandb"] = args_logging.get("use_wandb", False)
+    use_wandb = args_logging.get("use_wandb", False)
 
     if eval_tag is not None:
         pass
@@ -355,6 +401,10 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
     if rank > 0:
         logger.setLevel(logging.ERROR)
         use_wandb = False
+    if not classifiers_kwargs:
+        raise ValueError(
+            "No classifiers configuration found. Specify in eval config or ensure probe checkpoint contains config."
+        )
 
     # -- Initialize encoder
     if third_party_checkpoint is not None:
@@ -400,10 +450,19 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
     if reg_tokens is None:
         reg_tokens = args_eval["pretrain"]["reg_tokens"] = pretraining_info["config"]["meta"].get("reg_tokens", 0)
 
-    # -- init classifiers
+    # -- Initialize classifiers and load weights from probe checkpoint
     classifiers = []
     classifiers_kwargs_use = []
-    for ckwargs in classifiers_kwargs:
+    classifier_state_dicts = probe_ckpt["classifiers"]
+
+    if len(classifiers_kwargs) != len(classifier_state_dicts):
+        raise ValueError(
+            f"Mismatch between classifier configs ({len(classifiers_kwargs)}) "
+            f"and checkpoint state dicts ({len(classifier_state_dicts)}). "
+            f"Ensure the eval config matches the probe checkpoint."
+        )
+
+    for ci, ckwargs in enumerate(classifiers_kwargs):
         classifier, classifier_codes = make_classifier_head(
             classifier_type=ckwargs["classifier_type"],
             ckwargs=ckwargs,
@@ -419,25 +478,29 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
         ckwargs["classifier_type"] = classifier_type
         ckwargs["classifier_type_sh"] = classifier_type_sh
 
+        # Load pretrained weights
+        classifier.load_state_dict(classifier_state_dicts[ci], strict=True)
         classifier = classifier.to(device)
+        classifier.eval()
         classifiers.append(classifier)
 
-        lr_code = f"{ckwargs['lr_ref']}"
-        if ckwargs.get("lr_start") is not None and ckwargs["lr_start"] != ckwargs["lr_ref"]:
+        # Build classifier code for identification
+        lr_code = f"{ckwargs.get('lr_ref', 0)}"
+        if ckwargs.get("lr_start") is not None and ckwargs["lr_start"] != ckwargs.get("lr_ref"):
             lr_code = f"{ckwargs['lr_start']},{lr_code}"
-        if ckwargs.get("lr_final") is not None and ckwargs["lr_final"] != ckwargs["lr_ref"]:
+        if ckwargs.get("lr_final") is not None and ckwargs["lr_final"] != ckwargs.get("lr_ref"):
             lr_code = f"{lr_code},{ckwargs['lr_final']}"
-        wd_code = f"{ckwargs['wd_ref']}"
-        if ckwargs.get("start_wd") is not None and ckwargs["start_wd"] != ckwargs["wd_ref"]:
+        wd_code = f"{ckwargs.get('wd_ref', 0)}"
+        if ckwargs.get("start_wd") is not None and ckwargs["start_wd"] != ckwargs.get("wd_ref"):
             wd_code = f"{ckwargs['start_wd']},{wd_code}"
-        if ckwargs.get("wd_final") is not None and ckwargs["wd_final"] != ckwargs["wd_ref"]:
+        if ckwargs.get("wd_final") is not None and ckwargs["wd_final"] != ckwargs.get("wd_ref"):
             wd_code = f"{wd_code},{ckwargs['wd_final']}"
-        classifier_code = f"{classifier_code}_lr{lr_code}_wd{wd_code}_wu{ckwargs['warmup']}"
+        classifier_code = f"{classifier_code}_lr{lr_code}_wd{wd_code}_wu{ckwargs.get('warmup', 0)}"
         ckwargs["classifier_code"] = classifier_code
         classifiers_kwargs_use.append(ckwargs)
 
     classifiers_kwargs = classifiers_kwargs_use
-    logger.info(f"Using {len(classifiers)} classifiers")
+    logger.info(f"Loaded {len(classifiers)} classifiers from probe checkpoint")
 
     # -- log/checkpointing paths
     folder = os.path.join(pretrain_folder, "robustness_eval/")
@@ -445,113 +508,16 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
         folder = os.path.join(folder, eval_tag)
     if not os.path.exists(folder):
         os.makedirs(folder, exist_ok=True)
-    log_file = os.path.join(folder, f"{write_tag}_r{rank}.csv")
-    latest_path = os.path.join(folder, f"{write_tag}-latest.pth.tar")
-
-    # Check for existing checkpoint (from probe training phase)
-    possible_ckpt_paths = []
-    if resume_checkpoint:
-        possible_ckpt_paths.append(latest_path)
-    if r_file is not None:
-        r_file = os.path.join(folder, r_file)
-        possible_ckpt_paths.append(r_file)
-    load_model = False
-    load_path = None
-    for possible_ckpt_path in possible_ckpt_paths:
-        if os.path.exists(possible_ckpt_path):
-            load_model = True
-            load_path = possible_ckpt_path
-            logger.info(f"Will load checkpoint from {possible_ckpt_path}")
-            break
-
-    start_epoch = 0
-    if load_model:
-        checkpoint = torch.load(load_path, map_location=torch.device("cpu"))
-        start_epoch = checkpoint["epoch"]
-
-    random.seed(global_seed + rank + start_epoch * world_size)
-    np.random.seed(global_seed + rank + start_epoch * world_size)
-    torch.manual_seed(global_seed + rank + start_epoch * world_size)
-
-    # ===================================================================== #
-    # PHASE 1: Train probe on clean ImageNet-1k
-    # ===================================================================== #
-
-    from evals.image_classification_frozen.eval import make_dataloader
-
-    train_loader = make_dataloader(
-        dataset_name=dataset_name,
-        root_path=root_path,
-        resolution=resolution,
-        crop_scale=crop_scale,
-        auto_augment=auto_augment,
-        interpolation=interpolation,
-        re_prob=re_prob,
-        image_folder=image_folder,
-        batch_size=batch_size,
-        world_size=world_size,
-        rank=rank,
-        num_workers=num_workers,
-        persistent_workers=persistent_workers,
-        training=True,
-        normalization=normalization,
-        use_multi_epochs_loader=use_multi_epochs_loader,
-        epoch=start_epoch,
-        seed=global_seed,
-        random_rotation_90=random_rotation_90,
-    )
-    val_loader = make_dataloader(
-        dataset_name=dataset_name,
-        root_path=root_path,
-        resolution=resolution,
-        image_folder=image_folder,
-        batch_size=batch_size,
-        world_size=world_size,
-        rank=rank,
-        num_workers=num_workers,
-        persistent_workers=persistent_workers,
-        training=False,
-        normalization=normalization,
-        use_multi_epochs_loader=use_multi_epochs_loader,
-    )
-    ipe = len(train_loader)
-    logger.info(f"Dataloader created... iterations per epoch: {ipe}")
-
-    optimizers, scalers, schedulers, wd_schedulers = init_opt(
-        classifiers=classifiers,
-        opt_kwargs=classifiers_kwargs,
-        iterations_per_epoch=ipe,
-        num_epochs=num_epochs,
-        use_grad_scaler=use_grad_scaler,
-    )
-
-    criterion = torch.nn.CrossEntropyLoss()
-
-    if rank == 0:
-        csv_logger = CSVLogger(log_file, ("%d", "epoch"), ("%.5f", "train"), ("%.5f", "val"))
-
-    wandb_run_id = None
-    if load_model:
-        _, classifiers, optimizers, scalers, start_epoch, wandb_run_id = load_checkpoint(
-            encoder=None,
-            classifiers=classifiers,
-            opt=optimizers,
-            scalers=scalers,
-            checkpoint=checkpoint,
-        )
-        for _ in range(start_epoch * ipe):
-            [s.step() for s in schedulers]
-            [wds.step() for wds in wd_schedulers]
 
     # -- wandb
+    wandb_run_id = None
     if use_wandb:
         import wandb
 
         wandb_run_name = f"{eval_tag}__" + os.path.basename(pretrain_folder.strip("/"))
-        if wandb_run_id is None:
-            wandb_run_id = os.environ.get("SLURM_JOB_ID", None)
-            if wandb_run_id is not None and os.environ.get("SLURM_CLUSTER_NAME", "") != "":
-                wandb_run_id = os.environ["SLURM_CLUSTER_NAME"] + "." + wandb_run_id
+        wandb_run_id = os.environ.get("SLURM_JOB_ID", None)
+        if wandb_run_id is not None and os.environ.get("SLURM_CLUSTER_NAME", "") != "":
+            wandb_run_id = os.environ["SLURM_CLUSTER_NAME"] + "." + wandb_run_id
         tags = ["eval", "robustness_eval", eval_tag]
         wandb_args = {
             "project": "bootleg",
@@ -561,103 +527,26 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
             "dir": folder,
             "job_type": "robustness",
             "tags": tags,
+            "resume": "never",
         }
-        if start_epoch == 0:
-            wandb_args["resume"] = "never"
-        elif wandb_run_id is not None:
-            wandb_args["resume"] = "must"
         wandb.init(**wandb_args)
 
-    def save_checkpoint(epoch, robustness_results=None):
-        all_classifier_dicts = [c.state_dict() for c in classifiers]
-        all_opt_dicts = [o.state_dict() for o in optimizers]
-        save_dict = {
-            "classifiers": all_classifier_dicts,
-            "opt": all_opt_dicts,
-            "scaler": None if scalers is None else [s.state_dict() for s in scalers],
-            "epoch": epoch,
-            "batch_size": batch_size,
-            "world_size": world_size,
-            "config": args_eval,
-            "run_id": wandb_run_id,
-        }
-        if robustness_results is not None:
-            save_dict["robustness_results"] = robustness_results
-        if rank == 0:
-            torch.save(save_dict, latest_path)
-
-    classifiers_ddp = [DistributedDataParallel(classifier, static_graph=True) for classifier in classifiers]
-
-    # Train probe
-    for epoch in range(start_epoch, num_epochs):
-        logger.info("Epoch %d" % (epoch + 1))
-        if hasattr(train_loader.sampler, "set_epoch"):
-            train_loader.sampler.set_epoch(epoch)
-        random.seed(global_seed + rank + epoch * world_size)
-        np.random.seed(global_seed + rank + epoch * world_size)
-        torch.manual_seed(global_seed + rank + epoch * world_size)
-
-        train_acc, total_batches = run_one_epoch(
-            device=device,
-            training=True,
-            encoder=encoder,
-            classifiers=classifiers_ddp,
-            scalers=scalers,
-            optimizers=optimizers,
-            schedulers=schedulers,
-            wd_schedulers=wd_schedulers,
-            data_loader=train_loader,
-            amp_dtype=amp_dtype,
-            finetuning=False,
-            criterion=criterion,
-            epoch=epoch,
-            num_epochs=num_epochs,
-            use_wandb=use_wandb,
-            classifiers_kwargs=classifiers_kwargs,
-            wandb_prefix="Robustness",
-        )
-
-        val_acc, _ = run_one_epoch(
-            device=device,
-            training=False,
-            encoder=encoder,
-            classifiers=classifiers_ddp,
-            scalers=scalers,
-            optimizers=optimizers,
-            schedulers=schedulers,
-            wd_schedulers=wd_schedulers,
-            data_loader=val_loader,
-            amp_dtype=amp_dtype,
-            finetuning=False,
-            epoch=epoch,
-            num_epochs=num_epochs,
-            use_wandb=use_wandb,
-            total_batches=total_batches,
-            classifiers_kwargs=classifiers_kwargs,
-            wandb_prefix="Robustness",
-        )
-
-        logger.info("[%5d] train: %.3f%% val: %.3f%%" % (epoch + 1, train_acc, val_acc))
-        if rank == 0:
-            csv_logger.log(epoch + 1, train_acc, val_acc)
-        save_checkpoint(epoch + 1)
-
     # ===================================================================== #
-    # PHASE 2: Evaluate on shifted test sets
+    # ROBUSTNESS EVALUATION
     # ===================================================================== #
 
     logger.info("=" * 60)
     logger.info("Starting robustness evaluation on shifted test sets")
     logger.info("=" * 60)
 
-    # Use the unwrapped classifiers (not DDP) for evaluation
-    for c in classifiers:
-        c.eval()
+    # Get unique classifier types
+    classifier_types = sorted({ck["classifier_type"] for ck in classifiers_kwargs})
 
-    robustness_results = {}
-    robustness_csv_file = os.path.join(folder, f"robustness_results_r{rank}.csv")
+    # ===================================================================== #
+    # Step 1: Evaluate on clean IN-1k val to find best head per type
+    # ===================================================================== #
 
-    # Evaluate on clean ImageNet val (already done above, but re-evaluate with the final model)
+    logger.info("Evaluating on clean ImageNet-1k validation set...")
     clean_accs = evaluate_dataset(
         encoder=encoder,
         classifiers=classifiers,
@@ -673,8 +562,38 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
         amp_dtype=amp_dtype,
         normalization=normalization,
     )
-    robustness_results["imagenet_clean"] = clean_accs
-    logger.info(f"ImageNet clean: {[f'{a:.2f}%' for a in clean_accs]}")
+
+    # Find IN-1k-best head per classifier type
+    in1k_best_per_type = {}  # {type: (best_acc, best_idx, classifier_code)}
+    for idx, (ckwargs, acc) in enumerate(zip(classifiers_kwargs, clean_accs)):
+        ctype = ckwargs["classifier_type"]
+        if ctype not in in1k_best_per_type or acc > in1k_best_per_type[ctype][0]:
+            in1k_best_per_type[ctype] = (acc, idx, ckwargs["classifier_code"])
+
+    logger.info("IN-1k best heads per type:")
+    for ctype, (acc, _idx, code) in in1k_best_per_type.items():
+        logger.info(f"  {ctype}: {acc:.2f}% ({code})")
+
+    # ===================================================================== #
+    # Step 2: Evaluate on robustness datasets with dual tracking
+    # ===================================================================== #
+
+    # Results structure: {dataset: {ctype: {best_acc, best_head, in1k_best_acc, in1k_best_head}}}
+    robustness_results = {}
+
+    # Add clean results
+    robustness_results["imagenet_clean"] = {}
+    for ctype in classifier_types:
+        type_indices = [i for i, ck in enumerate(classifiers_kwargs) if ck["classifier_type"] == ctype]
+        type_accs = [clean_accs[i] for i in type_indices]
+        best_idx_in_type = type_accs.index(max(type_accs))
+        best_idx = type_indices[best_idx_in_type]
+        robustness_results["imagenet_clean"][ctype] = {
+            "best_acc": type_accs[best_idx_in_type],
+            "best_head": classifiers_kwargs[best_idx]["classifier_code"],
+            "in1k_best_acc": in1k_best_per_type[ctype][0],
+            "in1k_best_head": in1k_best_per_type[ctype][2],
+        }
 
     # Evaluate on shifted test sets
     for eval_ds in eval_datasets:
@@ -686,8 +605,11 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
             class_indices = IMAGENET_R_CLASS_INDICES
         elif ds_key == "imageneta":
             class_indices = IMAGENET_A_CLASS_INDICES
+        elif ds_key == "imagenetc":
+            continue
 
         try:
+            logger.info(f"Evaluating on {eval_ds}...")
             accs = evaluate_dataset(
                 encoder=encoder,
                 classifiers=classifiers,
@@ -704,13 +626,37 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
                 normalization=normalization,
                 class_indices=class_indices,
             )
-            robustness_results[eval_ds] = accs
+
+            # Track per-type metrics
+            robustness_results[eval_ds] = {}
+            for ctype in classifier_types:
+                type_indices = [i for i, ck in enumerate(classifiers_kwargs) if ck["classifier_type"] == ctype]
+                type_accs = [accs[i] for i in type_indices]
+
+                # Best on this dataset
+                best_idx_in_type = type_accs.index(max(type_accs))
+                best_idx = type_indices[best_idx_in_type]
+                best_acc = type_accs[best_idx_in_type]
+                best_code = classifiers_kwargs[best_idx]["classifier_code"]
+
+                # IN-1k-best head's performance on this dataset
+                in1k_best_idx = in1k_best_per_type[ctype][1]
+                in1k_best_acc = accs[in1k_best_idx]
+                in1k_best_code = in1k_best_per_type[ctype][2]
+
+                robustness_results[eval_ds][ctype] = {
+                    "best_acc": best_acc,
+                    "best_head": best_code,
+                    "in1k_best_acc": in1k_best_acc,
+                    "in1k_best_head": in1k_best_code,
+                }
+
             logger.info(f"{eval_ds}: {[f'{a:.2f}%' for a in accs]}")
         except Exception as e:
             logger.warning(f"Failed to evaluate {eval_ds}: {e}")
 
     # Evaluate on ImageNet-C
-    if eval_imagenet_c:
+    if "imagenet-c" in eval_datasets:
         corruption_errors = {}  # {corruption_type: {severity: [error_rates]}}
         for corruption_type in IMAGENET_C_CORRUPTION_TYPES:
             corruption_errors[corruption_type] = {}
@@ -735,66 +681,178 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
                     )
                     errors = [100.0 - a for a in accs]
                     corruption_errors[corruption_type][severity] = errors
-                    robustness_results[f"imagenet_c_{corruption_type}_{severity}"] = accs
+
+                    # Store per-severity results
+                    result_key = f"imagenet_c_{corruption_type}_{severity}"
+                    robustness_results[result_key] = {}
+                    for ctype in classifier_types:
+                        type_indices = [i for i, ck in enumerate(classifiers_kwargs) if ck["classifier_type"] == ctype]
+                        type_accs = [accs[i] for i in type_indices]
+                        best_idx_in_type = type_accs.index(max(type_accs))
+                        best_idx = type_indices[best_idx_in_type]
+                        in1k_best_idx = in1k_best_per_type[ctype][1]
+                        robustness_results[result_key][ctype] = {
+                            "best_acc": type_accs[best_idx_in_type],
+                            "best_head": classifiers_kwargs[best_idx]["classifier_code"],
+                            "in1k_best_acc": accs[in1k_best_idx],
+                            "in1k_best_head": in1k_best_per_type[ctype][2],
+                        }
+
                     logger.info(f"ImageNet-C {corruption_type} sev={severity}: {[f'{a:.2f}%' for a in accs]}")
                 except Exception as e:
                     logger.warning(f"Failed to evaluate ImageNet-C {corruption_type} sev={severity}: {e}")
 
-        # Compute mCE (mean Corruption Error) for each classifier
-        num_classifiers = len(classifiers)
-        mce_per_classifier = [[] for _ in range(num_classifiers)]
-        per_corruption_ce = {}
+        # Compute CE (Corruption Error) for each corruption type and classifier type
+        mce_per_type = {ctype: {"best": [], "in1k_best": []} for ctype in classifier_types}
+        robustness_results["CE"] = {}  # Per-corruption CE values
 
         for corruption_type in IMAGENET_C_CORRUPTION_TYPES:
             if corruption_type not in corruption_errors or not corruption_errors[corruption_type]:
                 continue
 
             alexnet_err = ALEXNET_ERRORS.get(corruption_type, 1.0)
+            robustness_results["CE"][corruption_type] = {}
 
-            for ci in range(num_classifiers):
-                # Average error across severities for this corruption
-                sev_errors = []
+            for ctype in classifier_types:
+                type_indices = [i for i, ck in enumerate(classifiers_kwargs) if ck["classifier_type"] == ctype]
+                in1k_best_idx = in1k_best_per_type[ctype][1]
+
+                # Best head per severity for this corruption
+                best_sev_errors = []
+                in1k_best_sev_errors = []
                 for severity in imagenet_c_severities:
                     if severity in corruption_errors[corruption_type]:
-                        sev_errors.append(corruption_errors[corruption_type][severity][ci])
-                if sev_errors:
-                    mean_error = np.mean(sev_errors) / 100.0  # Convert to fraction
-                    ce = mean_error / alexnet_err
-                    mce_per_classifier[ci].append(ce)
+                        sev_errors = corruption_errors[corruption_type][severity]
+                        type_errors = [sev_errors[i] for i in type_indices]
+                        best_sev_errors.append(min(type_errors))  # Best = lowest error
+                        in1k_best_sev_errors.append(sev_errors[in1k_best_idx])
 
-                    if ci == 0:
-                        per_corruption_ce[corruption_type] = ce
+                if best_sev_errors:
+                    mean_best_error = np.mean(best_sev_errors) / 100.0
+                    ce_best = mean_best_error / alexnet_err
+                    mce_per_type[ctype]["best"].append(ce_best)
 
-        mce_values = [np.mean(mce_list) * 100.0 if mce_list else float("nan") for mce_list in mce_per_classifier]
-        robustness_results["mCE"] = mce_values
-        logger.info(f"mCE: {[f'{v:.2f}' for v in mce_values]}")
+                    mean_in1k_error = np.mean(in1k_best_sev_errors) / 100.0
+                    ce_in1k = mean_in1k_error / alexnet_err
+                    mce_per_type[ctype]["in1k_best"].append(ce_in1k)
 
-        # Log per-corruption CE
-        for ct, ce in per_corruption_ce.items():
-            logger.info(f"  CE({ct}): {ce * 100:.2f}")
+                    # Store per-corruption CE
+                    robustness_results["CE"][corruption_type][ctype] = {
+                        "best": ce_best * 100.0,
+                        "in1k_best": ce_in1k * 100.0,
+                    }
 
-    # Save results
-    save_checkpoint(num_epochs, robustness_results=robustness_results)
+        # Store mCE results
+        robustness_results["mCE"] = {}
+        for ctype in classifier_types:
+            mce_best = np.mean(mce_per_type[ctype]["best"]) * 100.0 if mce_per_type[ctype]["best"] else float("nan")
+            mce_in1k = (
+                np.mean(mce_per_type[ctype]["in1k_best"]) * 100.0 if mce_per_type[ctype]["in1k_best"] else float("nan")
+            )
+            robustness_results["mCE"][ctype] = {
+                "best": mce_best,
+                "in1k_best": mce_in1k,
+            }
+            logger.info(f"mCE ({ctype}, best): {mce_best:.2f}")
+            logger.info(f"mCE ({ctype}, in1k-best): {mce_in1k:.2f}")
 
-    # Write results CSV
+    # ===================================================================== #
+    # Output results
+    # ===================================================================== #
+
+    # Print summary table
     if rank == 0:
+        logger.info("=" * 100)
+        logger.info("Robustness Evaluation Results")
+        logger.info("=" * 100)
+        header = (
+            f"{'Dataset':<20} | {'Type':<12} | {'Best Acc':>10} | {'Best Head':<25} | "
+            f"{'IN1k-Best Acc':>13} | {'IN1k-Best Head':<25}"
+        )
+        logger.info(header)
+        logger.info("-" * 100)
+
+        for ds_name in ["imagenet_clean"] + eval_datasets:
+            if ds_name not in robustness_results:
+                continue
+            for ctype in classifier_types:
+                if ctype not in robustness_results[ds_name]:
+                    continue
+                r = robustness_results[ds_name][ctype]
+                best_head_short = r["best_head"][:25] if len(r["best_head"]) > 25 else r["best_head"]
+                in1k_head_short = r["in1k_best_head"][:25] if len(r["in1k_best_head"]) > 25 else r["in1k_best_head"]
+                row = (
+                    f"{ds_name:<20} | {ctype:<12} | {r['best_acc']:>9.2f}% | {best_head_short:<25} | "
+                    f"{r['in1k_best_acc']:>12.2f}% | {in1k_head_short:<25}"
+                )
+                logger.info(row)
+
+        # Print mCE summary
+        if "mCE" in robustness_results:
+            logger.info("-" * 100)
+            for ctype in classifier_types:
+                if ctype in robustness_results["mCE"]:
+                    mce = robustness_results["mCE"][ctype]
+                    logger.info(f"mCE ({ctype}, best): {mce['best']:.2f}")
+                    logger.info(f"mCE ({ctype}, in1k-best): {mce['in1k_best']:.2f}")
+
+    # Write CSV results
+    if rank == 0:
+        robustness_csv_file = os.path.join(folder, f"{write_tag}_results_r0.csv")
         with open(robustness_csv_file, "w") as f:
-            f.write("dataset,classifier_idx,accuracy\n")
-            for ds_name, accs in robustness_results.items():
-                if isinstance(accs, list):
-                    for ci, acc in enumerate(accs):
-                        f.write(f"{ds_name},{ci},{acc:.4f}\n")
+            f.write("dataset,classifier_type,best_acc,best_head,in1k_best_acc,in1k_best_head\n")
+            for ds_name, ds_results in robustness_results.items():
+                if ds_name in ("mCE", "CE"):
+                    continue
+                if not isinstance(ds_results, dict):
+                    continue
+                for ctype, metrics in ds_results.items():
+                    if not isinstance(metrics, dict) or "best_acc" not in metrics:
+                        continue
+                    f.write(
+                        f"{ds_name},{ctype},{metrics['best_acc']:.4f},{metrics['best_head']},"
+                        f"{metrics['in1k_best_acc']:.4f},{metrics['in1k_best_head']}\n"
+                    )
+
+            # Write per-corruption CE values
+            if "CE" in robustness_results:
+                for corruption_type, ce_by_type in robustness_results["CE"].items():
+                    for ctype, ce_metrics in ce_by_type.items():
+                        f.write(f"CE_{corruption_type}_best,{ctype},{ce_metrics['best']:.4f},,,\n")
+                        f.write(f"CE_{corruption_type}_in1k_best,{ctype},{ce_metrics['in1k_best']:.4f},,,\n")
+
+            # Write mCE as separate rows
+            if "mCE" in robustness_results:
+                for ctype, mce_metrics in robustness_results["mCE"].items():
+                    f.write(f"mCE_best,{ctype},{mce_metrics['best']:.4f},,,\n")
+                    f.write(f"mCE_in1k_best,{ctype},{mce_metrics['in1k_best']:.4f},,,\n")
+
         logger.info(f"Results written to {robustness_csv_file}")
 
     # Log to wandb
     if use_wandb:
         log_dict = {}
-        for ds_name, accs in robustness_results.items():
-            if isinstance(accs, list):
-                for ci, acc in enumerate(accs):
-                    maybe_code = "" if len(classifiers_kwargs) == 1 else f"/{classifiers_kwargs[ci]['classifier_code']}"
-                    log_dict[f"Robustness/{ds_name}{maybe_code}/top1"] = acc
-                # Best across classifiers
-                log_dict[f"Robustness/{ds_name}/best_top1"] = max(accs)
-        wandb.log(log_dict, step=total_batches)
+        for ds_name, ds_results in robustness_results.items():
+            if ds_name == "mCE":
+                for ctype, mce_metrics in ds_results.items():
+                    log_dict[f"Robustness/mCE/{ctype}/best"] = mce_metrics["best"]
+                    log_dict[f"Robustness/mCE/{ctype}/in1k_best"] = mce_metrics["in1k_best"]
+                continue
+            if ds_name == "CE":
+                # Log per-corruption CE values
+                for corruption_type, ce_by_type in ds_results.items():
+                    for ctype, ce_metrics in ce_by_type.items():
+                        log_dict[f"Robustness/CE/{corruption_type}/{ctype}/best"] = ce_metrics["best"]
+                        log_dict[f"Robustness/CE/{corruption_type}/{ctype}/in1k_best"] = ce_metrics["in1k_best"]
+                continue
+            if not isinstance(ds_results, dict):
+                continue
+            for ctype, metrics in ds_results.items():
+                if not isinstance(metrics, dict) or "best_acc" not in metrics:
+                    continue
+                log_dict[f"Robustness/{ds_name}/{ctype}/best_top1"] = metrics["best_acc"]
+                log_dict[f"Robustness/{ds_name}/{ctype}/in1k_best_top1"] = metrics["in1k_best_acc"]
+        wandb.log(log_dict)
         wandb.finish(exit_code=0)
+
+    logger.info("Robustness evaluation complete!")
