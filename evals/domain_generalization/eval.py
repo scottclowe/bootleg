@@ -407,6 +407,7 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
             job_type="domain_generalization",
             tags=["eval", "domain_generalization", dg_dataset, eval_tag],
             resume="never",
+            settings=wandb.Settings(init_timeout=120),
         )
 
     # -- Load per-domain datasets

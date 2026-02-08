@@ -623,6 +623,7 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
             "dir": folder,
             "job_type": "pretrain",
             "tags": ["pretrain"],
+            "settings": wandb.Settings(init_timeout=120),
         }
         if start_epoch == 0:
             wandb_args["resume"] = "never"

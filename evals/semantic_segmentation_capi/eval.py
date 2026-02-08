@@ -1076,6 +1076,7 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
             "job_type": "semseg",
             "tags": tags,
             "resume": "never",
+            "settings": wandb.Settings(init_timeout=120),
         }
         wandb.init(**wandb_args)
 

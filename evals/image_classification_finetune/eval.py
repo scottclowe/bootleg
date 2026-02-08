@@ -499,6 +499,7 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
             "dir": folder,
             "job_type": "finetune",
             "tags": tags,
+            "settings": wandb.Settings(init_timeout=120),
         }
         if start_epoch == 0:
             wandb_args["resume"] = "never"

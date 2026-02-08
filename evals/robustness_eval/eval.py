@@ -534,6 +534,7 @@ def main(
             "job_type": "robustness",
             "tags": tags,
             "resume": "never",
+            "settings": wandb.Settings(init_timeout=120),
         }
         wandb.init(**wandb_args)
 

@@ -227,6 +227,7 @@ def main(
             "job_type": "embedding_correlation",
             "tags": tags,
             "resume": "never",
+            "settings": wandb.Settings(init_timeout=120),
         }
         try:
             wandb.init(**wandb_args)

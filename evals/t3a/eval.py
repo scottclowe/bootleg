@@ -585,6 +585,7 @@ def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=No
             job_type="t3a",
             tags=["eval", "t3a", eval_tag],
             resume="never",
+            settings=wandb.Settings(init_timeout=120),
         )
 
     for eval_ds in eval_datasets:
