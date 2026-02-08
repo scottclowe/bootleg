@@ -1,0 +1,66 @@
+eval_name: ood_detection
+
+logging:
+  use_wandb: true
+
+data:
+  root_path: ~/datasets/
+  image_folder: imagenet/
+  num_classes: 1000
+  resolution: 224
+  num_workers: 16
+
+ood_detection:
+  id_dataset: ImageNet-1k
+  id_subset_size: 50000
+
+  # Standard OpenOOD benchmarks - Near-OOD
+  near_ood_datasets:
+    - name: SSB-hard
+      dataset_name: ssb_hard
+    - name: NINCO
+      dataset_name: ninco
+
+  # Standard OpenOOD benchmarks - Far-OOD
+  far_ood_datasets:
+    - name: iNaturalist
+      dataset_name: inat_ood
+    - name: Textures
+      dataset_name: dtd
+    - name: OpenImage-O
+      dataset_name: openimage_o
+
+  # Covariate shift (tests different failure mode than semantic OOD)
+  covariate_shift_datasets:
+    - name: ImageNet-V2
+      dataset_name: imagenet_v2
+    - name: ImageNet-R
+      dataset_name: imagenet_r
+    - name: ImageNet-Sketch
+      dataset_name: imagenet_sketch
+
+  methods:
+    - mahalanobis
+    - knn
+
+  knn_k:
+    - 10
+    - 50
+    - 100
+
+  layers:
+    # "quartiles" = layers at 25%, 50%, 75%, 100% depth + final norm
+    # For ViT-B/12 blocks: block2, block5, block8, block11, final
+    # For ViT-L/24 blocks: block5, block11, block17, block23, final
+    # Other options: "all", "final_only", or explicit list
+    selection: quartiles
+
+optimization:
+  batch_size: 512
+  use_bfloat16: bfloat16
+
+pretrain:
+  checkpoint_key: target_encoder
+  use_sdpa: true
+  folder: checkpoints/in1k_vits16_ep300
+  checkpoint: model-latest.pth.tar

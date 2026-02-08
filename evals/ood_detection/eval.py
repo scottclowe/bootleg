@@ -1,0 +1,677 @@
+"""
+OOD (Out-of-Distribution) Detection Evaluation.
+
+Evaluates encoder representations for OOD detection using:
+- Mahalanobis++ distance
+- Deep k-NN
+- Energy score (requires classifier probe)
+
+Compares Bootleg, I-JEPA, MAE, and supervised ViT models on standard OOD benchmarks.
+"""
+
+import os
+import time
+
+_GLOBAL_T0 = time.time()
+
+try:
+    os.environ["CUDA_VISIBLE_DEVICES"] = os.environ["SLURM_LOCALID"]
+except Exception:
+    pass
+
+import logging
+import pprint
+import random
+from typing import Dict, List, Optional
+
+import numpy as np
+import torch
+import torch.multiprocessing as mp
+import torchvision.transforms as transforms
+
+from evals._common.helper import init_model
+from evals._common.third_party import load_pretrained_model as load_third_party_model
+from src.datasets.image_dataset import make_image_dataloader
+from src.utils.distributed import init_distributed
+
+from .feature_extraction import (
+    extract_features_multilayer,
+    extract_features_single_layer,
+    get_layer_names_for_model,
+)
+from .metrics import compute_ood_metrics
+from .ood_methods import EnergyDetector, KNNDetector, MahalanobisDetector
+
+logging.basicConfig()
+logger = logging.getLogger()
+logger.setLevel(logging.INFO)
+
+pp = pprint.PrettyPrinter(indent=4)
+
+DEFAULT_NORMALIZATION = ((0.485, 0.456, 0.406), (0.229, 0.224, 0.225))
+
+# OOD dataset configurations
+OOD_DATASETS = {
+    # Near-OOD (semantic shift, similar to ImageNet)
+    "ssb_hard": {
+        "folder": "ssb_hard",
+        "category": "near_ood",
+        "description": "SSB-hard (Semantic Shift Benchmark - hard split)",
+    },
+    "ninco": {
+        "folder": "ninco",
+        "category": "near_ood",
+        "description": "NINCO (No ImageNet Class Objects)",
+    },
+    # Far-OOD (different domain)
+    "inat_ood": {
+        "folder": "inaturalist_ood",
+        "category": "far_ood",
+        "description": "iNaturalist OOD subset (10k plant species)",
+    },
+    "dtd": {
+        "folder": "dtd/images",
+        "category": "far_ood",
+        "description": "Describable Textures Dataset",
+    },
+    "openimage_o": {
+        "folder": "openimage_o",
+        "category": "far_ood",
+        "description": "OpenImage-O (curated OOD from OpenImages)",
+    },
+    # Covariate shift (same semantic classes, different conditions)
+    "imagenet_v2": {
+        "folder": "imagenetv2/imagenetv2-matched-frequency-format-val",
+        "category": "covariate_shift",
+        "description": "ImageNet-V2 (reproduction shift)",
+    },
+    "imagenet_r": {
+        "folder": "imagenet-r",
+        "category": "covariate_shift",
+        "description": "ImageNet-R (rendition shift)",
+    },
+    "imagenet_sketch": {
+        "folder": "imagenet-sketch",
+        "category": "covariate_shift",
+        "description": "ImageNet-Sketch (sketch domain)",
+    },
+}
+
+
+def make_eval_transform(resolution, normalization=None):
+    """Create evaluation transform (resize + center crop + normalize)."""
+    if normalization is None:
+        normalization = DEFAULT_NORMALIZATION
+    return transforms.Compose(
+        [
+            transforms.Resize(size=int(np.round(resolution * 256 / 224))),
+            transforms.CenterCrop(size=resolution),
+            transforms.ToTensor(),
+            transforms.Normalize(normalization[0], normalization[1]),
+        ]
+    )
+
+
+def load_ood_dataset(
+    dataset_name: str,
+    root_path: str,
+    transform,
+    batch_size: int,
+    num_workers: int,
+) -> torch.utils.data.DataLoader:
+    """
+    Load an OOD dataset.
+
+    Parameters
+    ----------
+    dataset_name : str
+        Name of OOD dataset (key in OOD_DATASETS).
+    root_path : str
+        Root path for datasets.
+    transform : callable
+        Image transform.
+    batch_size : int
+        Batch size.
+    num_workers : int
+        Number of data loader workers.
+
+    Returns
+    -------
+    torch.utils.data.DataLoader
+        Data loader for OOD dataset.
+    """
+    import torchvision.datasets as datasets
+
+    if dataset_name not in OOD_DATASETS:
+        raise ValueError(f"Unknown OOD dataset: {dataset_name}. Available: {list(OOD_DATASETS.keys())}")
+
+    config = OOD_DATASETS[dataset_name]
+    folder = os.path.join(os.path.expanduser(root_path), config["folder"])
+
+    if not os.path.exists(folder):
+        raise FileNotFoundError(f"OOD dataset folder not found: {folder}")
+
+    dataset = datasets.ImageFolder(folder, transform=transform)
+    logger.info(f"Loaded OOD dataset '{dataset_name}' with {len(dataset)} samples from {folder}")
+
+    loader = torch.utils.data.DataLoader(
+        dataset,
+        batch_size=batch_size,
+        shuffle=False,
+        num_workers=num_workers,
+        pin_memory=True,
+        drop_last=False,
+    )
+
+    return loader
+
+
+def evaluate_ood_detection(
+    encoder: torch.nn.Module,
+    id_loader: torch.utils.data.DataLoader,
+    ood_loaders: Dict[str, torch.utils.data.DataLoader],
+    device: torch.device,
+    amp_dtype: Optional[torch.dtype],
+    methods: List[str],
+    layers: List[str],
+    knn_k_values: Optional[List[int]] = None,
+    id_max_samples: int = 50000,
+    classifier: Optional[torch.nn.Module] = None,
+) -> Dict:
+    """
+    Run OOD detection evaluation.
+
+    Parameters
+    ----------
+    encoder : nn.Module
+        Vision transformer encoder.
+    id_loader : DataLoader
+        In-distribution training data loader.
+    ood_loaders : dict
+        Mapping from OOD dataset name to data loader.
+    device : torch.device
+        Device to use.
+    amp_dtype : torch.dtype, optional
+        Mixed precision dtype.
+    methods : list of str
+        OOD detection methods to use.
+    layers : list of str
+        Layer names for feature extraction.
+    knn_k_values : list of int
+        k values for k-NN method.
+    id_max_samples : int
+        Maximum ID samples to use for fitting.
+    classifier : nn.Module, optional
+        Classifier for energy score.
+
+    Returns
+    -------
+    dict
+        Results dictionary with metrics per dataset/layer/method.
+    """
+    if knn_k_values is None:
+        knn_k_values = [50]
+
+    results = {}
+
+    # Extract ID features for all layers
+    logger.info(f"Extracting ID features from {len(layers)} layers...")
+    logger.info(f"Layers: {layers}")
+
+    # Check if we need multi-layer extraction
+    use_multilayer = len(layers) > 1 or (len(layers) == 1 and layers[0] != "final")
+
+    if use_multilayer and hasattr(encoder, "forward_layers"):
+        id_features_by_layer = extract_features_multilayer(
+            encoder=encoder,
+            dataloader=id_loader,
+            layers=layers,
+            device=device,
+            amp_dtype=amp_dtype,
+            max_samples=id_max_samples,
+        )
+    else:
+        # Single layer extraction
+        features, labels = extract_features_single_layer(
+            encoder=encoder,
+            dataloader=id_loader,
+            device=device,
+            amp_dtype=amp_dtype,
+            max_samples=id_max_samples,
+        )
+        id_features_by_layer = {"final": (features, labels)}
+        if "final" not in layers:
+            layers = ["final"]
+
+    # Fit detectors for each layer
+    detectors_by_layer = {}
+    for layer in layers:
+        if layer not in id_features_by_layer:
+            logger.warning(f"Layer '{layer}' not found in extracted features, skipping")
+            continue
+
+        features, labels = id_features_by_layer[layer]
+        logger.info(f"Fitting detectors on layer '{layer}' with {len(features)} samples, dim={features.shape[1]}")
+
+        layer_detectors = {}
+
+        if "mahalanobis" in methods:
+            detector = MahalanobisDetector(normalize=True)
+            detector.fit(features, labels)
+            layer_detectors["mahalanobis"] = detector
+
+        if "knn" in methods:
+            for k in knn_k_values:
+                detector = KNNDetector(k=k, normalize=True, use_faiss=True)
+                detector.fit(features)
+                layer_detectors[f"knn_k{k}"] = detector
+
+        detectors_by_layer[layer] = layer_detectors
+
+    # Energy detector (doesn't need per-layer fitting)
+    energy_detector = None
+    if "energy" in methods and classifier is not None:
+        energy_detector = EnergyDetector(temperature=1.0)
+        logger.info("Energy detector initialized (uses classifier logits)")
+    elif "energy" in methods:
+        logger.warning("Energy method requested but no classifier provided, skipping")
+
+    # Evaluate on each OOD dataset
+    for ood_name, ood_loader in ood_loaders.items():
+        logger.info(f"Evaluating on OOD dataset: {ood_name}")
+        results[ood_name] = {}
+
+        # Extract OOD features
+        if use_multilayer and hasattr(encoder, "forward_layers"):
+            ood_features_by_layer = extract_features_multilayer(
+                encoder=encoder,
+                dataloader=ood_loader,
+                layers=layers,
+                device=device,
+                amp_dtype=amp_dtype,
+            )
+        else:
+            features, labels = extract_features_single_layer(
+                encoder=encoder,
+                dataloader=ood_loader,
+                device=device,
+                amp_dtype=amp_dtype,
+            )
+            ood_features_by_layer = {"final": (features, labels)}
+
+        # Compute OOD scores for each layer and method
+        for layer in layers:
+            if layer not in id_features_by_layer or layer not in ood_features_by_layer:
+                continue
+
+            id_features, id_labels = id_features_by_layer[layer]
+            ood_features, _ = ood_features_by_layer[layer]
+
+            results[ood_name][layer] = {}
+
+            for method_name, detector in detectors_by_layer.get(layer, {}).items():
+                id_scores = detector.score(id_features).numpy()
+                ood_scores = detector.score(ood_features).numpy()
+
+                metrics = compute_ood_metrics(id_scores, ood_scores)
+                results[ood_name][layer][method_name] = metrics
+
+                logger.info(f"  {layer}/{method_name}: AUROC={metrics['auroc']:.4f}, " f"FPR95={metrics['fpr95']:.4f}")
+
+        # Energy score (uses final layer + classifier)
+        if energy_detector is not None:
+            # Need to run classifier on features
+            # This requires re-extracting with classifier
+            logger.info("  Computing energy scores...")
+            # TODO: Implement energy score with classifier inference
+
+    return results
+
+
+def main(
+    args_eval,
+    resume_preempt=False,
+    timeout=None,
+    pretrained_checkpoint=None,
+    third_party_checkpoint=None,
+    probe_checkpoint=None,
+):
+    """
+    Main entry point for OOD detection evaluation.
+    """
+    # ----------------------------------------------------------------------- #
+    #  PASSED IN PARAMS FROM CONFIG FILE
+    # ----------------------------------------------------------------------- #
+
+    # Handle checkpoint overrides
+    if third_party_checkpoint is not None:
+        logger.info(f"Using third-party checkpoint: {third_party_checkpoint}")
+        args_eval.setdefault("pretrain", {})
+        args_eval["pretrain"]["folder"] = str(third_party_checkpoint)
+        args_eval["pretrain"]["checkpoint"] = pretrained_checkpoint or ""
+    elif pretrained_checkpoint is not None:
+        logger.info(f"Using pretrained checkpoint: {pretrained_checkpoint}")
+        pretrain_folder, ckp_fname = os.path.split(pretrained_checkpoint)
+        args_eval.setdefault("pretrain", {})
+        args_eval["pretrain"]["folder"] = pretrain_folder
+        args_eval["pretrain"]["checkpoint"] = ckp_fname
+
+    # -- PRETRAIN
+    args_pretrain = args_eval.get("pretrain", {})
+    checkpoint_key = args_pretrain.get("checkpoint_key", "target_encoder")
+    model_name = args_pretrain.get("model_name", None)
+    patch_size = args_pretrain.get("patch_size", None)
+    cls_tokens = args_pretrain.get("cls_tokens", None)
+    reg_tokens = args_pretrain.get("reg_tokens", None)
+    pretrain_folder = args_pretrain.get("folder", "")
+    ckp_fname = args_pretrain.get("checkpoint", "")
+    use_sdpa = args_pretrain.get("use_sdpa", True)
+    pretrained_path = os.path.join(pretrain_folder, ckp_fname) if pretrain_folder and ckp_fname else None
+
+    # -- DATA
+    args_data = args_eval.get("data", {})
+    num_workers = args_data.get("num_workers", 16)
+    root_path = args_data.get("root_path", "~/datasets/")
+    image_folder = args_data.get("image_folder", "imagenet/")
+    resolution = args_data.get("resolution", 224)
+    normalization = args_data.get("normalization", None)
+
+    # -- OOD DETECTION CONFIG
+    args_ood = args_eval.get("ood_detection", {})
+    id_subset_size = args_ood.get("id_subset_size", 50000)
+    methods = args_ood.get("methods", ["mahalanobis", "knn"])
+    knn_k_values = args_ood.get("knn_k", [10, 50, 100])
+    if isinstance(knn_k_values, int):
+        knn_k_values = [knn_k_values]
+    layer_selection = args_ood.get("layers", {}).get("selection", "quartiles")
+
+    # OOD datasets to evaluate
+    near_ood = args_ood.get("near_ood_datasets", [])
+    far_ood = args_ood.get("far_ood_datasets", [])
+    covariate_shift = args_ood.get("covariate_shift_datasets", [])
+
+    # Build list of OOD datasets
+    ood_datasets = []
+    for ds in near_ood:
+        name = ds.get("dataset_name", ds.get("name", ""))
+        if name:
+            ood_datasets.append(name)
+    for ds in far_ood:
+        name = ds.get("dataset_name", ds.get("name", ""))
+        if name:
+            ood_datasets.append(name)
+    for ds in covariate_shift:
+        name = ds.get("dataset_name", ds.get("name", ""))
+        if name:
+            ood_datasets.append(name)
+
+    if not ood_datasets:
+        # Default OOD datasets
+        ood_datasets = ["inat_ood", "dtd"]
+        logger.info(f"No OOD datasets specified, using defaults: {ood_datasets}")
+
+    # -- OPTIMIZATION (for AMP and batch size)
+    args_opt = args_eval.get("optimization", {})
+    total_batch_size = args_opt.get("batch_size", 512)
+    use_bfloat16 = args_opt.get("use_bfloat16", "bfloat16")
+    if use_bfloat16 == "bfloat16":
+        amp_dtype = torch.bfloat16
+    elif use_bfloat16 == "float16" or use_bfloat16 is True:
+        amp_dtype = torch.float16
+    else:
+        amp_dtype = None
+
+    # -- ENCODER OVERWRITE ARGS
+    args_encoder = args_eval.get("encoder", {})
+    drop_path_rate = args_encoder.get("drop_path_rate", 0.0)
+
+    # -- LOGGING
+    args_logging = args_eval.get("logging", {})
+    eval_tag = args_logging.get("tag", args_eval.get("tag", None))
+    use_wandb = args_logging.get("use_wandb", False)
+
+    if eval_tag is None and args_eval.get("config_file") is not None:
+        config_filename = os.path.splitext(os.path.basename(args_eval["config_file"]))[0]
+        eval_tag = args_logging["tag"] = config_filename
+
+    # Random seed
+    global_seed = args_eval.get("seed", 0)
+    random.seed(global_seed)
+    np.random.seed(global_seed)
+    torch.manual_seed(global_seed)
+    torch.backends.cudnn.benchmark = True
+
+    # ----------------------------------------------------------------------- #
+
+    try:
+        mp.set_start_method("spawn")
+    except Exception:
+        pass
+
+    if not torch.cuda.is_available():
+        device = torch.device("cpu")
+    else:
+        device = torch.device("cuda:0")
+        torch.cuda.set_device(device)
+
+    world_size, rank = init_distributed()
+    batch_size = total_batch_size // max(world_size, 1)
+    logger.info(f"Initialized (rank/world-size) {rank}/{world_size}")
+    if rank > 0:
+        logger.setLevel(logging.ERROR)
+        use_wandb = False
+
+    # -- Initialize encoder
+    if third_party_checkpoint is not None:
+        # Check if it's a supervised model
+        if third_party_checkpoint.lower() == "supervised":
+            from evals._common.supervised import (
+                load_pretrained_model as load_supervised_model,
+            )
+
+            encoder, pretraining_info = load_supervised_model(
+                model_name=pretrained_checkpoint or "vit_base_patch16_224.augreg_in21k_ft_in1k",
+                img_size=resolution,
+                drop_path=drop_path_rate,
+                device=device,
+            )
+        else:
+            encoder, pretraining_info = load_third_party_model(
+                model_type=third_party_checkpoint,
+                model_name=pretrained_checkpoint or ckp_fname,
+                img_size=resolution,
+                device=device,
+                checkpoint_key=checkpoint_key,
+            )
+    else:
+        encoder, pretraining_info = init_model(
+            crop_size=resolution,
+            device=device,
+            pretrained=pretrained_path,
+            model_name=model_name,
+            patch_size=patch_size,
+            cls_tokens=cls_tokens,
+            reg_tokens=reg_tokens,
+            drop_path_rate=drop_path_rate,
+            checkpoint_key=checkpoint_key,
+            use_sdpa=use_sdpa,
+        )
+
+    encoder.eval()
+    for p in encoder.parameters():
+        p.requires_grad = False
+
+    # Infer model properties
+    if model_name is None:
+        model_name = pretraining_info.get("config", {}).get("meta", {}).get("model_name", "vit_base")
+    if patch_size is None:
+        patch_size = pretraining_info.get("config", {}).get("mask", {}).get("patch_size", 16)
+
+    # Get layers for multi-layer extraction
+    layers = get_layer_names_for_model(encoder, selection=layer_selection)
+    logger.info(f"Extracting features from layers: {layers}")
+
+    # -- Create data loaders
+    transform = make_eval_transform(resolution, normalization)
+
+    # ID training data (ImageNet train subset)
+    _, id_loader, _ = make_image_dataloader(
+        dataset_name="ImageNet1k",
+        transform=transform,
+        batch_size=batch_size,
+        num_workers=num_workers,
+        world_size=1,
+        rank=0,
+        root_path=root_path,
+        image_folder=image_folder,
+        training=True,
+        drop_last=False,
+        persistent_workers=False,
+    )
+
+    # OOD data loaders
+    ood_loaders = {}
+    for ood_name in ood_datasets:
+        try:
+            ood_loader = load_ood_dataset(
+                dataset_name=ood_name,
+                root_path=root_path,
+                transform=transform,
+                batch_size=batch_size,
+                num_workers=num_workers,
+            )
+            ood_loaders[ood_name] = ood_loader
+        except FileNotFoundError as e:
+            logger.warning(f"Skipping OOD dataset '{ood_name}': {e}")
+        except Exception as e:
+            logger.error(f"Error loading OOD dataset '{ood_name}': {e}")
+
+    if not ood_loaders:
+        raise RuntimeError("No OOD datasets could be loaded. Check dataset paths.")
+
+    # -- Load classifier if provided (for energy score)
+    classifier = None
+    if probe_checkpoint is not None and "energy" in methods:
+        logger.info(f"Loading classifier from: {probe_checkpoint}")
+        _probe_ckpt = torch.load(probe_checkpoint, map_location="cpu")  # noqa: F841
+        # TODO: Load classifier from probe checkpoint
+        logger.warning("Classifier loading not yet implemented, skipping energy method")
+
+    # -- log/checkpointing paths
+    folder = os.path.join(pretrain_folder, "ood_detection/") if pretrain_folder else "ood_detection/"
+    if eval_tag is not None:
+        folder = os.path.join(folder, eval_tag)
+    if not os.path.exists(folder):
+        os.makedirs(folder, exist_ok=True)
+
+    # -- wandb
+    if use_wandb:
+        import wandb
+
+        wandb_run_name = (
+            f"ood_detection__{os.path.basename(pretrain_folder.strip('/'))}" if pretrain_folder else "ood_detection"
+        )
+        wandb_run_id = os.environ.get("SLURM_JOB_ID", None)
+        if wandb_run_id is not None and os.environ.get("SLURM_CLUSTER_NAME", "") != "":
+            wandb_run_id = os.environ["SLURM_CLUSTER_NAME"] + "." + wandb_run_id
+        tags = ["eval", "ood_detection", eval_tag] if eval_tag else ["eval", "ood_detection"]
+        wandb_args = {
+            "project": "bootleg",
+            "name": wandb_run_name,
+            "id": wandb_run_id,
+            "config": args_eval,
+            "dir": folder,
+            "job_type": "ood_detection",
+            "tags": tags,
+            "resume": "never",
+            "settings": wandb.Settings(init_timeout=120),
+        }
+        wandb.init(**wandb_args)
+
+    # ===================================================================== #
+    # OOD DETECTION EVALUATION
+    # ===================================================================== #
+
+    logger.info("=" * 60)
+    logger.info("Starting OOD detection evaluation")
+    logger.info("=" * 60)
+
+    results = evaluate_ood_detection(
+        encoder=encoder,
+        id_loader=id_loader,
+        ood_loaders=ood_loaders,
+        device=device,
+        amp_dtype=amp_dtype,
+        methods=methods,
+        layers=layers,
+        knn_k_values=knn_k_values,
+        id_max_samples=id_subset_size,
+        classifier=classifier,
+    )
+
+    # ===================================================================== #
+    # Output results
+    # ===================================================================== #
+
+    # Print summary table
+    if rank == 0:
+        logger.info("=" * 100)
+        logger.info("OOD Detection Results")
+        logger.info("=" * 100)
+
+        for ood_name, ood_results in results.items():
+            logger.info(f"\n{ood_name}:")
+            for layer, layer_results in ood_results.items():
+                for method, metrics in layer_results.items():
+                    logger.info(
+                        f"  {layer}/{method}: "
+                        f"AUROC={metrics['auroc']:.4f}, "
+                        f"FPR95={metrics['fpr95']:.4f}, "
+                        f"AUPR_out={metrics['aupr_out']:.4f}, "
+                        f"AUPR_in={metrics['aupr_in']:.4f}"
+                    )
+
+    # Write CSV results
+    if rank == 0:
+        csv_file = os.path.join(folder, "ood_detection_results.csv")
+        with open(csv_file, "w") as f:
+            f.write("ood_dataset,layer,method,auroc,fpr95,aupr_out,aupr_in\n")
+            for ood_name, ood_results in results.items():
+                for layer, layer_results in ood_results.items():
+                    for method, metrics in layer_results.items():
+                        f.write(
+                            f"{ood_name},{layer},{method},"
+                            f"{metrics['auroc']:.6f},{metrics['fpr95']:.6f},"
+                            f"{metrics['aupr_out']:.6f},{metrics['aupr_in']:.6f}\n"
+                        )
+        logger.info(f"Results written to {csv_file}")
+
+    # Log to wandb
+    if use_wandb:
+        log_dict = {}
+        for ood_name, ood_results in results.items():
+            for layer, layer_results in ood_results.items():
+                for method, metrics in layer_results.items():
+                    prefix = f"OOD/{ood_name}/{layer}/{method}"
+                    log_dict[f"{prefix}/auroc"] = metrics["auroc"]
+                    log_dict[f"{prefix}/fpr95"] = metrics["fpr95"]
+                    log_dict[f"{prefix}/aupr_out"] = metrics["aupr_out"]
+                    log_dict[f"{prefix}/aupr_in"] = metrics["aupr_in"]
+
+        # Compute summary metrics (mean across OOD datasets)
+        for layer in layers:
+            for method in methods:
+                method_key = method if method != "knn" else f"knn_k{knn_k_values[0]}"
+                aurocs = []
+                for _ood_name, ood_results in results.items():
+                    if layer in ood_results and method_key in ood_results[layer]:
+                        aurocs.append(ood_results[layer][method_key]["auroc"])
+                if aurocs:
+                    log_dict[f"OOD/summary/{layer}/{method_key}/mean_auroc"] = np.mean(aurocs)
+
+        wandb.log(log_dict)
+        wandb.finish(exit_code=0)
+
+    logger.info("OOD detection evaluation complete!")
+
+    return results
