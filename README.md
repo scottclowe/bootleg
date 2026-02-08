@@ -1,154 +1,162 @@
-# I-JEPA
+# Bootleg: Self-Distillation of Hidden Layers for Self-Supervised Learning
 
-Official PyTorch codebase for I-JEPA (the **Image-based Joint-Embedding Predictive Architecture**) published @ CVPR-23.
-[\[arXiv\]](https://arxiv.org/pdf/2301.08243.pdf) [\[JEPAs\]](https://ai.facebook.com/blog/yann-lecun-advances-in-ai-research/) [\[blogpost\]](https://ai.facebook.com/blog/yann-lecun-ai-model-i-jepa/)
+This repository contains the official PyTorch implementation of **Bootleg**, a self-supervised learning method that bridges generative (MAE) and predictive (I-JEPA) paradigms by predicting representations from multiple hidden layers of a teacher network.
 
 ## Method
-I-JEPA is a method for self-supervised learning. At a high level, I-JEPA predicts the representations of part of an image from the representations of other parts of the same image. Notably, this approach learns semantic image features:
-1. without relying on pre-specified invariances to hand-crafted data transformations, which tend to be biased for particular downstream tasks,
-2. and without having the model fill in pixel-level details, which tend to result in learning less semantically meaningful representations.
 
-![ijepa](https://github.com/facebookresearch/ijepa/assets/7530871/dbad94ab-ac35-433b-8b4c-ca227886d311)
+Bootleg learns representations by tasking the model with predicting continuous latent representations from multiple *hidden layers* of an EMA teacher network, rather than just pixels (MAE) or the final layer (I-JEPA). This hierarchical objective forces the model to capture features at varying levels of abstraction simultaneously.
 
-## Visualizations
+<!-- Method diagram: see figures/diagram10.pdf -->
 
-As opposed to generative methods that have a pixel decoder, I-JEPA has a predictor that makes predictions in latent space.
-The predictor in I-JEPA can be seen as a primitive (and restricted) world-model that is able to model spatial uncertainty in a static image from a partially observable context.
-This world model is semantic in the sense that it predicts high level information about unseen regions in the image, rather than pixel-level details.
+### Key Innovation
 
-We trained a stochastic decoder that maps the I-JEPA predicted representations back in pixel space as sketches.
-The model correctly captures positional uncertainty and produces high-level object parts with the correct pose (e.g., dog’s head, wolf’s front legs).
+The core mechanism is **hidden self-distillation**: given visible patches, the student-encoder creates embeddings that the predictor uses to forecast missing representations at masked locations across multiple depths of the teacher network.
 
-![ijepa-predictor-sketch](https://github.com/facebookresearch/ijepa/assets/7530871/9b66e461-fc8b-4b12-9f06-63ec4dfc1452)
-<sub>
-Caption: Illustrating how the predictor learns to model the semantics of the world. For each image, the portion outside of the blue box is encoded and given to the predictor as context. The predictor outputs a representation for what it expects to be in the region within the blue box. To visualize the prediction, we train a generative model that produces a sketch of the contents represented by the predictor output, and we show a sample output within the blue box. The predictor recognizes the semantics of what parts should be filled in (the top of the dog’s head, the bird’s leg, the wolf’s legs, the other side of the building).
-</sub>
+- **Targets**: Outputs from every 4th transformer block (e.g., blocks 1, 4, 8, 12 for ViT-B/16)
+- **Masking**: Block-structured masking with 4 rectangular regions (similar to I-JEPA)
+- **Architecture**: ViT encoder with CLS + 4 register tokens, ViT predictor with 4 register tokens
+- **Teacher**: Exponential moving average (EMA) of the student encoder
 
-## Evaluations
+### Why Hidden Targets?
 
-I-JEPA pretraining is also computationally efficient.
-It does not involve any overhead associated with applying more computationally intensive data augmentations to produce multiple views.
-Only one view of the image needs to be processed by the target encoder, and only the context blocks need to be processed by the context encoder.
-Empirically, I-JEPA learns strong off-the-shelf semantic representations without the use of hand-crafted view augmentations.
+1. **Multi-scale grounding**: Early layers provide stimulus-driven, spatially detailed targets; deep layers provide abstract, semantic targets. This prevents degenerate feedback loops inherent in final-layer-only self-distillation.
 
-![1percenteval](https://github.com/facebookresearch/ijepa/assets/7530871/e6e5291f-ca51-43a4-a6cf-069811094ece)
-![lineareval](https://github.com/facebookresearch/ijepa/assets/7530871/d8cffa73-5350-444e-987a-7e131a86d767)
+2. **Information bottleneck**: With multiple target layers, the predictor must reconstruct more information from a compressed encoder output, forcing richer representations.
 
+3. **Stability**: Hidden targets are less susceptible to training collapse than final-layer-only targets, while being more semantically meaningful than pixel targets.
 
-## Pretrained models
+## Results
 
-<table>
-  <tr>
-    <th colspan="1">arch.</th>
-    <th colspan="1">patch size</th>
-    <th colspan="1">resolution</th>
-    <th colspan="1">epochs</th>
-    <th colspan="1">data</th>
-    <th colspan="3">download</th>
-  </tr>
-  <tr>
-    <td>ViT-H</td>
-    <td>14x14</td>
-    <td>224x224</td>
-    <td>300</td>
-    <td>ImageNet-1K</td>
-    <td><a href="https://dl.fbaipublicfiles.com/ijepa/IN1K-vit.h.14-300e.pth.tar">full checkpoint</a></td>
-    <td><a href="https://dl.fbaipublicfiles.com/ijepa/IN1K-vit.h.14-logs-rank.0.csv">logs</a></td>
-    <td><a href="https://github.com/facebookresearch/ijepa/blob/main/configs/in1k_vith14_ep300.yaml">configs</a></td>
-  </tr>
-  <tr>
-    <td>ViT-H</td>
-    <td>16x16</td>
-    <td>448x448</td>
-    <td>300</td>
-    <td>ImageNet-1K</td>
-    <td><a href="https://dl.fbaipublicfiles.com/ijepa/IN1K-vit.h.16-448px-300e.pth.tar">full checkpoint</a></td>
-    <td><a href="https://dl.fbaipublicfiles.com/ijepa/IN1K-vit.h.16.448-logs-rank.0.csv">logs</a></td>
-    <td><a href="https://github.com/facebookresearch/ijepa/blob/main/configs/in1k_vith16-448_ep300.yaml">configs</a></td>
-  </tr>
-  <tr>
-    <td>ViT-H</td>
-    <td>14x14</td>
-    <td>224x224</td>
-    <td>66</td>
-    <td>ImageNet-22K</td>
-    <td><a href="https://dl.fbaipublicfiles.com/ijepa/IN22K-vit.h.14-900e.pth.tar">full checkpoint</a></td>
-    <td><a href="https://dl.fbaipublicfiles.com/ijepa/IN22K-vit.h.14-logs-rank.0.csv">logs</a></td>
-    <td><a href="https://github.com/facebookresearch/ijepa/blob/main/configs/in22k_vith14_ep66.yaml">configs</a></td>
-  </tr>
-  <tr>
-    <td>ViT-g</td>
-    <td>16x16</td>
-    <td>224x224</td>
-    <td>44</td>
-    <td>ImageNet-22K</td>
-    <td><a href="https://dl.fbaipublicfiles.com/ijepa/IN22K-vit.g.16-600e.pth.tar">full checkpoint</a></td>
-    <td><a href="https://dl.fbaipublicfiles.com/ijepa/IN22K-vit.g.16-logs-rank.0.csv">logs</a></td>
-    <td><a href="https://github.com/facebookresearch/ijepa/blob/main/configs/in22k_vitg16_ep44.yaml">configs</a></td>
-  </tr>
-</table>
+Bootleg significantly outperforms single-view masked SSL methods on both classification and dense prediction tasks:
+
+| Architecture | Method | Epochs | IN-1k Patch | IN-1k X-Blk | ADE20K Lin | ADE20K Blk |
+|--------------|--------|--------|-------------|-------------|------------|------------|
+| ViT-S/16 | MAE | 800 | 47.0 | 66.3 | 14.1 | 28.7 |
+| | I-JEPA | 300 | 53.6 | 62.4 | 12.7 | 22.4 |
+| | **Bootleg** | 600 | **67.4** | **74.6** | **25.4** | **33.7** |
+| ViT-B/16 | MAE | 1600 | 66.1 | 77.1 | 24.7 | 35.8 |
+| | I-JEPA | 300 | 68.0 | 73.6 | 19.9 | 29.3 |
+| | **Bootleg** | 600 | **74.8** | **80.0** | **29.9** | **39.0** |
+| ViT-L/16 | MAE | 1600 | 73.0 | 81.3 | 28.8 | 40.9 |
+| | I-JEPA | 300 | 71.9 | 76.1 | 25.1 | 31.7 |
+| | **Bootleg** | 300 | **78.1** | **82.5** | **34.2** | 41.2 |
+
+*Frozen probe top-1 accuracy (%) on ImageNet-1k and mean-IoU (%) on ADE20K semantic segmentation.*
 
 ## Code Structure
 
 ```
 .
-├── configs                   # directory in which all experiment '.yaml' configs are stored
-├── src                       # the package
-│   ├── train.py              #   the I-JEPA training loop
-│   ├── helper.py             #   helper functions for init of models & opt/loading checkpoint
-│   ├── transforms.py         #   pre-train data transforms
-│   ├── datasets              #   datasets, data loaders, ...
-│   ├── models                #   model definitions
-│   ├── masks                 #   mask collators, masking utilities, ...
-│   └── utils                 #   shared utilities
-├── main_distributed.py       # entrypoint for launch distributed I-JEPA pretraining on SLURM cluster
-└── main.py                   # entrypoint for launch I-JEPA pretraining locally on your machine
+├── configs/                  # Experiment config files (YAML)
+│   ├── pretrain/            # Pretraining configs for ViT-S/B/L
+│   └── evals/               # Evaluation configs (probes, fine-tuning, segmentation)
+├── src/                     # Core package
+│   ├── train.py             # Main training loop with EMA teacher-student
+│   ├── helper.py            # Model/optimizer initialization, checkpoint loading
+│   ├── transforms.py        # Data transforms
+│   ├── datasets/            # Dataset loaders
+│   ├── models/              # ViT encoder and predictor architectures
+│   ├── masks/               # Masking strategies (multiblock, random)
+│   └── utils/               # Distributed training, logging utilities
+├── evals/                   # Evaluation scripts
+│   ├── main.py              # Local evaluation entry point
+│   ├── main_distributed.py  # SLURM distributed evaluation
+│   └── */                   # Eval modules (probe, fine-tune, segmentation, robustness)
+├── main.py                  # Local pretraining entry point
+└── main_distributed.py      # SLURM distributed pretraining entry point
 ```
 
-**Config files:**
-Note that all experiment parameters are specified in config files (as opposed to command-line-arguments). See the [configs/](configs/) directory for example config files.
+## Getting Started
 
-## Launching I-JEPA pretraining
+### Requirements
 
-### Single-GPU training
-This implementation starts from the [main.py](main.py), which parses the experiment config file and runs the pre-training locally on a multi-GPU (or single-GPU) machine. For example, to run I-JEPA pretraining on GPUs "0","1", and "2" on a local machine using the config [configs/in1k_vith14_ep300.yaml](configs/in1k_vith14_ep300.yaml), type the command:
-```
+- Python 3.10+
+- PyTorch 2.0+
+- torchvision
+- timm
+- einops
+- submitit (for SLURM)
+- wandb (optional, for logging)
+
+### Pretraining
+
+**Local training:**
+```bash
 python main.py \
-  --fname configs/in1k_vith14_ep300.yaml \
-  --devices cuda:0 cuda:1 cuda:2
+  --fname configs/pretrain/vits/in1k_vits16_bootleg_ep300.yaml \
+  --devices cuda:0 cuda:1
 ```
-*Note: This example is just used for illustrative purposes, as the ViT-H/14 config should be run on 16 A100 80G GPUs for an effective batch-size of 2048, in order to reproduce our results.*
 
-### Multi-GPU training
-In the multi-GPU setting, the implementation starts from [main_distributed.py](main_distributed.py), which, in addition to parsing the config file, also allows for specifying details about distributed training. For distributed training, we use the popular open-source [submitit](https://github.com/facebookincubator/submitit) tool and provide examples for a SLURM cluster.
-
-For example, to pre-train on 16 A100 80G GPUs using the pre-training experiment configs specificed inside [configs/in1k_vith14_ep300.yaml](configs/in1k_vith14_ep300.yaml), type the command:
-```
+**Distributed training on SLURM:**
+```bash
 python main_distributed.py \
-  --fname configs/in1k_vith14_ep300.yaml \
-  --folder $path_to_save_submitit_logs \
-  --partition $slurm_partition \
+  --fname configs/pretrain/vitb/in1k_vitb16_bootleg_ep300.yaml \
+  --folder slogs \
+  --partition $PARTITION \
   --nodes 2 --tasks-per-node 8 \
   --time 1000
 ```
 
----
+### Evaluation
 
-### Requirements
-* Python 3.8 (or newer)
-* PyTorch 2.0
-* torchvision
-* Other dependencies: pyyaml, numpy, opencv, submitit
+**Frozen probes on ImageNet-1k:**
+```bash
+python evals/main.py \
+  --fname configs/evals/vitb16_in1k_probe.yaml \
+  --devices cuda:0 \
+  --pretrained-checkpoint path/to/checkpoint.pth.tar
+```
 
-## License
-See the [LICENSE](./LICENSE) file for details about the license under which this code is made available.
+**Semantic segmentation on ADE20K:**
+```bash
+python evals/main.py \
+  --fname configs/evals/ade20k_semseg.yaml \
+  --devices cuda:0 \
+  --pretrained-checkpoint path/to/checkpoint.pth.tar
+```
+
+**Robustness evaluation (ImageNet-V2, R, Sketch, A, C):**
+```bash
+python evals/main.py \
+  --fname configs/evals/robustness_in1k.yaml \
+  --devices cuda:0 \
+  --probe-checkpoint path/to/probe-latest.pth.tar
+```
+
+## Relation to I-JEPA
+
+This codebase is an extended fork of the [official I-JEPA implementation](https://github.com/facebookresearch/ijepa) from Meta. Key additions include:
+
+- Multi-layer hidden self-distillation targets
+- CLS and register tokens in encoder and predictor
+- Improved masking strategy with bug fixes
+- Comprehensive evaluation suite (probes, fine-tuning, segmentation, robustness)
+- Hyperparameter sweep infrastructure
 
 ## Citation
-If you find this repository useful in your research, please consider giving a star :star: and a citation
+
+If you find this repository useful, please consider citing:
+
+```bibtex
+@article{lowe2025bootleg,
+  title={Self-Distillation of Hidden Layers for Self-Supervised Representation Learning},
+  author={Lowe, Scott C. and Fuller, Anthony and Oore, Sageev and Shelhamer, Evan and Taylor, Graham W.},
+  journal={arXiv preprint},
+  year={2025}
+}
 ```
-@article{assran2023self,
+
+For the original I-JEPA paper:
+
+```bibtex
+@inproceedings{assran2023ijepa,
   title={Self-Supervised Learning from Images with a Joint-Embedding Predictive Architecture},
   author={Assran, Mahmoud and Duval, Quentin and Misra, Ishan and Bojanowski, Piotr and Vincent, Pascal and Rabbat, Michael and LeCun, Yann and Ballas, Nicolas},
-  journal={arXiv preprint arXiv:2301.08243},
+  booktitle={CVPR},
   year={2023}
 }
+```
+
+## License
+
+See the [LICENSE](./LICENSE) file for details about the license under which this code is made available.
