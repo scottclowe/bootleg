@@ -53,6 +53,7 @@ DEFAULT_NORMALIZATION = ((0.485, 0.456, 0.406), (0.229, 0.224, 0.225))
 # AlexNet error rates on ImageNet-C for mCE normalization (mean across 5 severities)
 # Source: https://github.com/hendrycks/robustness/issues/10
 ALEXNET_ERRORS = {
+    # Original 15 corruptions (Hendrycks & Dietterich, ICLR 2019)
     "gaussian_noise": 0.886428,
     "shot_noise": 0.894468,
     "impulse_noise": 0.922640,
@@ -68,6 +69,11 @@ ALEXNET_ERRORS = {
     "elastic_transform": 0.646056,
     "pixelate": 0.717840,
     "jpeg_compression": 0.606500,
+    # Extra corruptions
+    "speckle_noise": 0.845388,
+    "gaussian_blur": 0.787108,
+    "spatter": 0.717512,
+    "saturate": 0.658248,
 }
 
 # ImageNet-R and ImageNet-A use a 200-class subset of ImageNet-1k.

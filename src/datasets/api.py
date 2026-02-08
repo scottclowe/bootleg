@@ -1213,6 +1213,7 @@ DOMAINBED_DATASETS = {
 
 
 IMAGENET_C_CORRUPTION_TYPES = [
+    # Original 15 corruptions
     "gaussian_noise",
     "shot_noise",
     "impulse_noise",
@@ -1228,6 +1229,11 @@ IMAGENET_C_CORRUPTION_TYPES = [
     "elastic_transform",
     "pixelate",
     "jpeg_compression",
+    # Extra corruptions
+    "speckle_noise",
+    "gaussian_blur",
+    "spatter",
+    "saturate",
 ]
 
 
