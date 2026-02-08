@@ -776,7 +776,14 @@ def eval_model(
     return results_dict
 
 
-def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=None, third_party_checkpoint=None):
+def main(
+    args_eval,
+    resume_preempt=False,
+    timeout=None,
+    pretrained_checkpoint=None,
+    third_party_checkpoint=None,
+    probe_checkpoint=None,
+):
     """Main entry point for CAPI-style semantic segmentation evaluation."""
 
     if third_party_checkpoint is not None:

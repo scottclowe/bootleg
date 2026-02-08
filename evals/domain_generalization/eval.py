@@ -246,7 +246,14 @@ def train_and_evaluate_split(
     return best_acc, per_classifier_accs
 
 
-def main(args_eval, resume_preempt=False, timeout=None, pretrained_checkpoint=None, third_party_checkpoint=None):
+def main(
+    args_eval,
+    resume_preempt=False,
+    timeout=None,
+    pretrained_checkpoint=None,
+    third_party_checkpoint=None,
+    probe_checkpoint=None,
+):
 
     if third_party_checkpoint is not None:
         args_eval["pretrain"]["folder"] = os.path.join(str(third_party_checkpoint), pretrained_checkpoint)
