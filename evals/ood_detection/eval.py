@@ -96,6 +96,21 @@ OOD_DATASETS = {
         "category": "covariate_shift",
         "description": "ImageNet-Sketch (sketch domain)",
     },
+    "imagenet_es": {
+        "folder": "imagenet-es/es-test",
+        "category": "covariate_shift",
+        "description": "ImageNet-ES (real camera environmental/sensor shifts, CVPR 2024)",
+    },
+    "imagenet_es_auto": {
+        "folder": "imagenet-es/es-test/auto_exposure",
+        "category": "covariate_shift",
+        "description": "ImageNet-ES auto-exposure subset",
+    },
+    "imagenet_es_param": {
+        "folder": "imagenet-es/es-test/param_control",
+        "category": "covariate_shift",
+        "description": "ImageNet-ES parameter-control subset",
+    },
 }
 
 
@@ -392,19 +407,7 @@ def main(
     covariate_shift = args_ood.get("covariate_shift_datasets", [])
 
     # Build list of OOD datasets
-    ood_datasets = []
-    for ds in near_ood:
-        name = ds.get("dataset_name", ds.get("name", ""))
-        if name:
-            ood_datasets.append(name)
-    for ds in far_ood:
-        name = ds.get("dataset_name", ds.get("name", ""))
-        if name:
-            ood_datasets.append(name)
-    for ds in covariate_shift:
-        name = ds.get("dataset_name", ds.get("name", ""))
-        if name:
-            ood_datasets.append(name)
+    ood_datasets = list(near_ood) + list(far_ood) + list(covariate_shift)
 
     if not ood_datasets:
         # Default OOD datasets
@@ -414,11 +417,11 @@ def main(
     # -- OPTIMIZATION (for AMP and batch size)
     args_opt = args_eval.get("optimization", {})
     total_batch_size = args_opt.get("batch_size", 512)
-    use_bfloat16 = args_opt.get("use_bfloat16", "bfloat16")
-    if use_bfloat16 == "bfloat16":
-        amp_dtype = torch.bfloat16
-    elif use_bfloat16 == "float16" or use_bfloat16 is True:
+    amp_dtype = args_opt.get("use_bfloat16", None)
+    if amp_dtype == "float16":
         amp_dtype = torch.float16
+    elif amp_dtype:
+        amp_dtype = torch.bfloat16
     else:
         amp_dtype = None
 

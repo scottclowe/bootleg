@@ -351,11 +351,11 @@ def main(
     # -- OPTIMIZATION (only for AMP dtype and batch size)
     args_opt = args_eval.get("optimization", {})
     total_batch_size = args_opt.get("batch_size", 256)
-    use_bfloat16 = args_opt.get("use_bfloat16", "bfloat16")
-    if use_bfloat16 == "bfloat16":
-        amp_dtype = torch.bfloat16
-    elif use_bfloat16 == "float16" or use_bfloat16 is True:
+    amp_dtype = args_opt.get("use_bfloat16", None)
+    if amp_dtype == "float16":
         amp_dtype = torch.float16
+    elif amp_dtype:
+        amp_dtype = torch.bfloat16
     else:
         amp_dtype = None
 

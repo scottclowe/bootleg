@@ -16,33 +16,29 @@ ood_detection:
 
   # Standard OpenOOD benchmarks - Near-OOD
   near_ood_datasets:
-    - name: SSB-hard
-      dataset_name: ssb_hard
-    - name: NINCO
-      dataset_name: ninco
+    - ssb_hard
+    - ninco
 
   # Standard OpenOOD benchmarks - Far-OOD
   far_ood_datasets:
-    - name: iNaturalist
-      dataset_name: inat_ood
-    - name: Textures
-      dataset_name: dtd
-    - name: OpenImage-O
-      dataset_name: openimage_o
+    - inat_ood
+    - dtd
+    - openimage_o
 
   # Covariate shift (tests different failure mode than semantic OOD)
   covariate_shift_datasets:
-    - name: ImageNet-V2
-      dataset_name: imagenet_v2
-    - name: ImageNet-R
-      dataset_name: imagenet_r
-    - name: ImageNet-Sketch
-      dataset_name: imagenet_sketch
+    - imagenet_v2
+    - imagenet_r
+    - imagenet_sketch
+    - imagenet_es
 
   methods:
     - mahalanobis
     - knn
 
+  # k values for k-NN OOD detection (Sun et al. 2022 uses k=50 as default)
+  # Small k: sensitive to local density, good for near-OOD
+  # Large k: more robust, better for far-OOD
   knn_k:
     - 10
     - 50
@@ -57,10 +53,4 @@ ood_detection:
 
 optimization:
   batch_size: 512
-  use_bfloat16: bfloat16
-
-pretrain:
-  checkpoint_key: target_encoder
-  use_sdpa: true
-  folder: checkpoints/in1k_vits16_ep300
-  checkpoint: model-latest.pth.tar
+  use_bfloat16: true
