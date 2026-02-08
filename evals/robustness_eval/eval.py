@@ -32,6 +32,7 @@ import random
 
 import numpy as np
 import torch
+import torch.distributed as dist
 import torch.multiprocessing as mp
 import torchvision.transforms as transforms
 
@@ -514,6 +515,12 @@ def main(
         folder = os.path.join(folder, eval_tag)
     if not os.path.exists(folder):
         os.makedirs(folder, exist_ok=True)
+
+    # Synchronize all ranks before wandb.init to prevent timeout issues.
+    # wandb.init can block for a long time on rank 0, causing other ranks to timeout
+    # when they try collective operations.
+    if dist.is_initialized():
+        dist.barrier()
 
     # -- wandb
     wandb_run_id = None
