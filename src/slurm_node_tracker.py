@@ -551,6 +551,7 @@ def is_recoverable_error(exception: Exception) -> bool:
         "could not connect",
         "error communicating",
         "wandb sync failed",
+        "Run initialization has timed out",
     ]
 
     # Recoverable error types
@@ -558,6 +559,7 @@ def is_recoverable_error(exception: Exception) -> bool:
         "BrokenPipeError",
         "ConnectionError",
         "TimeoutError",
+        "wandb.errors.CommError",
     ]
 
     # Check patterns
