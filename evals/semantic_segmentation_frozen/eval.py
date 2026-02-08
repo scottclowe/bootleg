@@ -446,6 +446,11 @@ def main(
             [s.step() for s in schedulers]
             [wds.step() for wds in wd_schedulers]
 
+    # Use DDP
+    # Don't need to use DDP for encoder because it is frozen
+    # Add DDP wrapper for all classifier heads
+    classifiers_ddp = [DistributedDataParallel(classifier, static_graph=True) for classifier in classifiers]
+
     # -- make wandb logger
     if use_wandb:
         import wandb
@@ -507,11 +512,6 @@ def main(
         }
         if rank == 0:
             torch.save(save_dict, latest_path)
-
-    # Use DDP
-    # Don't need to use DDP for encoder because it is frozen
-    # Add DDP wrapper for all classifier heads
-    classifiers_ddp = [DistributedDataParallel(classifier, static_graph=True) for classifier in classifiers]
 
     # TRAIN LOOP
     for epoch in range(start_epoch, num_epochs):
