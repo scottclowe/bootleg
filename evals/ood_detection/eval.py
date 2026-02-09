@@ -818,11 +818,14 @@ def main(
             for method in methods:
                 method_key = method if method != "knn" else f"knn_k{knn_k_values[0]}"
                 aurocs = []
+                fpr95s = []
                 for _ood_name, ood_results in results.items():
                     if layer in ood_results and method_key in ood_results[layer]:
                         aurocs.append(ood_results[layer][method_key]["auroc"])
+                        fpr95s.append(ood_results[layer][method_key]["fpr95"])
                 if aurocs:
                     log_dict[f"OOD/summary/{layer}/{method_key}/mean_auroc"] = np.mean(aurocs)
+                    log_dict[f"OOD/summary/{layer}/{method_key}/mean_fpr95"] = np.mean(fpr95s)
 
         wandb.log(log_dict)
         wandb.finish(exit_code=0)
