@@ -336,6 +336,10 @@ def fetch_image_dataset(
         dataset_train = None
         dataset_val = None
         dataset_test = torchvision.datasets.ImageFolder(root, transform=transform_eval)
+        # Fix numeric folder names (0-999) being sorted lexicographically
+        if all(c.isdigit() for c in dataset_test.classes):
+            lex_to_numeric = {i: int(name) for i, name in enumerate(dataset_test.classes)}
+            dataset_test.target_transform = lambda y: lex_to_numeric[y]
 
     elif dataset == "imageneto":
         if root:

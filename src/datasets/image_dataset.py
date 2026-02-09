@@ -128,10 +128,14 @@ def make_image_dataset(
 
     elif u_dataset_name in {"imagenetv2", "imagenetv2matchedfrequency"}:
         v2_folder = image_folder if image_folder else "imagenetv2/imagenetv2-matched-frequency-format-val"
-        dataset = torchvision.datasets.ImageFolder(
-            os.path.join(root_path, v2_folder),
-            transform=transform,
-        )
+        v2_root = os.path.join(root_path, v2_folder)
+        dataset = torchvision.datasets.ImageFolder(v2_root, transform=transform)
+        # ImageNet-V2 has numerically-named class folders (0-999). ImageFolder
+        # sorts them lexicographically ("0","1","10","100",...) which scrambles
+        # labels. Detect this and remap to numeric class indices.
+        if all(c.isdigit() for c in dataset.classes):
+            lex_to_numeric = {i: int(name) for i, name in enumerate(dataset.classes)}
+            dataset.target_transform = lambda y: lex_to_numeric[y]
         logger.info("ImageNet-V2 dataset created")
 
     elif u_dataset_name in {"imagenetr", "imagenetrendition"}:
