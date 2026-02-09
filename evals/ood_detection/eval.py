@@ -640,9 +640,8 @@ def main(
             )
             ood_loaders[ood_name] = ood_loader
         except FileNotFoundError as e:
+            # Missing datasets are skipped with a warning (user may not have all datasets)
             logger.warning(f"Skipping OOD dataset '{ood_name}': {e}")
-        except Exception as e:
-            logger.error(f"Error loading OOD dataset '{ood_name}': {e}")
 
     if not ood_loaders:
         raise RuntimeError("No OOD datasets could be loaded. Check dataset paths.")
