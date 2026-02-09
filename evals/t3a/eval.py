@@ -7,12 +7,15 @@ unlabeled test data. This is backpropagation-free and only modifies the
 classifier weights.
 
 Protocol:
-1. Train a linear probe on clean ImageNet-1k (or load from checkpoint)
+1. Load a pretrained encoder + classifier from a probe checkpoint
 2. For each shifted test set, apply T3A adjustment:
    a. Initialize class prototypes from the trained classifier weights
    b. For each test batch, compute features, predict with current prototypes,
       and update prototypes using high-confidence predictions
    c. Report accuracy with and without T3A adjustment
+
+Supports all classifier head types (linear, cls, cls+reg, attentive, attpool, etc.)
+simultaneously with a single encoder forward pass per batch.
 
 Reference: https://openreview.net/forum?id=e_yvNqkJKAW
 """
@@ -32,20 +35,17 @@ import random
 
 import numpy as np
 import torch
+import torch.distributed as dist
 import torch.multiprocessing as mp
 import torchvision.transforms as transforms
-from torch.nn.parallel import DistributedDataParallel
 
 from evals._common.helper import init_model
 from evals._common.third_party import load_pretrained_model as load_third_party_model
-from evals.image_classification_frozen.eval import (
-    init_opt,
-    make_dataloader,
-    run_one_epoch,
-)
+from evals.robustness_eval.eval import BuiltinClassifier
 from src.datasets.api import IMAGENET_C_CORRUPTION_TYPES
 from src.datasets.image_dataset import make_image_dataloader
-from src.models.classifiers import make_classifier_head
+from src.models.attentive_pooler import AttentiveClassifier
+from src.models.classifiers import CLSClassifier, make_classifier_head
 from src.utils.distributed import concat_all_gather, init_distributed
 
 logging.basicConfig()
@@ -53,6 +53,43 @@ logger = logging.getLogger()
 logger.setLevel(logging.INFO)
 
 DEFAULT_NORMALIZATION = ((0.485, 0.456, 0.406), (0.229, 0.224, 0.225))
+
+# ImageNet-R and ImageNet-A use a 200-class subset of ImageNet-1k.
+# Source: https://github.com/hendrycks/imagenet-r/blob/master/eval.py
+# fmt: off
+IMAGENET_R_CLASS_INDICES = [
+    1, 2, 4, 6, 8, 9, 11, 13, 22, 23, 26, 29, 31, 39, 47, 63, 71, 76, 79, 84,
+    90, 94, 96, 97, 99, 100, 105, 107, 113, 122, 125, 130, 132, 144, 145, 147,
+    148, 150, 151, 155, 160, 161, 162, 163, 171, 172, 178, 187, 195, 199, 203,
+    207, 208, 219, 231, 232, 234, 235, 242, 245, 247, 250, 251, 254, 259, 260,
+    263, 265, 267, 269, 276, 277, 281, 288, 289, 291, 292, 293, 296, 299, 301,
+    308, 309, 310, 311, 314, 315, 319, 323, 327, 330, 334, 335, 337, 338, 340,
+    341, 344, 347, 353, 355, 361, 362, 365, 366, 367, 368, 372, 388, 390, 393,
+    397, 401, 407, 413, 414, 425, 428, 430, 435, 437, 441, 447, 448, 457, 462,
+    463, 469, 470, 471, 472, 476, 483, 487, 515, 546, 555, 558, 570, 579, 583,
+    587, 593, 594, 596, 609, 613, 617, 621, 629, 637, 657, 658, 701, 717, 724,
+    763, 768, 774, 776, 779, 780, 787, 805, 812, 815, 820, 824, 833, 847, 852,
+    866, 875, 883, 889, 895, 907, 928, 931, 932, 933, 934, 936, 937, 943, 945,
+    947, 948, 949, 951, 953, 954, 957, 963, 965, 967, 980, 981, 983, 988,
+]
+
+# Source: https://github.com/hendrycks/natural-adv-examples/blob/master/eval.py
+IMAGENET_A_CLASS_INDICES = [
+    6, 11, 13, 15, 17, 22, 23, 27, 30, 37, 39, 42, 47, 50, 57, 70, 71, 76, 79,
+    89, 90, 94, 96, 97, 99, 105, 107, 108, 110, 113, 124, 125, 130, 132, 143,
+    144, 150, 151, 207, 234, 235, 254, 277, 283, 287, 291, 295, 298, 301, 306,
+    307, 308, 309, 310, 311, 313, 314, 315, 317, 319, 323, 324, 326, 327, 330,
+    334, 335, 336, 347, 361, 363, 372, 378, 386, 397, 400, 401, 402, 404, 407,
+    411, 416, 417, 420, 425, 428, 430, 437, 438, 445, 456, 457, 461, 462, 470,
+    472, 483, 486, 488, 492, 496, 514, 516, 528, 530, 539, 542, 543, 549, 552,
+    557, 561, 562, 569, 572, 573, 575, 579, 589, 606, 607, 609, 614, 626, 627,
+    640, 641, 642, 643, 658, 668, 677, 682, 684, 687, 701, 704, 719, 736, 746,
+    749, 752, 758, 763, 765, 768, 773, 774, 776, 779, 780, 786, 792, 797, 802,
+    803, 804, 813, 815, 820, 823, 831, 833, 835, 839, 845, 847, 850, 859, 862,
+    870, 879, 880, 888, 890, 897, 900, 907, 913, 924, 932, 933, 934, 937, 943,
+    945, 947, 951, 954, 956, 957, 959, 971, 972, 980, 981, 984, 986, 987, 988,
+]
+# fmt: on
 
 
 class T3AClassifier(torch.nn.Module):
@@ -62,60 +99,110 @@ class T3AClassifier(torch.nn.Module):
     Maintains a support set of pseudo-prototypes per class and computes
     predictions using nearest-centroid classification in feature space.
 
+    Properly splits each classifier into ``(feature_fn, final_linear)`` so that
+    T3A features match the pre-linear pipeline of each classifier type.
+
     Parameters
     ----------
     classifier : torch.nn.Module
-        The trained linear classifier. Must have a `weight` attribute
-        (the linear layer's weight matrix of shape [num_classes, embed_dim]).
+        The trained classifier (e.g. Sequential, CLSClassifier, AttentiveClassifier).
     filter_k : int
         Number of top-k confident support samples to keep per class.
-        When the support set exceeds this size, only the top-k most
-        confident samples are retained.
     """
 
     def __init__(self, classifier, filter_k=100):
         super().__init__()
         self.filter_k = filter_k
 
-        # Extract the linear layer weight as initial prototypes
-        linear = self._find_linear(classifier)
+        linear, feature_fn = self._split_classifier(classifier)
         if linear is None:
-            raise ValueError("Could not find a linear layer in the classifier")
+            raise ValueError(
+                f"Could not split classifier of type {type(classifier).__name__} into (feature_fn, linear). "
+                f"T3A is not supported for this classifier type."
+            )
 
-        # Initialize prototypes from the trained classifier weight
-        # Shape: [num_classes, embed_dim]
         self.num_classes = linear.weight.shape[0]
         self.embed_dim = linear.weight.shape[1]
+        self.feature_fn = feature_fn
 
-        # Normalize initial prototypes
+        # Initialize prototypes from the trained classifier weight
         w = linear.weight.data.clone()
         w = torch.nn.functional.normalize(w, dim=1)
-        self.prototypes = w  # [num_classes, embed_dim]
+        self.prototypes = w
 
-        # Support set: list of (feature, pseudo_label, confidence) per class
         self.support_features = [[] for _ in range(self.num_classes)]
         self.support_confidences = [[] for _ in range(self.num_classes)]
 
-    def _find_linear(self, module):
-        """Find the final Linear layer in a classifier module."""
+        # Store reference to linear for reset
+        self._linear_ref = linear
+
+    @staticmethod
+    def _split_classifier(classifier):
+        """
+        Split a classifier into (final_linear, feature_transform_fn).
+
+        Returns (None, None) if the classifier type is not supported for T3A.
+
+        Returns
+        -------
+        linear : nn.Linear or None
+            The final linear classification layer.
+        feature_fn : callable or None
+            A callable that transforms encoder output to pre-linear features.
+        """
+        if isinstance(classifier, BuiltinClassifier):
+            # BuiltinClassifier uses encoder.forward_head which is opaque; skip T3A
+            return None, None
+
+        if isinstance(classifier, AttentiveClassifier):
+            # AttentiveClassifier: pooler produces (B, 1, D), squeeze to (B, D)
+            pooler = classifier.pooler
+
+            def attentive_feature_fn(encoder_features):
+                return pooler(encoder_features).squeeze(1)
+
+            return classifier.linear, attentive_feature_fn
+
+        if isinstance(classifier, CLSClassifier):
+            # CLSClassifier: extract CLS tokens, flatten, apply norm, then fc
+            cls_tokens = classifier.cls_tokens
+            norm = classifier.norm
+
+            def cls_feature_fn(encoder_features):
+                x = encoder_features[:, :cls_tokens]
+                x = x.flatten(1)
+                x = norm(x)
+                return x
+
+            return classifier.fc, cls_feature_fn
+
+        if isinstance(classifier, torch.nn.Sequential):
+            # Linear-type classifier: Sequential(AvgPoolDim1, [BN/LN], ..., Linear)
+            children = list(classifier.children())
+            if len(children) >= 2 and isinstance(children[-1], torch.nn.Linear):
+                linear = children[-1]
+                feature_fn = torch.nn.Sequential(*children[:-1])
+                return linear, feature_fn
+
+        # Fallback: try to find the last Linear layer and use global average pool
         linear = None
-        for m in module.modules():
+        for m in classifier.modules():
             if isinstance(m, torch.nn.Linear):
                 linear = m
-        return linear
+        if linear is not None:
+            logger.warning(
+                f"Unknown classifier type {type(classifier).__name__}: falling back to "
+                f"global average pool for T3A features. Results may be suboptimal."
+            )
 
-    def _compute_features_for_classifier(self, encoder_features):
-        """
-        Compute features suitable for prototype comparison.
+            def fallback_feature_fn(encoder_features):
+                if encoder_features.dim() == 3:
+                    return encoder_features.mean(dim=1)
+                return encoder_features
 
-        For a simple linear probe, this is just the global average pooled features.
-        """
-        if encoder_features.dim() == 3:
-            # (batch, seq_len, embed_dim) -> global average pool
-            features = encoder_features.mean(dim=1)
-        else:
-            features = encoder_features
-        return torch.nn.functional.normalize(features, dim=1)
+            return linear, fallback_feature_fn
+
+        return None, None
 
     def predict(self, features):
         """
@@ -131,7 +218,6 @@ class T3AClassifier(torch.nn.Module):
         logits : torch.Tensor
             Cosine similarity scores of shape [batch_size, num_classes].
         """
-        # Cosine similarity between features and prototypes
         prototypes = self.prototypes.to(features.device)
         logits = features @ prototypes.t()
         return logits
@@ -139,19 +225,22 @@ class T3AClassifier(torch.nn.Module):
     @torch.no_grad()
     def forward(self, encoder_features):
         """
-        T3A forward pass: predict and update prototypes.
+        T3A forward pass: extract features, predict, and update prototypes.
 
         Parameters
         ----------
         encoder_features : torch.Tensor
-            Raw encoder output features.
+            Raw encoder output features of shape (B, seq_len, D) or (B, D).
 
         Returns
         -------
         logits : torch.Tensor
             Prediction logits of shape [batch_size, num_classes].
         """
-        features = self._compute_features_for_classifier(encoder_features)
+        features = self.feature_fn(encoder_features)
+        if features.dim() == 3:
+            features = features.mean(dim=1)
+        features = torch.nn.functional.normalize(features, dim=1)
         logits = self.predict(features)
 
         # Update support set with high-confidence predictions
@@ -179,10 +268,9 @@ class T3AClassifier(torch.nn.Module):
 
         return logits
 
-    def reset(self, classifier):
-        """Reset the T3A classifier to the initial state from a trained classifier."""
-        linear = self._find_linear(classifier)
-        w = linear.weight.data.clone()
+    def reset(self):
+        """Reset the T3A classifier to the initial state from the trained classifier."""
+        w = self._linear_ref.weight.data.clone()
         w = torch.nn.functional.normalize(w, dim=1)
         self.prototypes = w
         self.support_features = [[] for _ in range(self.num_classes)]
@@ -191,7 +279,8 @@ class T3AClassifier(torch.nn.Module):
 
 def evaluate_with_t3a(
     encoder,
-    classifier,
+    classifiers,
+    classifiers_kwargs,
     device,
     dataset_name,
     root_path,
@@ -204,16 +293,19 @@ def evaluate_with_t3a(
     amp_dtype,
     normalization=None,
     filter_k=100,
+    class_indices=None,
 ):
     """
-    Evaluate with T3A adjustment on a dataset.
+    Evaluate with T3A adjustment on a dataset, supporting multiple classifier heads.
+
+    One encoder forward pass per batch, then each classifier + T3A wrapper runs
+    on the same features.
 
     Returns
     -------
-    t3a_acc : float
-        Top-1 accuracy with T3A adjustment.
-    baseline_acc : float
-        Top-1 accuracy without T3A (standard linear probe).
+    results : dict
+        Keyed by classifier_code with ``{"baseline": float, "t3a": float}`` or
+        ``{"baseline": float}`` if T3A is not supported for that head.
     """
     if amp_dtype is None:
         amp_dtype_use = torch.float32
@@ -249,20 +341,29 @@ def evaluate_with_t3a(
     )
 
     encoder.eval()
-    classifier.eval()
+    for c in classifiers:
+        c.eval()
 
     encoder_kwargs = {}
     if hasattr(encoder, "module") and hasattr(encoder.module, "reg_tokens") or hasattr(encoder, "reg_tokens"):
         encoder_kwargs["remove_reg_tokens"] = False
 
-    # Create T3A classifier
-    t3a = T3AClassifier(classifier, filter_k=filter_k)
+    # Create T3A wrappers for each classifier
+    t3a_wrappers = []  # parallel to classifiers: T3AClassifier or None
+    for i, c in enumerate(classifiers):
+        try:
+            t3a_wrappers.append(T3AClassifier(c, filter_k=filter_k))
+        except ValueError:
+            ctype = classifiers_kwargs[i].get("classifier_type", "unknown")
+            logger.info(f"T3A not supported for classifier {ctype}, will report baseline only")
+            t3a_wrappers.append(None)
 
     dataset_length = len(data_loader.dataset)
     running_total_samples = 0
 
-    baseline_correct = 0
-    t3a_correct = 0
+    n_classifiers = len(classifiers)
+    baseline_correct = [0] * n_classifiers
+    t3a_correct = [0] * n_classifiers
     total_seen = 0
 
     with torch.no_grad():
@@ -271,38 +372,59 @@ def evaluate_with_t3a(
                 imgs = imgs.to(device, non_blocking=True)
                 labels = labels.to(device, non_blocking=True)
 
+                # Single encoder forward pass
                 features = encoder(imgs, **encoder_kwargs)
 
-                # Baseline: standard classifier prediction
-                baseline_out = classifier(features)
-                baseline_preds = baseline_out.max(dim=1).indices
+                # Baseline predictions for all classifiers
+                baseline_outputs = [c(features) for c in classifiers]
 
-                # T3A: adjusted prediction
-                t3a_logits = t3a(features)
-                t3a_preds = t3a_logits.max(dim=1).indices
+                # T3A predictions for supported classifiers
+                t3a_outputs = [t(features) if t is not None else None for t in t3a_wrappers]
 
-            if world_size > 1:
-                all_baseline_preds = concat_all_gather(baseline_preds.unsqueeze(0), dim=1).squeeze(0)
-                all_t3a_preds = concat_all_gather(t3a_preds.unsqueeze(0), dim=1).squeeze(0)
-                all_labels = concat_all_gather(labels)
-            else:
-                all_baseline_preds = baseline_preds
-                all_t3a_preds = t3a_preds
-                all_labels = labels
+            for ci in range(n_classifiers):
+                b_out = baseline_outputs[ci]
+                if class_indices is not None:
+                    b_out = b_out[:, class_indices]
+                b_preds = b_out.max(dim=1).indices
+
+                if world_size > 1:
+                    all_b_preds = concat_all_gather(b_preds.unsqueeze(0), dim=1).squeeze(0)
+                    all_labels = concat_all_gather(labels)
+                else:
+                    all_b_preds = b_preds
+                    all_labels = labels
+
+                real_samples = min(len(all_labels), dataset_length - running_total_samples)
+                all_b_preds = all_b_preds[:real_samples]
+                lbl = all_labels[:real_samples]
+                baseline_correct[ci] += int(all_b_preds.eq(lbl).sum())
+
+                if t3a_outputs[ci] is not None:
+                    t_out = t3a_outputs[ci]
+                    if class_indices is not None:
+                        t_out = t_out[:, class_indices]
+                    t_preds = t_out.max(dim=1).indices
+                    if world_size > 1:
+                        all_t_preds = concat_all_gather(t_preds.unsqueeze(0), dim=1).squeeze(0)
+                    else:
+                        all_t_preds = t_preds
+                    all_t_preds = all_t_preds[:real_samples]
+                    t3a_correct[ci] += int(all_t_preds.eq(lbl).sum())
 
             real_samples = min(len(all_labels), dataset_length - running_total_samples)
-            all_baseline_preds = all_baseline_preds[:real_samples]
-            all_t3a_preds = all_t3a_preds[:real_samples]
-            all_labels = all_labels[:real_samples]
-
-            baseline_correct += int(all_baseline_preds.eq(all_labels).sum())
-            t3a_correct += int(all_t3a_preds.eq(all_labels).sum())
             running_total_samples += real_samples
             total_seen += real_samples
 
-    baseline_acc = 100.0 * baseline_correct / max(total_seen, 1)
-    t3a_acc = 100.0 * t3a_correct / max(total_seen, 1)
-    return t3a_acc, baseline_acc
+    # Build results dict keyed by classifier_code
+    results = {}
+    for ci in range(n_classifiers):
+        code = classifiers_kwargs[ci].get("classifier_code", f"classifier_{ci}")
+        baseline_acc = 100.0 * baseline_correct[ci] / max(total_seen, 1)
+        entry = {"baseline": baseline_acc}
+        if t3a_wrappers[ci] is not None:
+            entry["t3a"] = 100.0 * t3a_correct[ci] / max(total_seen, 1)
+        results[code] = entry
+    return results
 
 
 def main(
@@ -312,25 +434,99 @@ def main(
     pretrained_checkpoint=None,
     third_party_checkpoint=None,
 ):
+    # ----------------------------------------------------------------------- #
+    # Load probe/fine-tuned checkpoint
+    # ----------------------------------------------------------------------- #
 
-    if third_party_checkpoint is not None:
-        args_eval["pretrain"]["folder"] = os.path.join(str(third_party_checkpoint), pretrained_checkpoint)
-        args_eval["pretrain"]["checkpoint"] = pretrained_checkpoint
-    elif pretrained_checkpoint is not None:
-        pretrain_folder, ckp_fname = os.path.split(pretrained_checkpoint)
-        args_eval["pretrain"]["folder"] = pretrain_folder
-        args_eval["pretrain"]["checkpoint"] = ckp_fname
+    if pretrained_checkpoint is None:
+        raise ValueError(
+            "--pretrained-checkpoint is required. Provide a path to a trained probe or fine-tuned checkpoint."
+        )
+
+    # Detect direct model evaluation mode: third-party model type is specified
+    # and pretrained_checkpoint is a model name rather than a file path.
+    is_direct_model = third_party_checkpoint is not None and not os.path.isfile(pretrained_checkpoint)
+    if is_direct_model:
+        logger.info(f"Direct model evaluation mode: type={third_party_checkpoint}, model={pretrained_checkpoint}")
+
+    if not is_direct_model:
+        logger.info(f"Loading checkpoint from: {pretrained_checkpoint}")
+        ckpt = torch.load(pretrained_checkpoint, map_location="cpu")
+        ckpt_config = ckpt.get("config", {})
+        ckpt_pretrain = ckpt_config.get("pretrain", {})
+
+    if is_direct_model:
+        is_finetuned = False
+        ckpt = None
+        ckpt_config = {}
+        ckpt_pretrain = {}
+        args_eval.setdefault("pretrain", {})
+    else:
+        # Detect if this is a fine-tuned checkpoint (has encoder weights) vs frozen probe
+        is_finetuned = "encoder" in ckpt
+        if is_finetuned:
+            logger.info("Detected fine-tuned checkpoint (contains encoder weights)")
+
+        if not is_finetuned:
+            encoder_folder = ckpt_pretrain.get("folder", "")
+            encoder_ckp = ckpt_pretrain.get("checkpoint", "")
+
+            if not encoder_folder or not encoder_ckp:
+                raise ValueError(
+                    "Checkpoint does not contain encoder path info (corrupted or incompatible checkpoint)."
+                )
+
+            # Auto-detect third-party models from folder structure
+            from evals._common.third_party import MODEL_TYPE_ALIASES
+
+            folder_parts = encoder_folder.split("/")
+            if folder_parts and folder_parts[0].lower() in MODEL_TYPE_ALIASES:
+                detected_third_party = folder_parts[0].lower()
+                if third_party_checkpoint is None:
+                    third_party_checkpoint = detected_third_party
+                    logger.info(f"Auto-detected third-party model type: {third_party_checkpoint}")
+                elif third_party_checkpoint.lower() != detected_third_party:
+                    logger.warning(
+                        f"--third-party-checkpoint={third_party_checkpoint} overrides "
+                        f"auto-detected type={detected_third_party}"
+                    )
+
+        # Validate checkpoint_key
+        eval_checkpoint_key = args_eval.get("pretrain", {}).get("checkpoint_key")
+        ckpt_checkpoint_key = ckpt_pretrain.get("checkpoint_key")
+        if eval_checkpoint_key is not None and ckpt_checkpoint_key is not None:
+            if eval_checkpoint_key != ckpt_checkpoint_key:
+                raise ValueError(
+                    f"checkpoint_key mismatch!\n"
+                    f"  Eval config specifies: {eval_checkpoint_key}\n"
+                    f"  Checkpoint was trained with: {ckpt_checkpoint_key}\n"
+                    f"Remove checkpoint_key from eval config to inherit from checkpoint."
+                )
+
+        # Apply pretrain config from checkpoint
+        args_eval.setdefault("pretrain", {})
+        if not is_finetuned:
+            args_eval["pretrain"]["folder"] = ckpt_pretrain.get("folder", "")
+            args_eval["pretrain"]["checkpoint"] = ckpt_pretrain.get("checkpoint", "")
+            encoder_path = f"{args_eval['pretrain']['folder']}/{args_eval['pretrain']['checkpoint']}"
+            logger.info(f"Using encoder from checkpoint config: {encoder_path}")
+
+    # ----------------------------------------------------------------------- #
+    #  PASSED IN PARAMS FROM CONFIG FILE
+    # ----------------------------------------------------------------------- #
 
     # -- PRETRAIN
     args_pretrain = args_eval["pretrain"]
-    checkpoint_key = args_pretrain["checkpoint_key"] = args_pretrain.get("checkpoint_key", "target_encoder")
+    checkpoint_key = args_pretrain["checkpoint_key"] = args_pretrain.get(
+        "checkpoint_key", ckpt_pretrain.get("checkpoint_key", "target_encoder")
+    )
     model_name = args_pretrain.get("model_name", None)
     patch_size = args_pretrain.get("patch_size", None)
     cls_tokens = args_pretrain.get("cls_tokens", None)
     reg_tokens = args_pretrain.get("reg_tokens", None)
-    pretrain_folder = args_pretrain["folder"]
-    ckp_fname = args_pretrain["checkpoint"]
-    use_sdpa = args_pretrain["use_sdpa"] = args_pretrain.get("use_sdpa", True)
+    pretrain_folder = args_pretrain.get("folder", "")
+    ckp_fname = args_pretrain.get("checkpoint", "")
+    use_sdpa = args_pretrain["use_sdpa"] = args_pretrain.get("use_sdpa", ckpt_pretrain.get("use_sdpa", True))
     eval_in_chans = args_pretrain.get("eval_in_chans", None)
     adapt_patch_embed = args_pretrain.get("adapt_patch_embed", None)
     pretrained_path = os.path.join(pretrain_folder, ckp_fname)
@@ -342,15 +538,8 @@ def main(
     num_classes = args_data["num_classes"]
     root_path = args_data["root_path"]
     image_folder = args_data.get("image_folder", None)
-    resolution = args_data["resolution"] = args_data.get("resolution", 224)
-    crop_scale = args_data["crop_scale"] = args_data.get("crop_scale", (0.08, 1.0))
-    auto_augment = args_data["auto_augment"] = args_data.get("auto_augment", False)
-    interpolation = args_data["interpolation"] = args_data.get("interpolation", "bilinear")
-    re_prob = args_data["re_prob"] = args_data.get("re_prob", 0.0)
+    resolution = args_data["resolution"] = args_data.get("resolution", args_data.get("crop_size", 224))
     normalization = args_data["normalization"] = args_data.get("normalization", None)
-    persistent_workers = args_data["persistent_workers"] = args_data.get("persistent_workers", True)
-    use_multi_epochs_loader = args_data["use_multi_epochs_loader"] = args_data.get("use_multi_epochs_loader", False)
-    random_rotation_90 = args_data["random_rotation_90"] = args_data.get("random_rotation_90", False)
 
     # -- T3A CONFIG
     args_t3a = args_eval.get("t3a", {})
@@ -362,25 +551,33 @@ def main(
     eval_imagenet_c = args_t3a.get("eval_imagenet_c", True)
     imagenet_c_severities = args_t3a.get("imagenet_c_severities", [3, 5])
     imagenet_c_corruptions = args_t3a.get("imagenet_c_corruptions", None)
+    best_head_only = args_t3a.get("best_head_only", False)
 
-    # -- OPTIMIZATION
-    args_opt = args_eval["optimization"]
-    total_batch_size = args_opt["batch_size"]
-    num_epochs = args_opt["num_epochs"]
-    use_bfloat16 = args_opt["use_bfloat16"]
-    if use_bfloat16 == "bfloat16":
-        amp_dtype = torch.bfloat16
-    elif use_bfloat16:
+    # -- OPTIMIZATION (only for AMP dtype and batch size)
+    args_opt = args_eval.get("optimization", {})
+    total_batch_size = args_opt.get("batch_size", 256)
+    amp_dtype = args_opt.get("use_bfloat16", None)
+    if amp_dtype == "float16":
         amp_dtype = torch.float16
+    elif amp_dtype:
+        amp_dtype = torch.bfloat16
     else:
         amp_dtype = None
-    use_grad_scaler = args_opt.get("use_grad_scaler", False)
-    classifiers_kwargs = args_eval["classifiers"] = args_eval.get("classifiers", args_opt.get("multihead_kwargs"))
 
-    # -- ENCODER
+    # Get classifiers config from probe checkpoint if not specified in eval config
+    classifiers_kwargs = args_eval.get("classifiers", [])
+    if not classifiers_kwargs:
+        classifiers_kwargs = ckpt_config.get("classifiers", [])
+
+    # -- ENCODER OVERWRITE ARGS
     args_eval.setdefault("encoder", {})
-    drop_path_rate = args_eval["encoder"].get("drop_path_rate", 0.0)
-    remove_final_norm = args_eval["encoder"].get("remove_final_norm", False)
+    drop_path_rate = args_eval["encoder"]["drop_path_rate"] = args_eval["encoder"].get("drop_path_rate", 0.0)
+    probe_remove_final_norm = ckpt_config.get("encoder", {}).get("remove_final_norm", False)
+    if "remove_final_norm" not in args_eval["encoder"] and probe_remove_final_norm:
+        logger.info(f"Inherited remove_final_norm={probe_remove_final_norm} from probe config")
+    remove_final_norm = args_eval["encoder"]["remove_final_norm"] = args_eval["encoder"].get(
+        "remove_final_norm", probe_remove_final_norm
+    )
 
     global_seed = args_eval.get("seed", 0)
     random.seed(global_seed)
@@ -391,13 +588,18 @@ def main(
     resume_checkpoint = args_eval.get("resume_checkpoint", False) or resume_preempt
 
     # -- LOGGING
-    args_logging = args_eval["logging"]
+    args_logging = args_eval.get("logging", {})
     eval_tag = args_logging["tag"] = args_logging.get("tag", args_eval.get("tag", None))
-    use_wandb = args_logging["wandb"] = args_logging.get("use_wandb", False)
+    write_tag = "t3a"
+    use_wandb = args_logging.get("use_wandb", False)
 
-    if eval_tag is None and args_eval.get("config_file") is not None:
+    if eval_tag is not None:
+        pass
+    elif args_eval.get("config_file") is not None:
         config_filename = os.path.splitext(os.path.basename(args_eval["config_file"]))[0]
         eval_tag = args_logging["tag"] = config_filename
+
+    # ----------------------------------------------------------------------- #
 
     try:
         mp.set_start_method("spawn")
@@ -411,24 +613,91 @@ def main(
         torch.cuda.set_device(device)
 
     world_size, rank = init_distributed()
+    if total_batch_size % world_size != 0:
+        raise ValueError(f"Total batch size {total_batch_size} must be divisible by world size {world_size}")
     batch_size = total_batch_size // world_size
     logger.info(f"Initialized (rank/world-size) {rank}/{world_size}")
     if rank > 0:
         logger.setLevel(logging.ERROR)
         use_wandb = False
+    if not classifiers_kwargs and not is_direct_model:
+        raise ValueError(
+            "No classifiers configuration found. Specify in eval config or ensure probe checkpoint contains config."
+        )
 
-    # Initialize encoder
-    if third_party_checkpoint is not None:
+    # ----------------------------------------------------------------------- #
+    # Initialize encoder (4-path loading)
+    # ----------------------------------------------------------------------- #
+
+    if is_direct_model:
         encoder, pretraining_info = load_third_party_model(
             model_type=third_party_checkpoint,
             model_name=pretrained_checkpoint,
             img_size=resolution,
             device=device,
             checkpoint_key=checkpoint_key,
+            num_classes=num_classes,
         )
         if remove_final_norm:
             is_post_norm = getattr(encoder, "layer_norm_first", True) is False
-            if not is_post_norm:
+            if is_post_norm:
+                logger.warning("Skipping remove_final_norm for POST-norm model")
+            else:
+                encoder.norm = torch.nn.Identity()
+    elif is_finetuned:
+        from src.models import vision_transformer as vit
+
+        ft_pretrain = ckpt_pretrain
+        ft_meta = ckpt_config.get("meta", ft_pretrain)
+
+        encoder_model_name = model_name or ft_meta.get("model_name") or ft_pretrain.get("model_name")
+        encoder_args = {
+            "img_size": resolution,
+            "patch_size": patch_size or ft_pretrain.get("patch_size"),
+            "cls_tokens": (
+                cls_tokens if cls_tokens is not None else ft_meta.get("cls_tokens", ft_pretrain.get("cls_tokens", 0))
+            ),
+            "reg_tokens": (
+                reg_tokens if reg_tokens is not None else ft_meta.get("reg_tokens", ft_pretrain.get("reg_tokens", 0))
+            ),
+            "use_rope": ft_meta.get("use_rope", ft_pretrain.get("use_rope", False)),
+            "use_layer_scale": ft_meta.get("use_layer_scale", ft_pretrain.get("use_layer_scale", False)),
+            "use_sdpa": use_sdpa,
+            "drop_path_rate": drop_path_rate,
+        }
+        if eval_in_chans is not None:
+            encoder_args["in_chans"] = eval_in_chans
+
+        logger.info(f"Creating encoder {encoder_model_name} from fine-tuned checkpoint config")
+        encoder = vit.__dict__[encoder_model_name](**encoder_args)
+
+        encoder_state_dict = ckpt["encoder"]
+        encoder_state_dict = {k.replace("module.", ""): v for k, v in encoder_state_dict.items()}
+        msg = encoder.load_state_dict(encoder_state_dict, strict=True)
+        logger.info(f"Loaded encoder weights from fine-tuned checkpoint with msg: {msg}")
+
+        if remove_final_norm:
+            encoder.norm = torch.nn.Identity()
+
+        encoder.to(device)
+        pretraining_info = {
+            "epoch": ckpt.get("epoch", 0),
+            "config": ckpt_config,
+            "run_id": ckpt.get("run_id", None),
+        }
+    elif third_party_checkpoint is not None:
+        encoder, pretraining_info = load_third_party_model(
+            model_type=third_party_checkpoint,
+            model_name=ckp_fname,
+            img_size=resolution,
+            device=device,
+            checkpoint_key=checkpoint_key,
+        )
+        if remove_final_norm:
+            is_post_norm = getattr(encoder, "layer_norm_first", True) is False
+            if is_post_norm:
+                logger.warning("Skipping remove_final_norm for POST-norm model")
+            else:
                 encoder.norm = torch.nn.Identity()
     else:
         encoder, pretraining_info = init_model(
@@ -450,156 +719,288 @@ def main(
     for p in encoder.parameters():
         p.requires_grad = False
 
+    # Extract model info from pretraining_info
+    pt_config = pretraining_info.get("config", {})
+    if "meta" in pt_config:
+        config_meta = pt_config["meta"]
+        config_mask = pt_config.get("mask", {})
+    else:
+        config_meta = pt_config.get("pretrain", {})
+        config_mask = config_meta
+
     if model_name is None:
-        model_name = pretraining_info["config"]["meta"]["model_name"]
+        model_name = args_eval["pretrain"]["model_name"] = config_meta.get("model_name")
     if patch_size is None:
-        patch_size = pretraining_info["config"]["mask"]["patch_size"]
+        patch_size = args_eval["pretrain"]["patch_size"] = config_mask.get("patch_size")
     if cls_tokens is None:
-        cls_tokens = pretraining_info["config"]["meta"].get("cls_tokens", 0)
+        cls_tokens = args_eval["pretrain"]["cls_tokens"] = config_meta.get("cls_tokens", 0)
     if reg_tokens is None:
-        reg_tokens = pretraining_info["config"]["meta"].get("reg_tokens", 0)
+        reg_tokens = args_eval["pretrain"]["reg_tokens"] = config_meta.get("reg_tokens", 0)
 
-    # Create classifier (use only the first/best one for T3A, as T3A modifies the classifier)
-    ckwargs = classifiers_kwargs[0]
-    classifier, classifier_codes = make_classifier_head(
-        classifier_type=ckwargs["classifier_type"],
-        ckwargs=ckwargs,
-        encoder=encoder,
-        num_cls_tokens=cls_tokens,
-        num_reg_tokens=reg_tokens,
-        num_classes=num_classes,
-    )
-    classifier = classifier.to(device)
+    # ----------------------------------------------------------------------- #
+    # Initialize classifiers
+    # ----------------------------------------------------------------------- #
 
-    # Setup output directory
-    folder = os.path.join(pretrain_folder, "t3a/")
+    if is_direct_model:
+        builtin_classifier = BuiltinClassifier(encoder)
+        builtin_classifier = builtin_classifier.to(device)
+        builtin_classifier.eval()
+        classifiers = [builtin_classifier]
+        classifier_code = f"builtin_{pretrained_checkpoint}"
+        classifiers_kwargs = [
+            {
+                "classifier_type": "builtin",
+                "classifier_type_sh": "builtin",
+                "classifier_code": classifier_code,
+            }
+        ]
+        logger.info(f"Using built-in classification head: {classifier_code}")
+    else:
+        classifiers = []
+        classifiers_kwargs_use = []
+        classifier_state_dicts = ckpt["classifiers"]
+
+        sd_idx = 0
+        for ckwargs in classifiers_kwargs:
+            classifier, classifier_codes = make_classifier_head(
+                classifier_type=ckwargs["classifier_type"],
+                ckwargs=ckwargs,
+                encoder=encoder,
+                num_cls_tokens=cls_tokens,
+                num_reg_tokens=reg_tokens,
+                num_classes=num_classes,
+            )
+            if classifier is None:
+                logger.info(f"Skipping classifier {ckwargs['classifier_type']} (not valid for this encoder)")
+                continue
+
+            if sd_idx >= len(classifier_state_dicts):
+                raise ValueError(
+                    f"More valid classifier configs than checkpoint state dicts ({len(classifier_state_dicts)}). "
+                    f"Ensure the eval config matches the probe checkpoint."
+                )
+
+            classifier_type, classifier_type_sh, classifier_code = classifier_codes
+            ckwargs["classifier_type"] = classifier_type
+            ckwargs["classifier_type_sh"] = classifier_type_sh
+
+            classifier.load_state_dict(classifier_state_dicts[sd_idx], strict=True)
+            sd_idx += 1
+            classifier = classifier.to(device)
+            classifier.eval()
+            classifiers.append(classifier)
+
+            # Build classifier code for identification
+            lr_code = f"{ckwargs.get('lr_ref', 0)}"
+            if ckwargs.get("lr_start") is not None and ckwargs["lr_start"] != ckwargs.get("lr_ref"):
+                lr_code = f"{ckwargs['lr_start']},{lr_code}"
+            if ckwargs.get("lr_final") is not None and ckwargs["lr_final"] != ckwargs.get("lr_ref"):
+                lr_code = f"{lr_code},{ckwargs['lr_final']}"
+            wd_code = f"{ckwargs.get('wd_ref', 0)}"
+            if ckwargs.get("start_wd") is not None and ckwargs["start_wd"] != ckwargs.get("wd_ref"):
+                wd_code = f"{ckwargs['start_wd']},{wd_code}"
+            if ckwargs.get("wd_final") is not None and ckwargs["wd_final"] != ckwargs.get("wd_ref"):
+                wd_code = f"{wd_code},{ckwargs['wd_final']}"
+            classifier_code = f"{classifier_code}_lr{lr_code}_wd{wd_code}_wu{ckwargs.get('warmup', 0)}"
+            ckwargs["classifier_code"] = classifier_code
+            classifiers_kwargs_use.append(ckwargs)
+
+        classifiers_kwargs = classifiers_kwargs_use
+
+        if sd_idx != len(classifier_state_dicts):
+            raise ValueError(
+                f"Mismatch between valid classifier configs ({sd_idx}) "
+                f"and checkpoint state dicts ({len(classifier_state_dicts)}). "
+                f"Ensure the eval config matches the probe checkpoint."
+            )
+
+        logger.info(f"Loaded {len(classifiers)} classifiers from checkpoint")
+
+    # ----------------------------------------------------------------------- #
+    # Output directory and resume checkpoint
+    # ----------------------------------------------------------------------- #
+
+    if is_direct_model:
+        ckpt_folder = args_logging.get("folder", ".")
+        folder = os.path.join(ckpt_folder, "t3a", pretrained_checkpoint)
+    else:
+        ckpt_folder = os.path.dirname(pretrained_checkpoint)
+        folder = os.path.join(ckpt_folder, "t3a/")
     if eval_tag is not None:
         folder = os.path.join(folder, eval_tag)
     os.makedirs(folder, exist_ok=True)
-    latest_path = os.path.join(folder, "t3a-latest.pth.tar")
 
-    # ===================================================================== #
-    # PHASE 1: Train probe on clean data (reuse frozen eval pipeline)
-    # ===================================================================== #
+    # Config signature for invalidating cached results
+    t3a_config_signature = {
+        "filter_k": filter_k,
+        "eval_datasets": sorted(eval_datasets),
+        "eval_imagenet_c": eval_imagenet_c,
+        "imagenet_c_severities": sorted(imagenet_c_severities),
+        "imagenet_c_corruptions": sorted(imagenet_c_corruptions) if imagenet_c_corruptions else None,
+        "best_head_only": best_head_only,
+        "classifier_codes": sorted(ck.get("classifier_code", "") for ck in classifiers_kwargs),
+    }
 
-    train_loader = make_dataloader(
-        dataset_name=dataset_name,
-        root_path=root_path,
-        resolution=resolution,
-        crop_scale=crop_scale,
-        auto_augment=auto_augment,
-        interpolation=interpolation,
-        re_prob=re_prob,
-        image_folder=image_folder,
-        batch_size=batch_size,
-        world_size=world_size,
-        rank=rank,
-        num_workers=num_workers,
-        persistent_workers=persistent_workers,
-        training=True,
-        normalization=normalization,
-        use_multi_epochs_loader=use_multi_epochs_loader,
-        seed=global_seed,
-        random_rotation_90=random_rotation_90,
-    )
+    progress_checkpoint_path = os.path.join(folder, "t3a-checkpoint.pth.tar")
+    saved_state = None
+    if resume_checkpoint and os.path.exists(progress_checkpoint_path):
+        logger.info(f"Loading progress checkpoint from {progress_checkpoint_path}")
+        saved_state = torch.load(progress_checkpoint_path, map_location="cpu")
+        logger.info(f"  Completed datasets: {saved_state.get('completed_datasets', [])}")
+        logger.info(f"  Completed corruptions: {len(saved_state.get('completed_corruptions', []))}")
 
-    ipe = len(train_loader)
-    optimizers, scalers, schedulers, wd_schedulers = init_opt(
-        classifiers=[classifier],
-        opt_kwargs=[ckwargs],
-        iterations_per_epoch=ipe,
-        num_epochs=num_epochs,
-        use_grad_scaler=use_grad_scaler,
-    )
-
-    criterion = torch.nn.CrossEntropyLoss()
-
-    # Check for existing checkpoint
-    start_epoch = 0
-    if resume_checkpoint and os.path.exists(latest_path):
-        checkpoint = torch.load(latest_path, map_location="cpu")
-        start_epoch = checkpoint.get("epoch", 0)
-        if "classifiers" in checkpoint:
-            classifier.load_state_dict(checkpoint["classifiers"][0])
-        if start_epoch >= num_epochs:
-            logger.info(f"Probe already trained for {start_epoch} epochs, skipping to T3A evaluation")
-
-    if start_epoch < num_epochs:
-        classifier_ddp = DistributedDataParallel(classifier, static_graph=True)
-
-        for epoch in range(start_epoch, num_epochs):
-            logger.info(f"Training probe: epoch {epoch + 1}/{num_epochs}")
-            if hasattr(train_loader.sampler, "set_epoch"):
-                train_loader.sampler.set_epoch(epoch)
-            random.seed(global_seed + rank + epoch * world_size)
-            np.random.seed(global_seed + rank + epoch * world_size)
-            torch.manual_seed(global_seed + rank + epoch * world_size)
-
-            train_acc, total_batches = run_one_epoch(
-                device=device,
-                training=True,
-                encoder=encoder,
-                classifiers=[classifier_ddp],
-                scalers=scalers,
-                optimizers=optimizers,
-                schedulers=schedulers,
-                wd_schedulers=wd_schedulers,
-                data_loader=train_loader,
-                amp_dtype=amp_dtype,
-                finetuning=False,
-                criterion=criterion,
-                epoch=epoch,
-                num_epochs=num_epochs,
-                use_wandb=False,
-                classifiers_kwargs=[ckwargs],
-                wandb_prefix="T3A",
+        # Invalidate checkpoint if config has changed
+        saved_signature = saved_state.get("t3a_config_signature", None)
+        if saved_signature is not None and saved_signature != t3a_config_signature:
+            logger.warning(
+                f"T3A config changed since checkpoint was saved. Invalidating cached results.\n"
+                f"  Saved: {saved_signature}\n"
+                f"  Current: {t3a_config_signature}"
             )
-            logger.info(f"  Train acc: {train_acc:.2f}%")
+            saved_state = None
 
-        # Save probe checkpoint
+    def save_progress_checkpoint(state):
         if rank == 0:
-            torch.save(
-                {
-                    "classifiers": [classifier.state_dict()],
-                    "epoch": num_epochs,
-                    "config": args_eval,
-                },
-                latest_path,
-            )
+            torch.save(state, progress_checkpoint_path)
+            logger.info(f"Progress checkpoint saved to {progress_checkpoint_path}")
 
-    # ===================================================================== #
-    # PHASE 2: T3A evaluation on shifted test sets
-    # ===================================================================== #
+    # Initialize state
+    clean_accs = saved_state.get("clean_accs", None) if saved_state else None
+    in1k_best_per_type = saved_state.get("in1k_best_per_type", None) if saved_state else None
+    t3a_results = saved_state.get("t3a_results", {}) if saved_state else {}
+    completed_datasets = set(saved_state.get("completed_datasets", [])) if saved_state else set()
+    completed_corruptions = set()
+    if saved_state:
+        completed_corruptions = {tuple(x) for x in saved_state.get("completed_corruptions", [])}
 
-    logger.info("=" * 60)
-    logger.info("Starting T3A evaluation")
-    logger.info("=" * 60)
+    # Synchronize all ranks before wandb.init
+    if dist.is_initialized():
+        dist.barrier()
 
-    classifier.eval()
-    results = {}
-
-    # wandb
+    # -- wandb
+    wandb_run_id = None
     if use_wandb:
         import wandb
 
-        wandb_run_name = f"{eval_tag}__" + os.path.basename(pretrain_folder.strip("/"))
+        if is_direct_model:
+            wandb_run_name = f"{eval_tag}__{pretrained_checkpoint}"
+        else:
+            ckpt_folder_name = os.path.basename(ckpt_folder.rstrip("/"))
+            pretrain_folder_name = os.path.basename(pretrain_folder.rstrip("/"))
+            wandb_run_name = f"{eval_tag}__{ckpt_folder_name}__{pretrain_folder_name}"
+        wandb_run_id = os.environ.get("SLURM_JOB_ID", None)
+        if wandb_run_id is not None and os.environ.get("SLURM_CLUSTER_NAME", "") != "":
+            wandb_run_id = os.environ["SLURM_CLUSTER_NAME"] + "." + wandb_run_id
+        tags = ["eval", "t3a", eval_tag]
         wandb.init(
             project="bootleg",
             name=wandb_run_name,
+            id=wandb_run_id,
             config=args_eval,
             dir=folder,
             job_type="t3a",
-            tags=["eval", "t3a", eval_tag],
-            resume="never",
+            tags=tags,
+            resume="allow" if resume_checkpoint else "never",
             settings=wandb.Settings(init_timeout=120),
         )
 
+    # ===================================================================== #
+    # Step 1: Evaluate on clean IN-1k val to find best head per type
+    # ===================================================================== #
+
+    if clean_accs is not None:
+        logger.info("Skipping clean IN-1k eval (loaded from checkpoint)")
+    else:
+        logger.info("Evaluating on clean ImageNet-1k validation set...")
+        clean_results = evaluate_with_t3a(
+            encoder=encoder,
+            classifiers=classifiers,
+            classifiers_kwargs=classifiers_kwargs,
+            device=device,
+            dataset_name=dataset_name,
+            root_path=root_path,
+            image_folder=image_folder,
+            resolution=resolution,
+            batch_size=batch_size,
+            world_size=world_size,
+            rank=rank,
+            num_workers=num_workers,
+            amp_dtype=amp_dtype,
+            normalization=normalization,
+            filter_k=filter_k,
+        )
+
+        # Extract baseline accs as ordered list (parallel to classifiers)
+        clean_accs = [clean_results[ck["classifier_code"]]["baseline"] for ck in classifiers_kwargs]
+
+        # Find IN-1k-best head per classifier type
+        in1k_best_per_type = {}
+        for idx, (ckwargs, acc) in enumerate(zip(classifiers_kwargs, clean_accs)):
+            ctype = ckwargs["classifier_type"]
+            if ctype not in in1k_best_per_type or acc > in1k_best_per_type[ctype][0]:
+                in1k_best_per_type[ctype] = (acc, idx, ckwargs["classifier_code"])
+
+        # Store clean results
+        t3a_results["imagenet_clean"] = clean_results
+
+        save_progress_checkpoint(
+            {
+                "clean_accs": clean_accs,
+                "in1k_best_per_type": in1k_best_per_type,
+                "t3a_results": t3a_results,
+                "completed_datasets": sorted(completed_datasets),
+                "completed_corruptions": sorted(completed_corruptions),
+                "t3a_config_signature": t3a_config_signature,
+            }
+        )
+
+    logger.info("IN-1k best heads per type:")
+    for ctype, (acc, _idx, code) in in1k_best_per_type.items():
+        logger.info(f"  {ctype}: {acc:.2f}% ({code})")
+
+    # -- Optionally reduce to only the IN-1k-best head per type
+    if best_head_only:
+        best_indices = sorted({idx for _, idx, _ in in1k_best_per_type.values()})
+        logger.info(f"best_head_only=True: using {len(best_indices)} heads (of {len(classifiers)}) for shifted evals")
+        idx_old_to_new = {old: new for new, old in enumerate(best_indices)}
+        rob_classifiers = [classifiers[i] for i in best_indices]
+        rob_classifiers_kwargs = [classifiers_kwargs[i] for i in best_indices]
+        rob_in1k_best_per_type = {}
+        for ctype, (acc, old_idx, code) in in1k_best_per_type.items():
+            rob_in1k_best_per_type[ctype] = (acc, idx_old_to_new[old_idx], code)
+    else:
+        rob_classifiers = classifiers
+        rob_classifiers_kwargs = classifiers_kwargs
+        rob_in1k_best_per_type = in1k_best_per_type
+
+    # ===================================================================== #
+    # Step 2: T3A evaluation on shifted test sets
+    # ===================================================================== #
+
+    logger.info("=" * 60)
+    logger.info("Starting T3A evaluation on shifted test sets")
+    logger.info("=" * 60)
+
     for eval_ds in eval_datasets:
+        ds_key = eval_ds.lower().replace("-", "").replace("_", "")
+
+        # Determine class indices for subset evaluation
+        class_indices = None
+        if ds_key in ["imagenetr", "imagenetrendition"]:
+            class_indices = IMAGENET_R_CLASS_INDICES
+        elif ds_key == "imageneta":
+            class_indices = IMAGENET_A_CLASS_INDICES
+
+        if eval_ds in completed_datasets:
+            logger.info(f"Skipping {eval_ds} (loaded from checkpoint)")
+            continue
+
         logger.info(f"Evaluating T3A on {eval_ds}...")
         try:
-            t3a_acc, baseline_acc = evaluate_with_t3a(
+            ds_results = evaluate_with_t3a(
                 encoder=encoder,
-                classifier=classifier,
+                classifiers=rob_classifiers,
+                classifiers_kwargs=rob_classifiers_kwargs,
                 device=device,
                 dataset_name=eval_ds,
                 root_path=root_path,
@@ -612,24 +1013,51 @@ def main(
                 amp_dtype=amp_dtype,
                 normalization=normalization,
                 filter_k=filter_k,
+                class_indices=class_indices,
             )
-            results[eval_ds] = {"baseline": baseline_acc, "t3a": t3a_acc}
-            improvement = t3a_acc - baseline_acc
-            logger.info(f"  {eval_ds}: baseline={baseline_acc:.2f}% t3a={t3a_acc:.2f}% (Δ={improvement:+.2f}%)")
+            t3a_results[eval_ds] = ds_results
+
+            for code, metrics in ds_results.items():
+                baseline = metrics["baseline"]
+                if "t3a" in metrics:
+                    improvement = metrics["t3a"] - baseline
+                    logger.info(
+                        f"  {eval_ds}/{code}: baseline={baseline:.2f}% t3a={metrics['t3a']:.2f}% "
+                        f"(Δ={improvement:+.2f}%)"
+                    )
+                else:
+                    logger.info(f"  {eval_ds}/{code}: baseline={baseline:.2f}% (T3A not supported)")
+
+            completed_datasets.add(eval_ds)
+            save_progress_checkpoint(
+                {
+                    "clean_accs": clean_accs,
+                    "in1k_best_per_type": in1k_best_per_type,
+                    "t3a_results": t3a_results,
+                    "completed_datasets": sorted(completed_datasets),
+                    "completed_corruptions": sorted(completed_corruptions),
+                    "t3a_config_signature": t3a_config_signature,
+                }
+            )
         except Exception as e:
-            logger.warning(f"  Failed to evaluate {eval_ds}: {e}")
+            logger.warning(f"Failed to evaluate {eval_ds}: {e}")
 
     # ImageNet-C with T3A
     if eval_imagenet_c:
         corruptions = imagenet_c_corruptions or IMAGENET_C_CORRUPTION_TYPES
         for corruption_type in corruptions:
             for severity in imagenet_c_severities:
+                if (corruption_type, severity) in completed_corruptions:
+                    logger.info(f"Skipping ImageNet-C {corruption_type} sev={severity} (loaded from checkpoint)")
+                    continue
+
                 ds_key = f"imagenetc{corruption_type.replace('_', '')}{severity}"
                 logger.info(f"Evaluating T3A on ImageNet-C {corruption_type} sev={severity}...")
                 try:
-                    t3a_acc, baseline_acc = evaluate_with_t3a(
+                    ds_results = evaluate_with_t3a(
                         encoder=encoder,
-                        classifier=classifier,
+                        classifiers=rob_classifiers,
+                        classifiers_kwargs=rob_classifiers_kwargs,
                         device=device,
                         dataset_name=ds_key,
                         root_path=root_path,
@@ -643,46 +1071,115 @@ def main(
                         normalization=normalization,
                         filter_k=filter_k,
                     )
-                    key = f"imagenet_c_{corruption_type}_{severity}"
-                    results[key] = {"baseline": baseline_acc, "t3a": t3a_acc}
-                    improvement = t3a_acc - baseline_acc
-                    logger.info(
-                        f"  {corruption_type} sev={severity}: "
-                        f"baseline={baseline_acc:.2f}% t3a={t3a_acc:.2f}% (Δ={improvement:+.2f}%)"
+                    result_key = f"imagenet_c_{corruption_type}_{severity}"
+                    t3a_results[result_key] = ds_results
+
+                    for code, metrics in ds_results.items():
+                        baseline = metrics["baseline"]
+                        if "t3a" in metrics:
+                            improvement = metrics["t3a"] - baseline
+                            logger.info(
+                                f"  {corruption_type} sev={severity}/{code}: "
+                                f"baseline={baseline:.2f}% t3a={metrics['t3a']:.2f}% (Δ={improvement:+.2f}%)"
+                            )
+                        else:
+                            logger.info(
+                                f"  {corruption_type} sev={severity}/{code}: "
+                                f"baseline={baseline:.2f}% (T3A not supported)"
+                            )
+
+                    completed_corruptions.add((corruption_type, severity))
+                    save_progress_checkpoint(
+                        {
+                            "clean_accs": clean_accs,
+                            "in1k_best_per_type": in1k_best_per_type,
+                            "t3a_results": t3a_results,
+                            "completed_datasets": sorted(completed_datasets),
+                            "completed_corruptions": sorted(completed_corruptions),
+                            "t3a_config_signature": t3a_config_signature,
+                        }
                     )
                 except Exception as e:
-                    logger.warning(f"  Failed: {e}")
+                    logger.warning(f"Failed to evaluate ImageNet-C {corruption_type} sev={severity}: {e}")
 
-    # Save results
+    # ===================================================================== #
+    # Output results
+    # ===================================================================== #
+
+    # Write CSV results
     if rank == 0:
-        results_file = os.path.join(folder, f"t3a_results_r{rank}.csv")
-        with open(results_file, "w") as f:
-            f.write("dataset,baseline_acc,t3a_acc,improvement\n")
-            for ds_name, accs in results.items():
-                improvement = accs["t3a"] - accs["baseline"]
-                f.write(f"{ds_name},{accs['baseline']:.4f},{accs['t3a']:.4f},{improvement:.4f}\n")
-        logger.info(f"Results written to {results_file}")
+        results_csv_file = os.path.join(folder, f"{write_tag}_results_r0.csv")
+        with open(results_csv_file, "w") as f:
+            f.write("dataset,classifier_code,baseline_acc,t3a_acc,improvement\n")
+            for ds_name, ds_results in t3a_results.items():
+                if not isinstance(ds_results, dict):
+                    continue
+                for code, metrics in ds_results.items():
+                    if not isinstance(metrics, dict) or "baseline" not in metrics:
+                        continue
+                    baseline = metrics["baseline"]
+                    t3a_acc = metrics.get("t3a", "")
+                    improvement = ""
+                    if t3a_acc != "":
+                        improvement = t3a_acc - baseline
+                        improvement = f"{improvement:.4f}"
+                        t3a_acc = f"{t3a_acc:.4f}"
+                    f.write(f"{ds_name},{code},{baseline:.4f},{t3a_acc},{improvement}\n")
+        logger.info(f"Results written to {results_csv_file}")
 
+        # Save full results checkpoint
         torch.save(
-            {"results": results, "config": args_eval, "filter_k": filter_k},
+            {"t3a_results": t3a_results, "config": args_eval, "filter_k": filter_k},
             os.path.join(folder, "t3a_results.pth.tar"),
         )
 
+    # Log to wandb
     if use_wandb:
         log_dict = {}
-        for ds_name, accs in results.items():
-            log_dict[f"T3A/{ds_name}/baseline"] = accs["baseline"]
-            log_dict[f"T3A/{ds_name}/t3a"] = accs["t3a"]
-            log_dict[f"T3A/{ds_name}/improvement"] = accs["t3a"] - accs["baseline"]
+        for ds_name, ds_results in t3a_results.items():
+            if not isinstance(ds_results, dict):
+                continue
+            for code, metrics in ds_results.items():
+                if not isinstance(metrics, dict) or "baseline" not in metrics:
+                    continue
+                log_dict[f"T3A/{ds_name}/{code}/baseline"] = metrics["baseline"]
+                if "t3a" in metrics:
+                    log_dict[f"T3A/{ds_name}/{code}/t3a"] = metrics["t3a"]
+                    log_dict[f"T3A/{ds_name}/{code}/improvement"] = metrics["t3a"] - metrics["baseline"]
         wandb.log(log_dict)
         wandb.finish(exit_code=0)
+
+    # Clean up progress checkpoint on successful completion
+    if rank == 0 and os.path.exists(progress_checkpoint_path):
+        os.remove(progress_checkpoint_path)
+        logger.info(f"Removed progress checkpoint: {progress_checkpoint_path}")
 
     # Print summary
     logger.info("=" * 60)
     logger.info("T3A Results Summary")
     logger.info("=" * 60)
-    avg_baseline = np.mean([r["baseline"] for r in results.values()]) if results else 0
-    avg_t3a = np.mean([r["t3a"] for r in results.values()]) if results else 0
-    logger.info(f"Average baseline: {avg_baseline:.2f}%")
-    logger.info(f"Average T3A:      {avg_t3a:.2f}%")
-    logger.info(f"Average improvement: {avg_t3a - avg_baseline:+.2f}%")
+
+    # Compute per-classifier averages
+    classifier_codes = [ck.get("classifier_code", "") for ck in rob_classifiers_kwargs]
+    for code in classifier_codes:
+        baseline_vals = []
+        t3a_vals = []
+        for ds_name, ds_results in t3a_results.items():
+            if ds_name == "imagenet_clean":
+                continue
+            if not isinstance(ds_results, dict):
+                continue
+            if code in ds_results:
+                baseline_vals.append(ds_results[code]["baseline"])
+                if "t3a" in ds_results[code]:
+                    t3a_vals.append(ds_results[code]["t3a"])
+        if baseline_vals:
+            avg_baseline = np.mean(baseline_vals)
+            logger.info(f"  {code}:")
+            logger.info(f"    Average baseline: {avg_baseline:.2f}%")
+            if t3a_vals:
+                avg_t3a = np.mean(t3a_vals)
+                logger.info(f"    Average T3A:      {avg_t3a:.2f}%")
+                logger.info(f"    Average improvement: {avg_t3a - avg_baseline:+.2f}%")
+
+    logger.info("T3A evaluation complete!")
