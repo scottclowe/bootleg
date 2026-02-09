@@ -587,6 +587,21 @@ def main(
     if not os.path.exists(folder):
         os.makedirs(folder, exist_ok=True)
 
+    # -- Checkpoint for resuming after preemption
+    progress_checkpoint_path = os.path.join(folder, "robustness-checkpoint.pth.tar")
+    resume_checkpoint = resume_preempt or args_eval.get("resume_checkpoint", False)
+    saved_state = None
+    if resume_checkpoint and os.path.exists(progress_checkpoint_path):
+        logger.info(f"Loading progress checkpoint from {progress_checkpoint_path}")
+        saved_state = torch.load(progress_checkpoint_path, map_location="cpu")
+        logger.info(f"  Completed datasets: {saved_state.get('completed_datasets', [])}")
+        logger.info(f"  Completed corruptions: {len(saved_state.get('completed_corruptions', []))}")
+
+    def save_progress_checkpoint(state):
+        if rank == 0:
+            torch.save(state, progress_checkpoint_path)
+            logger.info(f"Progress checkpoint saved to {progress_checkpoint_path}")
+
     # Synchronize all ranks before wandb.init to prevent timeout issues.
     # wandb.init can block for a long time on rank 0, causing other ranks to timeout
     # when they try collective operations.
@@ -614,7 +629,7 @@ def main(
             "dir": folder,
             "job_type": "robustness",
             "tags": tags,
-            "resume": "never",
+            "resume": "allow" if resume_checkpoint else "never",
             "settings": wandb.Settings(init_timeout=120),
         }
         wandb.init(**wandb_args)
@@ -630,33 +645,71 @@ def main(
     # Get unique classifier types
     classifier_types = sorted({ck["classifier_type"] for ck in classifiers_kwargs})
 
+    # Initialize state from checkpoint or fresh
+    clean_accs = saved_state.get("clean_accs", None) if saved_state else None
+    in1k_best_per_type = saved_state.get("in1k_best_per_type", None) if saved_state else None
+    robustness_results = saved_state.get("robustness_results", {}) if saved_state else {}
+    corruption_errors = saved_state.get("corruption_errors", {}) if saved_state else {}
+    completed_datasets = set(saved_state.get("completed_datasets", [])) if saved_state else set()
+    completed_corruptions = set()
+    if saved_state:
+        completed_corruptions = {tuple(x) for x in saved_state.get("completed_corruptions", [])}
+
     # ===================================================================== #
     # Step 1: Evaluate on clean IN-1k val to find best head per type
     # ===================================================================== #
 
-    logger.info("Evaluating on clean ImageNet-1k validation set...")
-    clean_accs = evaluate_dataset(
-        encoder=encoder,
-        classifiers=classifiers,
-        device=device,
-        dataset_name=dataset_name,
-        root_path=root_path,
-        image_folder=image_folder,
-        resolution=resolution,
-        batch_size=batch_size,
-        world_size=world_size,
-        rank=rank,
-        num_workers=num_workers,
-        amp_dtype=amp_dtype,
-        normalization=normalization,
-    )
+    if clean_accs is not None:
+        logger.info("Skipping clean IN-1k eval (loaded from checkpoint)")
+    else:
+        logger.info("Evaluating on clean ImageNet-1k validation set...")
+        clean_accs = evaluate_dataset(
+            encoder=encoder,
+            classifiers=classifiers,
+            device=device,
+            dataset_name=dataset_name,
+            root_path=root_path,
+            image_folder=image_folder,
+            resolution=resolution,
+            batch_size=batch_size,
+            world_size=world_size,
+            rank=rank,
+            num_workers=num_workers,
+            amp_dtype=amp_dtype,
+            normalization=normalization,
+        )
 
-    # Find IN-1k-best head per classifier type
-    in1k_best_per_type = {}  # {type: (best_acc, best_idx, classifier_code)}
-    for idx, (ckwargs, acc) in enumerate(zip(classifiers_kwargs, clean_accs)):
-        ctype = ckwargs["classifier_type"]
-        if ctype not in in1k_best_per_type or acc > in1k_best_per_type[ctype][0]:
-            in1k_best_per_type[ctype] = (acc, idx, ckwargs["classifier_code"])
+        # Find IN-1k-best head per classifier type
+        in1k_best_per_type = {}  # {type: (best_acc, best_idx, classifier_code)}
+        for idx, (ckwargs, acc) in enumerate(zip(classifiers_kwargs, clean_accs)):
+            ctype = ckwargs["classifier_type"]
+            if ctype not in in1k_best_per_type or acc > in1k_best_per_type[ctype][0]:
+                in1k_best_per_type[ctype] = (acc, idx, ckwargs["classifier_code"])
+
+        # Add clean results to robustness_results
+        robustness_results["imagenet_clean"] = {}
+        for ctype in classifier_types:
+            type_indices = [i for i, ck in enumerate(classifiers_kwargs) if ck["classifier_type"] == ctype]
+            type_accs = [clean_accs[i] for i in type_indices]
+            best_idx_in_type = type_accs.index(max(type_accs))
+            best_idx = type_indices[best_idx_in_type]
+            robustness_results["imagenet_clean"][ctype] = {
+                "best_acc": type_accs[best_idx_in_type],
+                "best_head": classifiers_kwargs[best_idx]["classifier_code"],
+                "in1k_best_acc": in1k_best_per_type[ctype][0],
+                "in1k_best_head": in1k_best_per_type[ctype][2],
+            }
+
+        save_progress_checkpoint(
+            {
+                "clean_accs": clean_accs,
+                "in1k_best_per_type": in1k_best_per_type,
+                "robustness_results": robustness_results,
+                "corruption_errors": corruption_errors,
+                "completed_datasets": sorted(completed_datasets),
+                "completed_corruptions": sorted(completed_corruptions),
+            }
+        )
 
     logger.info("IN-1k best heads per type:")
     for ctype, (acc, _idx, code) in in1k_best_per_type.items():
@@ -665,23 +718,6 @@ def main(
     # ===================================================================== #
     # Step 2: Evaluate on robustness datasets with dual tracking
     # ===================================================================== #
-
-    # Results structure: {dataset: {ctype: {best_acc, best_head, in1k_best_acc, in1k_best_head}}}
-    robustness_results = {}
-
-    # Add clean results
-    robustness_results["imagenet_clean"] = {}
-    for ctype in classifier_types:
-        type_indices = [i for i, ck in enumerate(classifiers_kwargs) if ck["classifier_type"] == ctype]
-        type_accs = [clean_accs[i] for i in type_indices]
-        best_idx_in_type = type_accs.index(max(type_accs))
-        best_idx = type_indices[best_idx_in_type]
-        robustness_results["imagenet_clean"][ctype] = {
-            "best_acc": type_accs[best_idx_in_type],
-            "best_head": classifiers_kwargs[best_idx]["classifier_code"],
-            "in1k_best_acc": in1k_best_per_type[ctype][0],
-            "in1k_best_head": in1k_best_per_type[ctype][2],
-        }
 
     # Evaluate on shifted test sets
     for eval_ds in eval_datasets:
@@ -694,6 +730,10 @@ def main(
         elif ds_key == "imageneta":
             class_indices = IMAGENET_A_CLASS_INDICES
         elif ds_key == "imagenetc":
+            continue
+
+        if eval_ds in completed_datasets:
+            logger.info(f"Skipping {eval_ds} (loaded from checkpoint)")
             continue
 
         try:
@@ -740,15 +780,29 @@ def main(
                 }
 
             logger.info(f"{eval_ds}: {[f'{a:.2f}%' for a in accs]}")
+
+            completed_datasets.add(eval_ds)
+            save_progress_checkpoint(
+                {
+                    "clean_accs": clean_accs,
+                    "in1k_best_per_type": in1k_best_per_type,
+                    "robustness_results": robustness_results,
+                    "corruption_errors": corruption_errors,
+                    "completed_datasets": sorted(completed_datasets),
+                    "completed_corruptions": sorted(completed_corruptions),
+                }
+            )
         except Exception as e:
             logger.warning(f"Failed to evaluate {eval_ds}: {e}")
 
     # Evaluate on ImageNet-C
     if "imagenet-c" in eval_datasets:
-        corruption_errors = {}  # {corruption_type: {severity: [error_rates]}}
         for corruption_type in IMAGENET_C_CORRUPTION_TYPES:
-            corruption_errors[corruption_type] = {}
+            corruption_errors.setdefault(corruption_type, {})
             for severity in imagenet_c_severities:
+                if (corruption_type, severity) in completed_corruptions:
+                    logger.info(f"Skipping ImageNet-C {corruption_type} sev={severity} (loaded from checkpoint)")
+                    continue
                 ds_name = f"ImageNet-C-{corruption_type}-{severity}"
                 ds_key = f"imagenetc{corruption_type.replace('_', '')}{severity}"
                 try:
@@ -787,6 +841,18 @@ def main(
                         }
 
                     logger.info(f"ImageNet-C {corruption_type} sev={severity}: {[f'{a:.2f}%' for a in accs]}")
+
+                    completed_corruptions.add((corruption_type, severity))
+                    save_progress_checkpoint(
+                        {
+                            "clean_accs": clean_accs,
+                            "in1k_best_per_type": in1k_best_per_type,
+                            "robustness_results": robustness_results,
+                            "corruption_errors": corruption_errors,
+                            "completed_datasets": sorted(completed_datasets),
+                            "completed_corruptions": sorted(completed_corruptions),
+                        }
+                    )
                 except Exception as e:
                     logger.warning(f"Failed to evaluate ImageNet-C {corruption_type} sev={severity}: {e}")
 
@@ -942,5 +1008,10 @@ def main(
                 log_dict[f"Robustness/{ds_name}/{ctype}/in1k_best_top1"] = metrics["in1k_best_acc"]
         wandb.log(log_dict)
         wandb.finish(exit_code=0)
+
+    # Clean up progress checkpoint on successful completion
+    if rank == 0 and os.path.exists(progress_checkpoint_path):
+        os.remove(progress_checkpoint_path)
+        logger.info(f"Removed progress checkpoint: {progress_checkpoint_path}")
 
     logger.info("Robustness evaluation complete!")

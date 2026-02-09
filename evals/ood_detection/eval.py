@@ -265,6 +265,9 @@ def evaluate_ood_detection(
     classifier: Optional[torch.nn.Module] = None,
     world_size: int = 1,
     rank: int = 0,
+    prior_results: Optional[Dict] = None,
+    completed_datasets: Optional[set] = None,
+    save_callback=None,
 ) -> Dict:
     """
     Run OOD detection evaluation.
@@ -295,6 +298,12 @@ def evaluate_ood_detection(
         Number of distributed processes.
     rank : int, default=0
         Rank of current process.
+    prior_results : dict, optional
+        Previously computed results from a checkpoint, to be merged into output.
+    completed_datasets : set, optional
+        Set of OOD dataset names already evaluated (to skip on resume).
+    save_callback : callable, optional
+        Called with (results_dict, completed_datasets_set) after each OOD dataset.
 
     Returns
     -------
@@ -304,7 +313,9 @@ def evaluate_ood_detection(
     if knn_k_values is None:
         knn_k_values = [50]
 
-    results = {}
+    results = dict(prior_results) if prior_results else {}
+    if completed_datasets is None:
+        completed_datasets = set()
 
     # Extract ID features for all layers
     logger.info(f"Extracting ID features from {len(layers)} layers...")
@@ -374,6 +385,9 @@ def evaluate_ood_detection(
 
     # Evaluate on each OOD dataset
     for ood_name, ood_loader in ood_loaders.items():
+        if ood_name in completed_datasets:
+            logger.info(f"Skipping OOD dataset {ood_name} (loaded from checkpoint)")
+            continue
         logger.info(f"Evaluating on OOD dataset: {ood_name}")
         results[ood_name] = {}
 
@@ -424,6 +438,10 @@ def evaluate_ood_detection(
             # This requires re-extracting with classifier
             logger.info("  Computing energy scores...")
             # TODO: Implement energy score with classifier inference
+
+        completed_datasets.add(ood_name)
+        if save_callback is not None:
+            save_callback(results, completed_datasets)
 
     return results
 
@@ -661,6 +679,29 @@ def main(
     if not os.path.exists(folder):
         os.makedirs(folder, exist_ok=True)
 
+    # -- Checkpoint for resuming after preemption
+    progress_checkpoint_path = os.path.join(folder, "ood_detection-checkpoint.pth.tar")
+    resume_checkpoint = resume_preempt or args_eval.get("resume_checkpoint", False)
+    saved_state = None
+    if resume_checkpoint and os.path.exists(progress_checkpoint_path):
+        logger.info(f"Loading progress checkpoint from {progress_checkpoint_path}")
+        saved_state = torch.load(progress_checkpoint_path, map_location="cpu")
+        logger.info(f"  Completed datasets: {saved_state.get('completed_datasets', [])}")
+
+    prior_results = saved_state.get("results", {}) if saved_state else {}
+    prior_completed = set(saved_state.get("completed_datasets", [])) if saved_state else set()
+
+    def save_ood_progress(results_dict, completed_set):
+        if rank == 0:
+            torch.save(
+                {
+                    "results": results_dict,
+                    "completed_datasets": sorted(completed_set),
+                },
+                progress_checkpoint_path,
+            )
+            logger.info(f"Progress checkpoint saved to {progress_checkpoint_path}")
+
     # Synchronize all ranks before wandb.init to prevent timeout issues.
     # wandb.init can block for a long time on rank 0, causing other ranks to timeout
     # when they try collective operations.
@@ -686,7 +727,7 @@ def main(
             "dir": folder,
             "job_type": "ood_detection",
             "tags": tags,
-            "resume": "never",
+            "resume": "allow" if resume_checkpoint else "never",
             "settings": wandb.Settings(init_timeout=120),
         }
         wandb.init(**wandb_args)
@@ -712,6 +753,9 @@ def main(
         classifier=classifier,
         world_size=world_size,
         rank=rank,
+        prior_results=prior_results,
+        completed_datasets=prior_completed,
+        save_callback=save_ood_progress,
     )
 
     # ===================================================================== #
@@ -776,6 +820,11 @@ def main(
 
         wandb.log(log_dict)
         wandb.finish(exit_code=0)
+
+    # Clean up progress checkpoint on successful completion
+    if rank == 0 and os.path.exists(progress_checkpoint_path):
+        os.remove(progress_checkpoint_path)
+        logger.info(f"Removed progress checkpoint: {progress_checkpoint_path}")
 
     logger.info("OOD detection evaluation complete!")
 
