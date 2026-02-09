@@ -264,11 +264,15 @@ def main(
         import wandb
 
         pretrain_folder_name = os.path.basename(pretrain_folder.rstrip("/")) if pretrain_folder else ""
+        # Default to folder name (the pretrain config name).
+        # For third-party models, folder may be just the model type (e.g., "mae")
+        # while checkpoint is more specific (e.g., "mae_pretrain_vit_base").
         ckp_stem = os.path.splitext(os.path.splitext(ckp_fname)[0])[0] if ckp_fname else ""
-        if ckp_stem and ckp_stem not in ("checkpoint", "latest"):
+        pretrain_id = pretrain_folder_name
+        if not pretrain_id:
             pretrain_id = ckp_stem
-        else:
-            pretrain_id = pretrain_folder_name
+        elif ckp_stem and len(ckp_stem) > len(pretrain_id) and ckp_stem.startswith(pretrain_id):
+            pretrain_id = ckp_stem
         if eval_tag and pretrain_id:
             wandb_run_name = f"{eval_tag}__{pretrain_id}"
         else:
