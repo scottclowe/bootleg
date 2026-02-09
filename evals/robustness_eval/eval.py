@@ -254,46 +254,54 @@ def main(
     probe_config = probe_ckpt.get("config", {})
     probe_pretrain = probe_config.get("pretrain", {})
 
-    # Infer model name from probe config when using third-party checkpoint
-    if third_party_checkpoint is not None and pretrained_checkpoint is None:
-        pretrained_checkpoint = probe_pretrain.get("checkpoint")
-        if pretrained_checkpoint:
-            logger.info(f"Inferred model name from probe config: {pretrained_checkpoint}")
-        else:
-            raise ValueError(
-                "--third-party-checkpoint requires --pretrained-checkpoint (model name), "
-                "and probe config does not contain checkpoint info."
-            )
+    # Detect if this is a fine-tuned checkpoint (has encoder weights) vs frozen probe (no encoder)
+    is_finetuned = "encoder" in probe_ckpt
+    if is_finetuned:
+        logger.info("Detected fine-tuned checkpoint (contains encoder weights)")
 
-    # Infer encoder checkpoint from probe config if not provided
-    if pretrained_checkpoint is None and third_party_checkpoint is None:
-        probe_folder = probe_pretrain.get("folder")
-        probe_ckp = probe_pretrain.get("checkpoint")
-        if probe_folder and probe_ckp:
-            pretrained_checkpoint = os.path.join(probe_folder, probe_ckp)
-            logger.info(f"Inferred encoder checkpoint from probe config: {pretrained_checkpoint}")
-        else:
-            raise ValueError(
-                "No --pretrained-checkpoint provided and probe checkpoint does not contain encoder path. "
-                "Please provide --pretrained-checkpoint explicitly."
-            )
+    # For frozen probes, we need to load encoder from pretrain checkpoint
+    # For fine-tuned models, encoder is in the checkpoint itself
+    if not is_finetuned:
+        # Infer model name from probe config when using third-party checkpoint
+        if third_party_checkpoint is not None and pretrained_checkpoint is None:
+            pretrained_checkpoint = probe_pretrain.get("checkpoint")
+            if pretrained_checkpoint:
+                logger.info(f"Inferred model name from probe config: {pretrained_checkpoint}")
+            else:
+                raise ValueError(
+                    "--third-party-checkpoint requires --pretrained-checkpoint (model name), "
+                    "and probe config does not contain checkpoint info."
+                )
 
-    # Validate encoder checkpoint matches probe config if both are provided
-    if pretrained_checkpoint is not None and probe_pretrain:
-        probe_encoder_path = os.path.join(
-            probe_pretrain.get("folder", ""),
-            probe_pretrain.get("checkpoint", ""),
-        )
-        # Normalize paths for comparison
-        cli_path = os.path.normpath(os.path.expanduser(pretrained_checkpoint))
-        probe_path = os.path.normpath(os.path.expanduser(probe_encoder_path))
-        if cli_path != probe_path:
-            raise ValueError(
-                f"Encoder checkpoint mismatch!\n"
-                f"  --pretrained-checkpoint: {cli_path}\n"
-                f"  Probe was trained with:  {probe_path}\n"
-                f"Use the same encoder the probe was trained on, or omit --pretrained-checkpoint to auto-infer."
+        # Infer encoder checkpoint from probe config if not provided
+        if pretrained_checkpoint is None and third_party_checkpoint is None:
+            probe_folder = probe_pretrain.get("folder")
+            probe_ckp = probe_pretrain.get("checkpoint")
+            if probe_folder and probe_ckp:
+                pretrained_checkpoint = os.path.join(probe_folder, probe_ckp)
+                logger.info(f"Inferred encoder checkpoint from probe config: {pretrained_checkpoint}")
+            else:
+                raise ValueError(
+                    "No --pretrained-checkpoint provided and probe checkpoint does not contain encoder path. "
+                    "Please provide --pretrained-checkpoint explicitly."
+                )
+
+        # Validate encoder checkpoint matches probe config if both are provided
+        if pretrained_checkpoint is not None and probe_pretrain:
+            probe_encoder_path = os.path.join(
+                probe_pretrain.get("folder", ""),
+                probe_pretrain.get("checkpoint", ""),
             )
+            # Normalize paths for comparison
+            cli_path = os.path.normpath(os.path.expanduser(pretrained_checkpoint))
+            probe_path = os.path.normpath(os.path.expanduser(probe_encoder_path))
+            if cli_path != probe_path:
+                raise ValueError(
+                    f"Encoder checkpoint mismatch!\n"
+                    f"  --pretrained-checkpoint: {cli_path}\n"
+                    f"  Probe was trained with:  {probe_path}\n"
+                    f"Use the same encoder the probe was trained on, or omit --pretrained-checkpoint to auto-infer."
+                )
 
     # Validate checkpoint_key matches probe config if specified in eval config
     eval_checkpoint_key = args_eval.get("pretrain", {}).get("checkpoint_key")
@@ -426,7 +434,52 @@ def main(
         )
 
     # -- Initialize encoder
-    if third_party_checkpoint is not None:
+    if is_finetuned:
+        # For fine-tuned checkpoints, load encoder from the checkpoint itself
+        from src.models import vision_transformer as vit
+
+        # Get architecture parameters from the fine-tune config's pretrain section
+        ft_pretrain = probe_pretrain
+        ft_meta = probe_config.get("meta", ft_pretrain)  # Fallback to pretrain for older configs
+
+        # Build encoder args from checkpoint config
+        encoder_model_name = model_name or ft_meta.get("model_name") or ft_pretrain.get("model_name")
+        encoder_args = {
+            "img_size": resolution,
+            "patch_size": patch_size or ft_pretrain.get("patch_size"),
+            "cls_tokens": (
+                cls_tokens if cls_tokens is not None else ft_meta.get("cls_tokens", ft_pretrain.get("cls_tokens", 0))
+            ),
+            "reg_tokens": (
+                reg_tokens if reg_tokens is not None else ft_meta.get("reg_tokens", ft_pretrain.get("reg_tokens", 0))
+            ),
+            "use_rope": ft_meta.get("use_rope", ft_pretrain.get("use_rope", False)),
+            "use_layer_scale": ft_meta.get("use_layer_scale", ft_pretrain.get("use_layer_scale", False)),
+            "use_sdpa": use_sdpa,
+            "drop_path_rate": drop_path_rate,
+        }
+        if eval_in_chans is not None:
+            encoder_args["in_chans"] = eval_in_chans
+
+        logger.info(f"Creating encoder {encoder_model_name} from fine-tuned checkpoint config")
+        encoder = vit.__dict__[encoder_model_name](**encoder_args)
+
+        # Load encoder weights from checkpoint
+        encoder_state_dict = probe_ckpt["encoder"]
+        encoder_state_dict = {k.replace("module.", ""): v for k, v in encoder_state_dict.items()}
+        msg = encoder.load_state_dict(encoder_state_dict, strict=True)
+        logger.info(f"Loaded encoder weights from fine-tuned checkpoint with msg: {msg}")
+
+        if remove_final_norm:
+            encoder.norm = torch.nn.Identity()
+
+        encoder.to(device)
+        pretraining_info = {
+            "epoch": probe_ckpt.get("epoch", 0),
+            "config": probe_config,
+            "run_id": probe_ckpt.get("run_id", None),
+        }
+    elif third_party_checkpoint is not None:
         encoder, pretraining_info = load_third_party_model(
             model_type=third_party_checkpoint,
             model_name=pretrained_checkpoint,
@@ -460,14 +513,27 @@ def main(
     for p in encoder.parameters():
         p.requires_grad = False
 
+    # Extract model info from pretraining_info if not already set
+    # For pretrain checkpoints: config has "meta" and "mask" sections
+    # For fine-tuned checkpoints: config is an eval config with "pretrain" section
+    pt_config = pretraining_info.get("config", {})
+    if "meta" in pt_config:
+        # Pretrain config structure
+        config_meta = pt_config["meta"]
+        config_mask = pt_config.get("mask", {})
+    else:
+        # Fine-tune eval config structure - use pretrain section
+        config_meta = pt_config.get("pretrain", {})
+        config_mask = config_meta
+
     if model_name is None:
-        model_name = args_eval["pretrain"]["model_name"] = pretraining_info["config"]["meta"]["model_name"]
+        model_name = args_eval["pretrain"]["model_name"] = config_meta.get("model_name")
     if patch_size is None:
-        patch_size = args_eval["pretrain"]["patch_size"] = pretraining_info["config"]["mask"]["patch_size"]
+        patch_size = args_eval["pretrain"]["patch_size"] = config_mask.get("patch_size")
     if cls_tokens is None:
-        cls_tokens = args_eval["pretrain"]["cls_tokens"] = pretraining_info["config"]["meta"].get("cls_tokens", 0)
+        cls_tokens = args_eval["pretrain"]["cls_tokens"] = config_meta.get("cls_tokens", 0)
     if reg_tokens is None:
-        reg_tokens = args_eval["pretrain"]["reg_tokens"] = pretraining_info["config"]["meta"].get("reg_tokens", 0)
+        reg_tokens = args_eval["pretrain"]["reg_tokens"] = config_meta.get("reg_tokens", 0)
 
     # -- Initialize classifiers and load weights from probe checkpoint
     classifiers = []
