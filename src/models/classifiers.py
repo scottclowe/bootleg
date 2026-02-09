@@ -110,11 +110,11 @@ def make_classifier_head(classifier_type, ckwargs, encoder, num_cls_tokens=None,
                 print(f"Invalid number of reg tokens: {num_reg_tokens}. Skipping CLS+Reg classifier.")
                 return None, None
             prefix_tokens_use = num_cls_tokens + num_reg_tokens
-            classifier_code = classifier_type_sh = "CLS+Reg"
+            classifier_type_sh = "CLS+Reg"
             classifier_type = "cls+reg"
         else:
             prefix_tokens_use = num_cls_tokens
-            classifier_code = classifier_type_sh = "CLS"
+            classifier_type_sh = "CLS"
 
         norm_layer_name = ckwargs.get("norm", None)
         if not norm_layer_name:
@@ -131,6 +131,8 @@ def make_classifier_head(classifier_type, ckwargs, encoder, num_cls_tokens=None,
         if prefix_tokens_use < 1:
             print(f"Invalid number of CLS tokens: {prefix_tokens_use}. Skipping CLS classifier.")
             return None, None
+
+        classifier_code = classifier_type_sh
 
         classifier = CLSClassifier(encoder.embed_dim, num_classes, cls_tokens=prefix_tokens_use, norm_layer=norm_layer)
         classifier = torch.nn.SyncBatchNorm.convert_sync_batchnorm(classifier)
