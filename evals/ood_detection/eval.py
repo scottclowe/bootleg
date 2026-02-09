@@ -7,8 +7,6 @@ Evaluates encoder representations for OOD detection using:
 - Energy score (requires classifier probe)
 
 Compares Bootleg, I-JEPA, MAE, and supervised ViT models on standard OOD benchmarks.
-
-Requires pytorch-ood for dataset loading: pip install pytorch-ood
 """
 
 import os
@@ -32,16 +30,6 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 import torchvision.datasets as tv_datasets
 import torchvision.transforms as transforms
-from pytorch_ood.dataset.img import (
-    NINCO,
-    ImageNetA,
-    ImageNetO,
-    ImageNetR,
-    OpenImagesO,
-    SSBHard,
-    Textures,
-    iNaturalist,
-)
 
 from evals._common.helper import init_model
 from evals._common.third_party import load_pretrained_model as load_third_party_model
@@ -64,60 +52,52 @@ pp = pprint.PrettyPrinter(indent=4)
 
 DEFAULT_NORMALIZATION = ((0.485, 0.456, 0.406), (0.229, 0.224, 0.225))
 
-
-class iNaturalistOOD(iNaturalist):
-
-    target_dir = "iNaturalist_ood"
-
-
 # OOD dataset configurations
-# Datasets with pytorch_ood_class use pytorch-ood (with auto-download)
-# Datasets with folder use ImageFolder (for datasets not in pytorch-ood)
+# Download datasets from OpenOOD: https://github.com/Jingkang50/OpenOOD
 OOD_DATASETS = {
     # Near-OOD (semantic shift, similar to ImageNet)
     "ssb_hard": {
-        "pytorch_ood_class": SSBHard,
+        "folder": "ssb_hard",
         "category": "near_ood",
         "description": "SSB-hard (Semantic Shift Benchmark - hard split)",
     },
     "ninco": {
-        "pytorch_ood_class": NINCO,
+        "folder": "ninco/NINCO",
         "category": "near_ood",
         "description": "NINCO (No ImageNet Class Objects)",
     },
     # Far-OOD (different domain)
     "inat_ood": {
-        "pytorch_ood_class": iNaturalistOOD,
+        "folder": "iNaturalist_ood",
         "category": "far_ood",
         "description": "iNaturalist OOD subset (10k plant species)",
     },
     "dtd": {
-        "pytorch_ood_class": Textures,
+        "folder": "dtd/images",
         "category": "far_ood",
         "description": "Describable Textures Dataset",
     },
     "openimage_o": {
-        "pytorch_ood_class": OpenImagesO,
+        "folder": "openimage_o/images",
         "category": "far_ood",
         "description": "OpenImage-O (curated OOD from OpenImages)",
     },
     # Covariate shift (same semantic classes, different conditions)
     "imagenet_a": {
-        "pytorch_ood_class": ImageNetA,
+        "folder": "imagenet-a",
         "category": "covariate_shift",
         "description": "ImageNet-A (natural adversarial examples)",
     },
     "imagenet_o": {
-        "pytorch_ood_class": ImageNetO,
+        "folder": "imagenet-o",
         "category": "covariate_shift",
         "description": "ImageNet-O (anomalies of unforeseen classes)",
     },
     "imagenet_r": {
-        "pytorch_ood_class": ImageNetR,
+        "folder": "imagenet-r",
         "category": "covariate_shift",
         "description": "ImageNet-R (rendition shift)",
     },
-    # Datasets not in pytorch-ood (use ImageFolder)
     "imagenet_v2": {
         "folder": "imagenetv2/imagenetv2-matched-frequency-format-val",
         "category": "covariate_shift",
@@ -172,9 +152,6 @@ def load_ood_dataset(
     """
     Load an OOD dataset with distributed sampling support.
 
-    Uses pytorch-ood for standard OOD benchmarks (with auto-download),
-    falls back to ImageFolder for datasets not in pytorch-ood.
-
     Parameters
     ----------
     dataset_name : str
@@ -202,19 +179,13 @@ def load_ood_dataset(
 
     config = OOD_DATASETS[dataset_name]
     root_path = os.path.expanduser(root_path)
+    folder = os.path.join(root_path, config["folder"])
 
-    if "pytorch_ood_class" in config:
-        # Use pytorch-ood (auto-downloads if needed)
-        dataset_class = config["pytorch_ood_class"]
-        dataset = dataset_class(root=root_path, transform=transform, download=True)
-        logger.info(f"Loaded OOD dataset '{dataset_name}' via pytorch-ood with {len(dataset)} samples")
-    else:
-        # Fall back to ImageFolder for datasets not in pytorch-ood
-        folder = os.path.join(root_path, config["folder"])
-        if not os.path.exists(folder):
-            raise FileNotFoundError(f"OOD dataset folder not found: {folder}")
-        dataset = tv_datasets.ImageFolder(folder, transform=transform)
-        logger.info(f"Loaded OOD dataset '{dataset_name}' with {len(dataset)} samples from {folder}")
+    if not os.path.exists(folder):
+        raise FileNotFoundError(f"OOD dataset folder not found: {folder}")
+
+    dataset = tv_datasets.ImageFolder(folder, transform=transform)
+    logger.info(f"Loaded OOD dataset '{dataset_name}' with {len(dataset)} samples from {folder}")
 
     sampler = torch.utils.data.distributed.DistributedSampler(
         dataset=dataset,
