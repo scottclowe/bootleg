@@ -548,7 +548,6 @@ def main(
         "eval_datasets",
         ["imagenet-v2", "imagenet-r", "imagenet-sketch"],
     )
-    eval_imagenet_c = args_t3a.get("eval_imagenet_c", True)
     imagenet_c_severities = args_t3a.get("imagenet_c_severities", [3, 5])
     imagenet_c_corruptions = args_t3a.get("imagenet_c_corruptions", None)
     best_head_only = args_t3a.get("best_head_only", False)
@@ -834,7 +833,6 @@ def main(
     t3a_config_signature = {
         "filter_k": filter_k,
         "eval_datasets": sorted(eval_datasets),
-        "eval_imagenet_c": eval_imagenet_c,
         "imagenet_c_severities": sorted(imagenet_c_severities),
         "imagenet_c_corruptions": sorted(imagenet_c_corruptions) if imagenet_c_corruptions else None,
         "best_head_only": best_head_only,
@@ -981,8 +979,86 @@ def main(
     logger.info("Starting T3A evaluation on shifted test sets")
     logger.info("=" * 60)
 
+    def log_wandb_results(ds_name, ds_results):
+        """Log results for a single dataset to wandb incrementally."""
+        if not use_wandb:
+            return
+        log_dict = {}
+        for code, metrics in ds_results.items():
+            if not isinstance(metrics, dict) or "baseline" not in metrics:
+                continue
+            log_dict[f"T3A/{ds_name}/{code}/baseline"] = metrics["baseline"]
+            if "t3a" in metrics:
+                log_dict[f"T3A/{ds_name}/{code}/t3a"] = metrics["t3a"]
+                log_dict[f"T3A/{ds_name}/{code}/improvement"] = metrics["t3a"] - metrics["baseline"]
+        if log_dict:
+            wandb.log(log_dict, commit=True)
+
     for eval_ds in eval_datasets:
         ds_key = eval_ds.lower().replace("-", "").replace("_", "")
+
+        # Handle imagenet-c: expand into per-corruption/severity runs
+        if ds_key == "imagenetc":
+            corruptions = imagenet_c_corruptions or IMAGENET_C_CORRUPTION_TYPES
+            for corruption_type in corruptions:
+                for severity in imagenet_c_severities:
+                    if (corruption_type, severity) in completed_corruptions:
+                        logger.info(f"Skipping ImageNet-C {corruption_type} sev={severity} (loaded from checkpoint)")
+                        continue
+
+                    c_ds_key = f"imagenetc{corruption_type.replace('_', '')}{severity}"
+                    logger.info(f"Evaluating T3A on ImageNet-C {corruption_type} sev={severity}...")
+                    try:
+                        c_results = evaluate_with_t3a(
+                            encoder=encoder,
+                            classifiers=rob_classifiers,
+                            classifiers_kwargs=rob_classifiers_kwargs,
+                            device=device,
+                            dataset_name=c_ds_key,
+                            root_path=root_path,
+                            image_folder=None,
+                            resolution=resolution,
+                            batch_size=batch_size,
+                            world_size=world_size,
+                            rank=rank,
+                            num_workers=num_workers,
+                            amp_dtype=amp_dtype,
+                            normalization=normalization,
+                            filter_k=filter_k,
+                        )
+                        result_key = f"imagenet_c_{corruption_type}_{severity}"
+                        t3a_results[result_key] = c_results
+
+                        for code, metrics in c_results.items():
+                            baseline = metrics["baseline"]
+                            if "t3a" in metrics:
+                                improvement = metrics["t3a"] - baseline
+                                logger.info(
+                                    f"  {corruption_type} sev={severity}/{code}: "
+                                    f"baseline={baseline:.2f}% t3a={metrics['t3a']:.2f}% "
+                                    f"(Δ={improvement:+.2f}%)"
+                                )
+                            else:
+                                logger.info(
+                                    f"  {corruption_type} sev={severity}/{code}: "
+                                    f"baseline={baseline:.2f}% (T3A not supported)"
+                                )
+
+                        log_wandb_results(result_key, c_results)
+                        completed_corruptions.add((corruption_type, severity))
+                        save_progress_checkpoint(
+                            {
+                                "clean_accs": clean_accs,
+                                "in1k_best_per_type": in1k_best_per_type,
+                                "t3a_results": t3a_results,
+                                "completed_datasets": sorted(completed_datasets),
+                                "completed_corruptions": sorted(completed_corruptions),
+                                "t3a_config_signature": t3a_config_signature,
+                            }
+                        )
+                    except Exception as e:
+                        logger.warning(f"Failed to evaluate ImageNet-C {corruption_type} sev={severity}: {e}")
+            continue
 
         # Determine class indices for subset evaluation
         class_indices = None
@@ -1028,6 +1104,7 @@ def main(
                 else:
                     logger.info(f"  {eval_ds}/{code}: baseline={baseline:.2f}% (T3A not supported)")
 
+            log_wandb_results(eval_ds, ds_results)
             completed_datasets.add(eval_ds)
             save_progress_checkpoint(
                 {
@@ -1041,66 +1118,6 @@ def main(
             )
         except Exception as e:
             logger.warning(f"Failed to evaluate {eval_ds}: {e}")
-
-    # ImageNet-C with T3A
-    if eval_imagenet_c:
-        corruptions = imagenet_c_corruptions or IMAGENET_C_CORRUPTION_TYPES
-        for corruption_type in corruptions:
-            for severity in imagenet_c_severities:
-                if (corruption_type, severity) in completed_corruptions:
-                    logger.info(f"Skipping ImageNet-C {corruption_type} sev={severity} (loaded from checkpoint)")
-                    continue
-
-                ds_key = f"imagenetc{corruption_type.replace('_', '')}{severity}"
-                logger.info(f"Evaluating T3A on ImageNet-C {corruption_type} sev={severity}...")
-                try:
-                    ds_results = evaluate_with_t3a(
-                        encoder=encoder,
-                        classifiers=rob_classifiers,
-                        classifiers_kwargs=rob_classifiers_kwargs,
-                        device=device,
-                        dataset_name=ds_key,
-                        root_path=root_path,
-                        image_folder=None,
-                        resolution=resolution,
-                        batch_size=batch_size,
-                        world_size=world_size,
-                        rank=rank,
-                        num_workers=num_workers,
-                        amp_dtype=amp_dtype,
-                        normalization=normalization,
-                        filter_k=filter_k,
-                    )
-                    result_key = f"imagenet_c_{corruption_type}_{severity}"
-                    t3a_results[result_key] = ds_results
-
-                    for code, metrics in ds_results.items():
-                        baseline = metrics["baseline"]
-                        if "t3a" in metrics:
-                            improvement = metrics["t3a"] - baseline
-                            logger.info(
-                                f"  {corruption_type} sev={severity}/{code}: "
-                                f"baseline={baseline:.2f}% t3a={metrics['t3a']:.2f}% (Δ={improvement:+.2f}%)"
-                            )
-                        else:
-                            logger.info(
-                                f"  {corruption_type} sev={severity}/{code}: "
-                                f"baseline={baseline:.2f}% (T3A not supported)"
-                            )
-
-                    completed_corruptions.add((corruption_type, severity))
-                    save_progress_checkpoint(
-                        {
-                            "clean_accs": clean_accs,
-                            "in1k_best_per_type": in1k_best_per_type,
-                            "t3a_results": t3a_results,
-                            "completed_datasets": sorted(completed_datasets),
-                            "completed_corruptions": sorted(completed_corruptions),
-                            "t3a_config_signature": t3a_config_signature,
-                        }
-                    )
-                except Exception as e:
-                    logger.warning(f"Failed to evaluate ImageNet-C {corruption_type} sev={severity}: {e}")
 
     # ===================================================================== #
     # Output results
@@ -1133,20 +1150,8 @@ def main(
             os.path.join(folder, "t3a_results.pth.tar"),
         )
 
-    # Log to wandb
+    # Finish wandb (results were logged incrementally after each dataset)
     if use_wandb:
-        log_dict = {}
-        for ds_name, ds_results in t3a_results.items():
-            if not isinstance(ds_results, dict):
-                continue
-            for code, metrics in ds_results.items():
-                if not isinstance(metrics, dict) or "baseline" not in metrics:
-                    continue
-                log_dict[f"T3A/{ds_name}/{code}/baseline"] = metrics["baseline"]
-                if "t3a" in metrics:
-                    log_dict[f"T3A/{ds_name}/{code}/t3a"] = metrics["t3a"]
-                    log_dict[f"T3A/{ds_name}/{code}/improvement"] = metrics["t3a"] - metrics["baseline"]
-        wandb.log(log_dict)
         wandb.finish(exit_code=0)
 
     # Clean up progress checkpoint on successful completion

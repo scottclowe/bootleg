@@ -684,7 +684,6 @@ def main(
         "eval_datasets",
         ["imagenet-v2", "imagenet-r", "imagenet-sketch"],
     )
-    eval_imagenet_c = args_sar.get("eval_imagenet_c", True)
     imagenet_c_severities = args_sar.get("imagenet_c_severities", [3, 5])
     imagenet_c_corruptions = args_sar.get("imagenet_c_corruptions", None)
 
@@ -984,7 +983,6 @@ def main(
         "skip_final_norm": skip_final_norm,
         "batch_size": total_batch_size,
         "eval_datasets": sorted(eval_datasets),
-        "eval_imagenet_c": eval_imagenet_c,
         "imagenet_c_severities": sorted(imagenet_c_severities),
         "imagenet_c_corruptions": sorted(imagenet_c_corruptions) if imagenet_c_corruptions else None,
         "best_head_only": best_head_only,
@@ -1240,9 +1238,62 @@ def main(
 
         return ds_results
 
+    def log_wandb_results(ds_name, ds_results):
+        """Log results for a single dataset to wandb incrementally."""
+        if not use_wandb:
+            return
+        log_dict = {}
+        for code, metrics in ds_results.items():
+            if not isinstance(metrics, dict) or "baseline" not in metrics:
+                continue
+            log_dict[f"SAR/{ds_name}/{code}/baseline"] = metrics["baseline"]
+            if "sar" in metrics:
+                log_dict[f"SAR/{ds_name}/{code}/sar"] = metrics["sar"]
+                log_dict[f"SAR/{ds_name}/{code}/improvement"] = metrics["improvement"]
+        if log_dict:
+            wandb.log(log_dict, commit=True)
+
     # Evaluate on shifted test sets
     for eval_ds in eval_datasets:
         ds_key = eval_ds.lower().replace("-", "").replace("_", "")
+
+        # Handle imagenet-c: expand into per-corruption/severity runs
+        if ds_key == "imagenetc":
+            corruptions = imagenet_c_corruptions or IMAGENET_C_CORRUPTION_TYPES
+            for corruption_type in corruptions:
+                for severity in imagenet_c_severities:
+                    if (corruption_type, severity) in completed_corruptions:
+                        logger.info(f"Skipping ImageNet-C {corruption_type} sev={severity} (loaded from checkpoint)")
+                        continue
+
+                    c_ds_key = f"imagenetc{corruption_type.replace('_', '')}{severity}"
+                    logger.info(f"Evaluating SAR on ImageNet-C {corruption_type} sev={severity}...")
+                    try:
+                        c_results = run_sar_on_dataset(
+                            eval_ds_name=f"imagenet_c_{corruption_type}_{severity}",
+                            ds_dataset_name=c_ds_key,
+                            ds_image_folder=None,
+                            ds_class_indices=None,
+                            result_key=f"imagenet_c_{corruption_type}_{severity}",
+                        )
+                        result_key = f"imagenet_c_{corruption_type}_{severity}"
+                        sar_results[result_key] = c_results
+
+                        log_wandb_results(result_key, c_results)
+                        completed_corruptions.add((corruption_type, severity))
+                        save_progress_checkpoint(
+                            {
+                                "clean_accs": clean_accs,
+                                "in1k_best_per_type": in1k_best_per_type,
+                                "sar_results": sar_results,
+                                "completed_datasets": sorted(completed_datasets),
+                                "completed_corruptions": sorted(completed_corruptions),
+                                "sar_config_signature": sar_config_signature,
+                            }
+                        )
+                    except Exception as e:
+                        logger.warning(f"Failed to evaluate ImageNet-C {corruption_type} sev={severity}: {e}")
+            continue
 
         class_indices = None
         if ds_key in ["imagenetr", "imagenetrendition"]:
@@ -1265,6 +1316,7 @@ def main(
             )
             sar_results[eval_ds] = ds_results
 
+            log_wandb_results(eval_ds, ds_results)
             completed_datasets.add(eval_ds)
             save_progress_checkpoint(
                 {
@@ -1278,42 +1330,6 @@ def main(
             )
         except Exception as e:
             logger.warning(f"Failed to evaluate {eval_ds}: {e}")
-
-    # ImageNet-C with SAR
-    if eval_imagenet_c:
-        corruptions = imagenet_c_corruptions or IMAGENET_C_CORRUPTION_TYPES
-        for corruption_type in corruptions:
-            for severity in imagenet_c_severities:
-                if (corruption_type, severity) in completed_corruptions:
-                    logger.info(f"Skipping ImageNet-C {corruption_type} sev={severity} (loaded from checkpoint)")
-                    continue
-
-                ds_key = f"imagenetc{corruption_type.replace('_', '')}{severity}"
-                logger.info(f"Evaluating SAR on ImageNet-C {corruption_type} sev={severity}...")
-                try:
-                    ds_results = run_sar_on_dataset(
-                        eval_ds_name=f"imagenet_c_{corruption_type}_{severity}",
-                        ds_dataset_name=ds_key,
-                        ds_image_folder=None,
-                        ds_class_indices=None,
-                        result_key=f"imagenet_c_{corruption_type}_{severity}",
-                    )
-                    result_key = f"imagenet_c_{corruption_type}_{severity}"
-                    sar_results[result_key] = ds_results
-
-                    completed_corruptions.add((corruption_type, severity))
-                    save_progress_checkpoint(
-                        {
-                            "clean_accs": clean_accs,
-                            "in1k_best_per_type": in1k_best_per_type,
-                            "sar_results": sar_results,
-                            "completed_datasets": sorted(completed_datasets),
-                            "completed_corruptions": sorted(completed_corruptions),
-                            "sar_config_signature": sar_config_signature,
-                        }
-                    )
-                except Exception as e:
-                    logger.warning(f"Failed to evaluate ImageNet-C {corruption_type} sev={severity}: {e}")
 
     # ===================================================================== #
     # Output results
@@ -1347,20 +1363,8 @@ def main(
             os.path.join(folder, "sar_results.pth.tar"),
         )
 
-    # Log to wandb
+    # Finish wandb (results were logged incrementally after each dataset)
     if use_wandb:
-        log_dict = {}
-        for ds_name, ds_results in sar_results.items():
-            if not isinstance(ds_results, dict):
-                continue
-            for code, metrics in ds_results.items():
-                if not isinstance(metrics, dict) or "baseline" not in metrics:
-                    continue
-                log_dict[f"SAR/{ds_name}/{code}/baseline"] = metrics["baseline"]
-                if "sar" in metrics:
-                    log_dict[f"SAR/{ds_name}/{code}/sar"] = metrics["sar"]
-                    log_dict[f"SAR/{ds_name}/{code}/improvement"] = metrics["improvement"]
-        wandb.log(log_dict)
         wandb.finish(exit_code=0)
 
     # Clean up progress checkpoint on successful completion
