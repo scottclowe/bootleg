@@ -268,7 +268,12 @@ def _score_distribution_stats(scores, histogram_bins=200):
     dict
         mean, std, percentiles, histogram (counts, edges).
     """
-    hist_counts, hist_edges = np.histogram(scores, bins=histogram_bins)
+    try:
+        hist_counts, hist_edges = np.histogram(scores, bins=histogram_bins)
+    except ValueError:
+        # Degenerate distribution (e.g. all scores identical) — fall back to fewer bins
+        n_unique = len(np.unique(scores))
+        hist_counts, hist_edges = np.histogram(scores, bins=max(n_unique, 1))
     return {
         "mean": float(np.mean(scores)),
         "std": float(np.std(scores)),
@@ -696,11 +701,29 @@ def main(
     # -- Checkpoint for resuming after preemption
     progress_checkpoint_path = os.path.join(folder, "ood_detection-checkpoint.pth.tar")
     resume_checkpoint = resume_preempt or args_eval.get("resume_checkpoint", False)
+    # Config keys that affect per-dataset results; if any change, cached results are stale.
+    ood_config_signature = {
+        "methods": sorted(methods),
+        "knn_k": sorted(knn_k_values),
+        "layers_selection": layer_selection,
+        "histogram_bins": histogram_bins,
+    }
+
     saved_state = None
     if resume_checkpoint and os.path.exists(progress_checkpoint_path):
         logger.info(f"Loading progress checkpoint from {progress_checkpoint_path}")
         saved_state = torch.load(progress_checkpoint_path, map_location="cpu")
         logger.info(f"  Completed datasets: {saved_state.get('completed_datasets', [])}")
+
+        # Invalidate checkpoint if OOD config has changed
+        saved_signature = saved_state.get("ood_config_signature", None)
+        if saved_signature is not None and saved_signature != ood_config_signature:
+            logger.warning(
+                f"OOD config changed since checkpoint was saved. Invalidating cached results.\n"
+                f"  Saved: {saved_signature}\n"
+                f"  Current: {ood_config_signature}"
+            )
+            saved_state = None
 
     prior_results = saved_state.get("results", {}) if saved_state else {}
     prior_completed = set(saved_state.get("completed_datasets", [])) if saved_state else set()
@@ -711,6 +734,7 @@ def main(
                 {
                     "results": results_dict,
                     "completed_datasets": sorted(completed_set),
+                    "ood_config_signature": ood_config_signature,
                 },
                 progress_checkpoint_path,
             )
@@ -857,8 +881,9 @@ def main(
 
         # Compute summary metrics (mean across OOD datasets)
         for layer in layers:
-            for method in methods:
-                method_key = method if method != "knn" else f"knn_k{knn_k_values[0]}"
+            method_keys = [m for m in methods if m != "knn"]
+            method_keys.extend(f"knn_k{k}" for k in knn_k_values)
+            for method_key in method_keys:
                 aurocs = []
                 fpr95s = []
                 for _ood_name, ood_results in results.items():
