@@ -199,8 +199,10 @@ def load_ood_dataset(
 
     if "pytorch_ood_class" in config:
         # Use pytorch-ood (auto-downloads if needed)
+        # Store in ood/ subdirectory to avoid conflicts (e.g., iNaturalist OOD vs full iNat2021)
+        ood_root = os.path.join(root_path, "ood")
         dataset_class = config["pytorch_ood_class"]
-        dataset = dataset_class(root=root_path, transform=transform, download=True)
+        dataset = dataset_class(root=ood_root, transform=transform, download=True)
         logger.info(f"Loaded OOD dataset '{dataset_name}' via pytorch-ood with {len(dataset)} samples")
     else:
         # Fall back to ImageFolder for datasets not in pytorch-ood
