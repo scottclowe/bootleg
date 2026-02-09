@@ -527,14 +527,8 @@ def main(
     classifiers_kwargs_use = []
     classifier_state_dicts = ckpt["classifiers"]
 
-    if len(classifiers_kwargs) != len(classifier_state_dicts):
-        raise ValueError(
-            f"Mismatch between classifier configs ({len(classifiers_kwargs)}) "
-            f"and checkpoint state dicts ({len(classifier_state_dicts)}). "
-            f"Ensure the eval config matches the probe checkpoint."
-        )
-
-    for ci, ckwargs in enumerate(classifiers_kwargs):
+    sd_idx = 0  # Separate index for state dicts (skipped classifiers have no state dict)
+    for ckwargs in classifiers_kwargs:
         classifier, classifier_codes = make_classifier_head(
             classifier_type=ckwargs["classifier_type"],
             ckwargs=ckwargs,
@@ -544,14 +538,22 @@ def main(
             num_classes=num_classes,
         )
         if classifier is None:
+            logger.info(f"Skipping classifier {ckwargs['classifier_type']} (not valid for this encoder)")
             continue
+
+        if sd_idx >= len(classifier_state_dicts):
+            raise ValueError(
+                f"More valid classifier configs than checkpoint state dicts ({len(classifier_state_dicts)}). "
+                f"Ensure the eval config matches the probe checkpoint."
+            )
 
         classifier_type, classifier_type_sh, classifier_code = classifier_codes
         ckwargs["classifier_type"] = classifier_type
         ckwargs["classifier_type_sh"] = classifier_type_sh
 
         # Load pretrained weights
-        classifier.load_state_dict(classifier_state_dicts[ci], strict=True)
+        classifier.load_state_dict(classifier_state_dicts[sd_idx], strict=True)
+        sd_idx += 1
         classifier = classifier.to(device)
         classifier.eval()
         classifiers.append(classifier)
@@ -572,6 +574,14 @@ def main(
         classifiers_kwargs_use.append(ckwargs)
 
     classifiers_kwargs = classifiers_kwargs_use
+
+    if sd_idx != len(classifier_state_dicts):
+        raise ValueError(
+            f"Mismatch between valid classifier configs ({sd_idx}) "
+            f"and checkpoint state dicts ({len(classifier_state_dicts)}). "
+            f"Ensure the eval config matches the probe checkpoint."
+        )
+
     logger.info(f"Loaded {len(classifiers)} classifiers from checkpoint")
 
     # -- log/checkpointing paths
