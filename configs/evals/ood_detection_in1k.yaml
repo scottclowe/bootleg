@@ -49,7 +49,7 @@ ood_detection:
     # For ViT-B/12 blocks: block2, block5, block8, block11, final
     # For ViT-L/24 blocks: block5, block11, block17, block23, final
     # Other options: "all", "final_only", or explicit list
-    selection: quartiles
+    selection: final_only
 
 optimization:
   batch_size: 256
