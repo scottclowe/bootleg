@@ -522,7 +522,10 @@ def main(
     logger.info(f"Loaded {len(classifiers)} classifiers from probe checkpoint")
 
     # -- log/checkpointing paths
-    folder = os.path.join(pretrain_folder, "robustness_eval/")
+    # Use probe checkpoint directory as base (not pretrain folder) since there can be
+    # multiple probes per pretrained checkpoint
+    probe_folder = os.path.dirname(probe_checkpoint_path)
+    folder = os.path.join(probe_folder, "robustness_eval/")
     if eval_tag is not None:
         folder = os.path.join(folder, eval_tag)
     if not os.path.exists(folder):
@@ -539,7 +542,10 @@ def main(
     if use_wandb:
         import wandb
 
-        wandb_run_name = f"{eval_tag}__" + os.path.basename(pretrain_folder.strip("/"))
+        # Include probe folder name in wandb run name to distinguish between different probes
+        probe_folder_name = os.path.basename(probe_folder.rstrip("/"))
+        pretrain_folder_name = os.path.basename(pretrain_folder.rstrip("/"))
+        wandb_run_name = f"{eval_tag}__{probe_folder_name}__{pretrain_folder_name}"
         wandb_run_id = os.environ.get("SLURM_JOB_ID", None)
         if wandb_run_id is not None and os.environ.get("SLURM_CLUSTER_NAME", "") != "":
             wandb_run_id = os.environ["SLURM_CLUSTER_NAME"] + "." + wandb_run_id
