@@ -271,9 +271,14 @@ def _score_distribution_stats(scores, histogram_bins=200):
     try:
         hist_counts, hist_edges = np.histogram(scores, bins=histogram_bins)
     except ValueError:
-        # Degenerate distribution (e.g. all scores identical) — fall back to fewer bins
-        n_unique = len(np.unique(scores))
-        hist_counts, hist_edges = np.histogram(scores, bins=max(n_unique, 1))
+        # Degenerate distribution — data range too narrow for requested bin count.
+        # Use unique values as bin edges, which always works regardless of range.
+        unique_vals = np.unique(scores)
+        if len(unique_vals) <= 1:
+            hist_counts = np.array([len(scores)])
+            hist_edges = np.array([unique_vals[0], unique_vals[0]]) if len(unique_vals) == 1 else np.array([0.0, 0.0])
+        else:
+            hist_counts, hist_edges = np.histogram(scores, bins=unique_vals)
     return {
         "mean": float(np.mean(scores)),
         "std": float(np.std(scores)),
