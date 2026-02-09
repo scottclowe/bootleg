@@ -1,10 +1,14 @@
 """
 Feature Space Analysis Evaluation.
 
-Extracts encoder features and computes geometric/statistical analyses to
-investigate OOD detection behavior differences across self-supervised methods.
+Extracts encoder features and computes geometric/statistical analyses of the
+ID feature space to investigate OOD detection behavior differences across
+self-supervised methods.
 
-Reuses model loading, data loading, and feature extraction from OOD detection eval.
+Analyses are ID-only (no OOD datasets needed). For OOD score distributions,
+see the OOD detection eval which saves histograms and distribution stats.
+
+Reuses model loading and feature extraction from OOD detection eval.
 """
 
 import os
@@ -21,7 +25,6 @@ except Exception:
 import logging
 import pprint
 import random
-from collections import OrderedDict
 
 import numpy as np
 import torch
@@ -30,7 +33,7 @@ import torch.multiprocessing as mp
 
 from evals._common.helper import init_model
 from evals._common.third_party import load_pretrained_model as load_third_party_model
-from evals.ood_detection.eval import load_ood_dataset, make_eval_transform
+from evals.ood_detection.eval import make_eval_transform
 from evals.ood_detection.feature_extraction import extract_features_single_layer
 from src.datasets.image_dataset import make_image_dataloader
 from src.utils.distributed import init_distributed
@@ -39,7 +42,6 @@ from .analyses import (
     compute_class_separation_analysis,
     compute_feature_norm_analysis,
     compute_hubness_analysis,
-    compute_knn_distance_analysis,
     compute_mahalanobis_diagnostics,
     compute_svd_analysis,
 )
@@ -51,7 +53,6 @@ logger.setLevel(logging.INFO)
 pp = pprint.PrettyPrinter(indent=4)
 
 ALL_ANALYSES = [
-    "knn_distances",
     "svd",
     "hubness",
     "class_separation",
@@ -116,12 +117,6 @@ def main(
     id_subset_size = args_fa.get("id_subset_size", 50000)
     histogram_bins = args_fa.get("histogram_bins", 200)
 
-    # OOD datasets to evaluate (optional, for kNN distance analysis)
-    near_ood = args_fa.get("near_ood_datasets", [])
-    far_ood = args_fa.get("far_ood_datasets", [])
-    covariate_shift = args_fa.get("covariate_shift_datasets", [])
-    ood_datasets = list(near_ood) + list(far_ood) + list(covariate_shift)
-
     # -- OPTIMIZATION (for AMP and batch size)
     args_opt = args_eval.get("optimization", {})
     total_batch_size = args_opt.get("batch_size", 512)
@@ -182,13 +177,25 @@ def main(
 
     # -- Initialize encoder
     if third_party_checkpoint is not None:
-        encoder, pretraining_info = load_third_party_model(
-            model_type=third_party_checkpoint,
-            model_name=pretrained_checkpoint or ckp_fname,
-            img_size=resolution,
-            device=device,
-            checkpoint_key=checkpoint_key,
-        )
+        if third_party_checkpoint.lower() == "supervised":
+            from evals._common.supervised import (
+                load_pretrained_model as load_supervised_model,
+            )
+
+            encoder, pretraining_info = load_supervised_model(
+                model_name=pretrained_checkpoint or "vit_base_patch16_224.augreg_in21k_ft_in1k",
+                img_size=resolution,
+                drop_path=drop_path_rate,
+                device=device,
+            )
+        else:
+            encoder, pretraining_info = load_third_party_model(
+                model_type=third_party_checkpoint,
+                model_name=pretrained_checkpoint or ckp_fname,
+                img_size=resolution,
+                device=device,
+                checkpoint_key=checkpoint_key,
+            )
     else:
         encoder, pretraining_info = init_model(
             crop_size=resolution,
@@ -215,6 +222,8 @@ def main(
 
     # Infer architecture tag for results
     model_type_tag = third_party_checkpoint or "bootleg"
+    if model_type_tag == "supervised":
+        model_type_tag = "supervised"
     arch_tag = model_name
     dataset_name = pretraining_info.get("config", {}).get("data", {}).get("dataset_name", "imagenet")
 
@@ -235,24 +244,6 @@ def main(
         drop_last=False,
         persistent_workers=False,
     )
-
-    # OOD data loaders (only if kNN distance analysis is requested)
-    ood_loaders = {}
-    if "knn_distances" in analyses and ood_datasets:
-        for ood_name in ood_datasets:
-            try:
-                ood_loader = load_ood_dataset(
-                    dataset_name=ood_name,
-                    root_path=root_path,
-                    transform=transform,
-                    batch_size=batch_size,
-                    num_workers=num_workers,
-                    world_size=world_size,
-                    rank=rank,
-                )
-                ood_loaders[ood_name] = ood_loader
-            except FileNotFoundError as e:
-                logger.warning(f"Skipping OOD dataset '{ood_name}': {e}")
 
     # -- log/checkpointing paths
     folder = os.path.join(pretrain_folder, "feature_analysis/") if pretrain_folder else "feature_analysis/"
@@ -319,22 +310,6 @@ def main(
     )
     logger.info(f"ID features: shape={id_features.shape}, extracted in {time.time() - t0:.1f}s")
 
-    # Extract OOD features
-    ood_features_dict = OrderedDict()
-    for ood_name, ood_loader in ood_loaders.items():
-        logger.info(f"Extracting OOD features: {ood_name}")
-        t0 = time.time()
-        ood_features, _ = extract_features_single_layer(
-            encoder=encoder,
-            dataloader=ood_loader,
-            device=device,
-            amp_dtype=amp_dtype,
-            world_size=world_size,
-            rank=rank,
-        )
-        ood_features_dict[ood_name] = ood_features
-        logger.info(f"  {ood_name}: shape={ood_features.shape}, extracted in {time.time() - t0:.1f}s")
-
     # ===================================================================== #
     # RUN ANALYSES
     # ===================================================================== #
@@ -346,46 +321,11 @@ def main(
         "dataset": dataset_name,
         "feature_dim": id_features.shape[1],
         "num_id_samples": id_features.shape[0],
-        "num_ood_samples": {name: feats.shape[0] for name, feats in ood_features_dict.items()},
     }
     log_dict = {}
     timings = {}
 
-    # 1. kNN distance analysis
-    if "knn_distances" in analyses:
-        logger.info("-" * 40)
-        logger.info("Running kNN distance analysis...")
-        t0 = time.time()
-        knn_results = compute_knn_distance_analysis(
-            id_features=id_features,
-            ood_features_dict=ood_features_dict,
-            k_values=knn_k_values,
-            normalize=True,
-            histogram_bins=histogram_bins,
-        )
-        # Store knn_indices separately for hubness reuse, don't pickle the large array
-        knn_indices = knn_results.pop("knn_indices")
-        results["knn_distances"] = knn_results
-        timings["knn_distances"] = time.time() - t0
-
-        # Log scalars to wandb
-        for k in knn_k_values:
-            log_dict[f"knn_dist/id/k{k}/mean"] = knn_results["id"][k]["mean"]
-            log_dict[f"knn_dist/id/k{k}/std"] = knn_results["id"][k]["std"]
-            log_dict[f"knn_dist/id/k{k}/median"] = knn_results["id"][k]["percentiles"][50]
-            for p, pval in knn_results["id"][k]["percentiles"].items():
-                log_dict[f"knn_dist/id/k{k}/p{p}"] = pval
-            for ood_name in knn_results["ood"]:
-                ood_k = knn_results["ood"][ood_name][k]
-                log_dict[f"knn_dist/ood/{ood_name}/k{k}/mean"] = ood_k["mean"]
-                log_dict[f"knn_dist/ood/{ood_name}/k{k}/std"] = ood_k["std"]
-                log_dict[f"knn_dist/ood/{ood_name}/k{k}/median"] = ood_k["percentiles"][50]
-                # Separation: how much further OOD is from ID (higher = better for OOD detection)
-                log_dict[f"knn_dist/ood/{ood_name}/k{k}/mean_gap"] = ood_k["mean"] - knn_results["id"][k]["mean"]
-    else:
-        knn_indices = None
-
-    # 2. SVD analysis
+    # 1. SVD analysis
     if "svd" in analyses:
         logger.info("-" * 40)
         logger.info("Running SVD analysis...")
@@ -399,9 +339,9 @@ def main(
         cumvar = np.cumsum(results["svd"]["explained_variance_ratio"])
         for pct in [0.5, 0.9, 0.95, 0.99]:
             idx = int(np.searchsorted(cumvar, pct)) + 1
-            log_dict[f"svd/components_for_{int(pct*100)}pct_var"] = idx
+            log_dict[f"svd/components_for_{int(pct * 100)}pct_var"] = idx
 
-    # 3. Hubness analysis
+    # 2. Hubness analysis (performs its own ID self-search kNN)
     if "hubness" in analyses:
         logger.info("-" * 40)
         logger.info("Running hubness analysis...")
@@ -411,7 +351,6 @@ def main(
             k_values=knn_k_values,
             normalize=True,
             histogram_bins=histogram_bins,
-            knn_indices=knn_indices,
         )
         timings["hubness"] = time.time() - t0
 
@@ -421,7 +360,7 @@ def main(
             log_dict[f"hubness/k{k}/mean_count"] = results["hubness"][k]["mean_count"]
             log_dict[f"hubness/k{k}/std_count"] = results["hubness"][k]["std_count"]
 
-    # 4. Class separation analysis
+    # 3. Class separation analysis
     if "class_separation" in analyses:
         logger.info("-" * 40)
         logger.info("Running class separation analysis...")
@@ -437,7 +376,7 @@ def main(
         log_dict["class_sep/mean_between_cosine_dist"] = results["class_separation"]["mean_between_cosine_dist"]
         log_dict["class_sep/fisher_ratio"] = results["class_separation"]["fisher_ratio"]
 
-    # 5. Feature norm analysis
+    # 4. Feature norm analysis
     if "feature_norms" in analyses:
         logger.info("-" * 40)
         logger.info("Running feature norm analysis...")
@@ -455,7 +394,7 @@ def main(
         log_dict["feature_norms/cv"] = results["feature_norms"]["std"] / results["feature_norms"]["mean"]
         log_dict["feature_norms/uniformity"] = results["feature_norms"]["uniformity"]
 
-    # 6. Mahalanobis diagnostics
+    # 5. Mahalanobis diagnostics
     if "mahalanobis" in analyses:
         logger.info("-" * 40)
         logger.info("Running Mahalanobis diagnostics...")

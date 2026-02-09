@@ -13,14 +13,13 @@ data:
 feature_analysis:
   # Which analyses to run (default: all)
   analyses:
-    - knn_distances
     - svd
     - hubness
     - class_separation
     - feature_norms
     - mahalanobis
 
-  # kNN k values for distance and hubness analyses
+  # kNN k values for hubness analysis
   knn_k_values:
     - 1
     - 10
@@ -32,22 +31,6 @@ feature_analysis:
 
   # Histogram resolution for distribution analyses
   histogram_bins: 200
-
-  # OOD datasets for kNN distance comparison
-  near_ood_datasets:
-    - ssb_hard
-    - ninco
-
-  far_ood_datasets:
-    - inat_ood
-    - dtd
-    - openimage_o
-
-  covariate_shift_datasets:
-    - imagenet_v2
-    - imagenet_r
-    - imagenet_sketch
-    - imagenet_es
 
 optimization:
   batch_size: 256

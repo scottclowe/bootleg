@@ -20,6 +20,7 @@ except Exception:
     pass
 
 import logging
+import pickle
 import pprint
 import random
 from typing import Dict, List, Optional
@@ -252,6 +253,30 @@ def load_ood_dataset(
     return loader
 
 
+def _score_distribution_stats(scores, histogram_bins=200):
+    """Compute distribution statistics for OOD scores.
+
+    Parameters
+    ----------
+    scores : np.ndarray
+        Score array of shape (N,).
+    histogram_bins : int
+        Number of histogram bins.
+
+    Returns
+    -------
+    dict
+        mean, std, percentiles, histogram (counts, edges).
+    """
+    hist_counts, hist_edges = np.histogram(scores, bins=histogram_bins)
+    return {
+        "mean": float(np.mean(scores)),
+        "std": float(np.std(scores)),
+        "percentiles": {p: float(np.percentile(scores, p)) for p in [5, 25, 50, 75, 95]},
+        "histogram": (hist_counts, hist_edges),
+    }
+
+
 def evaluate_ood_detection(
     encoder: torch.nn.Module,
     id_loader: torch.utils.data.DataLoader,
@@ -268,6 +293,7 @@ def evaluate_ood_detection(
     prior_results: Optional[Dict] = None,
     completed_datasets: Optional[set] = None,
     save_callback=None,
+    histogram_bins: int = 200,
 ) -> Dict:
     """
     Run OOD detection evaluation.
@@ -304,6 +330,8 @@ def evaluate_ood_detection(
         Set of OOD dataset names already evaluated (to skip on resume).
     save_callback : callable, optional
         Called with (results_dict, completed_datasets_set) after each OOD dataset.
+    histogram_bins : int, default=200
+        Number of bins for score distribution histograms.
 
     Returns
     -------
@@ -428,6 +456,8 @@ def evaluate_ood_detection(
                 ood_scores = detector.score(ood_features).numpy()
 
                 metrics = compute_ood_metrics(id_scores, ood_scores)
+                metrics["id_score_dist"] = _score_distribution_stats(id_scores, histogram_bins)
+                metrics["ood_score_dist"] = _score_distribution_stats(ood_scores, histogram_bins)
                 results[ood_name][layer][method_name] = metrics
 
                 logger.info(f"  {layer}/{method_name}: AUROC={metrics['auroc']:.4f}, " f"FPR95={metrics['fpr95']:.4f}")
@@ -501,6 +531,7 @@ def main(
     if isinstance(knn_k_values, int):
         knn_k_values = [knn_k_values]
     layer_selection = args_ood.get("layers", {}).get("selection", "quartiles")
+    histogram_bins = args_ood.get("histogram_bins", 200)
 
     # OOD datasets to evaluate
     near_ood = args_ood.get("near_ood_datasets", [])
@@ -749,6 +780,7 @@ def main(
         prior_results=prior_results,
         completed_datasets=prior_completed,
         save_callback=save_ood_progress,
+        histogram_bins=histogram_bins,
     )
 
     # ===================================================================== #
@@ -788,6 +820,13 @@ def main(
                         )
         logger.info(f"Results written to {csv_file}")
 
+    # Save full results (including score distribution histograms) to pickle
+    if rank == 0:
+        pickle_path = os.path.join(folder, "ood_detection_results.pkl")
+        with open(pickle_path, "wb") as f:
+            pickle.dump(results, f, protocol=pickle.HIGHEST_PROTOCOL)
+        logger.info(f"Full results (with histograms) saved to {pickle_path}")
+
     # Log to wandb
     if use_wandb:
         log_dict = {}
@@ -799,6 +838,22 @@ def main(
                     log_dict[f"{prefix}/fpr95"] = metrics["fpr95"]
                     log_dict[f"{prefix}/aupr_out"] = metrics["aupr_out"]
                     log_dict[f"{prefix}/aupr_in"] = metrics["aupr_in"]
+
+                    # Score distribution summaries
+                    for split in ("id", "ood"):
+                        score_dist = metrics.get(f"{split}_score_dist")
+                        if score_dist is None:
+                            continue
+                        log_dict[f"{prefix}/{split}_score/mean"] = score_dist["mean"]
+                        log_dict[f"{prefix}/{split}_score/std"] = score_dist["std"]
+                        for p, pval in score_dist["percentiles"].items():
+                            log_dict[f"{prefix}/{split}_score/p{p}"] = pval
+
+                    # Score gap: difference in mean scores (higher = better separation)
+                    id_sdist = metrics.get("id_score_dist")
+                    ood_sdist = metrics.get("ood_score_dist")
+                    if id_sdist and ood_sdist:
+                        log_dict[f"{prefix}/score_mean_gap"] = ood_sdist["mean"] - id_sdist["mean"]
 
         # Compute summary metrics (mean across OOD datasets)
         for layer in layers:
