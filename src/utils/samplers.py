@@ -24,6 +24,19 @@ class _RepeatSamplerDDP(object):
         self.sampler = sampler
         self.epoch = epoch
 
+    def _set_epoch_on_chain(self, epoch):
+        """Walk the sampler chain to set epoch on all nested samplers.
+
+        When wrapping a BatchSampler, the DistributedSampler is nested as
+        BatchSampler.sampler. This method walks the chain so that set_epoch
+        reaches the DistributedSampler even through intermediate wrappers.
+        """
+        sampler = self.sampler
+        while sampler is not None:
+            if hasattr(sampler, "set_epoch"):
+                sampler.set_epoch(epoch)
+            sampler = getattr(sampler, "sampler", None)
+
     def set_epoch(self, epoch):
         """Set epoch for resumption after preemption.
 
@@ -31,13 +44,11 @@ class _RepeatSamplerDDP(object):
             epoch (int): The epoch number to set
         """
         self.epoch = epoch
-        if hasattr(self.sampler, "set_epoch"):
-            self.sampler.set_epoch(epoch)
+        self._set_epoch_on_chain(epoch)
 
     def __iter__(self):
         while True:
-            if hasattr(self.sampler, "set_epoch"):
-                self.sampler.set_epoch(self.epoch)
+            self._set_epoch_on_chain(self.epoch)
             yield from iter(self.sampler)
             self.epoch += 1
 
@@ -168,9 +179,11 @@ class MultiEpochsDataLoaderDDP(torch.utils.data.DataLoader):
         self._DataLoader__initialized = True
 
         self.epoch = epoch
-        self.set_epoch(epoch)
+        # Set initial epoch on the dataset wrapper
+        if hasattr(self.dataset, "set_epoch"):
+            self.dataset.set_epoch(epoch)
 
-        # Create the persistent iterator
+        # Create the persistent iterator (once)
         self.iterator = super().__iter__()
 
     def set_epoch(self, epoch):
@@ -198,7 +211,4 @@ class MultiEpochsDataLoaderDDP(torch.utils.data.DataLoader):
         """Iterate through one epoch of data."""
         for _ in range(len(self)):
             yield next(self.iterator)
-        # Update epoch counters and dataset wrapper for next epoch
         self.epoch += 1
-        if hasattr(self.dataset, "set_epoch"):
-            self.dataset.set_epoch(self.epoch)
