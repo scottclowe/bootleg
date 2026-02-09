@@ -1,0 +1,41 @@
+eval_name: sar
+resume_checkpoint: true
+
+logging:
+  use_wandb: true
+
+data:
+  root_path: ~/datasets/
+  image_folder: imagenet/
+  dataset_name: ImageNet-1k
+  num_classes: 1000
+  resolution: 224
+  num_workers: 16
+
+sar:
+  lr: 0.0001               # actual learning rate (Self-Soupervision ViT-B setting)
+  momentum: 0.9
+  rho: 0.05                # SAM perturbation radius
+  margin_coeff: 0.4        # entropy threshold = margin_coeff * ln(num_classes)
+  reset_constant: 0.2      # EMA threshold for model recovery
+  ema_decay: 0.9
+  skip_last_n_blocks: 3    # skip LN in last N transformer blocks
+  skip_final_norm: true    # skip final norm layer
+  best_head_only: true     # only adapt with IN-1k best head per type
+  eval_datasets:
+    - imagenet-v2
+    - imagenet-r
+    - imagenet-sketch
+  eval_imagenet_c: true
+  imagenet_c_severities: [3, 5]
+  # Evaluate a representative subset of corruptions to save time
+  imagenet_c_corruptions:
+    - gaussian_noise
+    - defocus_blur
+    - snow
+    - contrast
+    - jpeg_compression
+
+optimization:
+  batch_size: 128
+  use_bfloat16: bfloat16
