@@ -40,7 +40,10 @@ ood_detection:
   # Small k: sensitive to local density, good for near-OOD
   # Large k: more robust, better for far-OOD
   knn_k:
+    - 1
+    - 5
     - 10
+    - 20
     - 50
     - 100
 
