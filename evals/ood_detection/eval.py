@@ -708,9 +708,11 @@ def main(
     if use_wandb:
         import wandb
 
-        wandb_run_name = (
-            f"ood_detection__{os.path.basename(pretrain_folder.strip('/'))}" if pretrain_folder else "ood_detection"
-        )
+        pretrain_folder_name = os.path.basename(pretrain_folder.rstrip("/")) if pretrain_folder else ""
+        if eval_tag and pretrain_folder_name:
+            wandb_run_name = f"{eval_tag}__{pretrain_folder_name}"
+        else:
+            wandb_run_name = eval_tag or "ood_detection"
         wandb_run_id = os.environ.get("SLURM_JOB_ID", None)
         if wandb_run_id is not None and os.environ.get("SLURM_CLUSTER_NAME", "") != "":
             wandb_run_id = os.environ["SLURM_CLUSTER_NAME"] + "." + wandb_run_id
