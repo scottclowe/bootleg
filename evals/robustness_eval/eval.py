@@ -371,7 +371,13 @@ def main(
     # -- ENCODER OVERWRITE ARGS
     args_eval.setdefault("encoder", {})
     drop_path_rate = args_eval["encoder"]["drop_path_rate"] = args_eval["encoder"].get("drop_path_rate", 0.0)
-    remove_final_norm = args_eval["encoder"]["remove_final_norm"] = args_eval["encoder"].get("remove_final_norm", False)
+    # Inherit remove_final_norm from probe config if not specified in eval config
+    probe_remove_final_norm = ckpt_config.get("encoder", {}).get("remove_final_norm", False)
+    if "remove_final_norm" not in args_eval["encoder"] and probe_remove_final_norm:
+        logger.info(f"Inherited remove_final_norm={probe_remove_final_norm} from probe config")
+    remove_final_norm = args_eval["encoder"]["remove_final_norm"] = args_eval["encoder"].get(
+        "remove_final_norm", probe_remove_final_norm
+    )
 
     global_seed = args_eval.get("seed", 0)
     random.seed(global_seed)
