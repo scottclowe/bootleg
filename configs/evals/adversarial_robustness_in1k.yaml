@@ -1,0 +1,35 @@
+eval_name: adversarial_robustness
+
+logging:
+  use_wandb: true
+
+data:
+  root_path: ~/datasets/
+  image_folder: imagenet/
+  dataset_name: ImageNet1k
+  num_classes: 1000
+  resolution: 224
+  num_workers: 8
+
+adversarial_robustness:
+  subset_size: 5000
+  best_head_only: true
+  attack_batch_size: 64
+  attacks:
+    - name: fgsm
+      eps: 0.01569        # 4/255
+    - name: pgd
+      eps: 0.01569        # 4/255
+      alpha: 0.00392       # 1/255
+      steps: 20
+    - name: pgd
+      eps: 0.01569
+      alpha: 0.00392
+      steps: 100
+    - name: autoattack
+      eps: 0.01569
+      norm: Linf
+      version: standard
+
+optimization:
+  batch_size: 256          # For clean evaluation only
