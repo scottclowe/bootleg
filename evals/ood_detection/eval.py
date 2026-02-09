@@ -30,8 +30,44 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 import torchvision.datasets as tv_datasets
 import torchvision.transforms as transforms
+from PIL import Image
+from torch.utils.data import Dataset
 
 from evals._common.helper import init_model
+
+
+class FlatImageFolder(Dataset):
+    """Dataset for loading images from a flat folder (no class subfolders).
+
+    Used for OOD datasets like OpenImagesO where all images are in a single folder
+    without class organization. Returns dummy label 0 for all samples.
+    """
+
+    IMG_EXTENSIONS = (".jpg", ".jpeg", ".png", ".ppm", ".bmp", ".pgm", ".tif", ".tiff", ".webp")
+
+    def __init__(self, root: str, transform=None):
+        self.root = root
+        self.transform = transform
+        self.samples = []
+
+        for fname in sorted(os.listdir(root)):
+            if fname.lower().endswith(self.IMG_EXTENSIONS):
+                self.samples.append(os.path.join(root, fname))
+
+        if len(self.samples) == 0:
+            raise RuntimeError(f"Found 0 images in {root}")
+
+    def __len__(self):
+        return len(self.samples)
+
+    def __getitem__(self, idx):
+        path = self.samples[idx]
+        img = Image.open(path).convert("RGB")
+        if self.transform is not None:
+            img = self.transform(img)
+        return img, 0  # Dummy label for OOD samples
+
+
 from evals._common.third_party import load_pretrained_model as load_third_party_model
 from src.datasets.image_dataset import make_image_dataloader
 from src.utils.distributed import init_distributed
@@ -184,8 +220,17 @@ def load_ood_dataset(
     if not os.path.exists(folder):
         raise FileNotFoundError(f"OOD dataset folder not found: {folder}")
 
-    dataset = tv_datasets.ImageFolder(folder, transform=transform)
-    logger.info(f"Loaded OOD dataset '{dataset_name}' with {len(dataset)} samples from {folder}")
+    # Try ImageFolder first (expects class subfolders), fall back to FlatImageFolder
+    try:
+        dataset = tv_datasets.ImageFolder(folder, transform=transform)
+        if len(dataset) == 0:
+            raise RuntimeError("ImageFolder found 0 samples")
+        logger.info(f"Loaded OOD dataset '{dataset_name}' with {len(dataset)} samples from {folder}")
+    except (FileNotFoundError, RuntimeError) as e:
+        # Flat folder structure (no class subfolders) - use FlatImageFolder
+        logger.info(f"ImageFolder failed ({e}), trying flat folder structure")
+        dataset = FlatImageFolder(folder, transform=transform)
+        logger.info(f"Loaded OOD dataset '{dataset_name}' (flat) with {len(dataset)} samples from {folder}")
 
     sampler = torch.utils.data.distributed.DistributedSampler(
         dataset=dataset,

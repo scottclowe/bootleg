@@ -57,11 +57,12 @@ echo "=== Far-OOD Datasets ==="
 
 # iNaturalist OOD subset (10k plant species)
 # Different from full iNaturalist-2021 classification dataset
-# Extracts to iNaturalist/ (matching OpenOOD structure)
-if [ ! -d "iNaturalist" ]; then
+# Extracts to iNaturalistOOD/ (matching OpenOOD structure)
+if [ ! -d "iNaturalistOOD" ]; then
     echo "Downloading iNaturalist OOD..."
     wget -q --show-progress https://zenodo.org/records/10411507/files/iNaturalist.zip
     unzip -q iNaturalist.zip
+    mv iNaturalist iNaturalistOOD
     rm iNaturalist.zip
     echo "iNaturalist OOD downloaded."
 else
@@ -184,7 +185,7 @@ echo "  Near-OOD:"
 echo "    - ssb_hard:       $DATASET_ROOT/ssb_hard/"
 echo "    - ninco:          $DATASET_ROOT/NINCO/"
 echo "  Far-OOD:"
-echo "    - inat_ood:       $DATASET_ROOT/iNaturalist/"
+echo "    - inat_ood:       $DATASET_ROOT/iNaturalistOOD/"
 echo "    - dtd:            $DATASET_ROOT/dtd/images/"
 echo "    - openimage_o:    $DATASET_ROOT/OpenImagesO/images/"
 echo "  Covariate Shift:"
