@@ -373,8 +373,15 @@ def main(
             log_dict[f"knn_dist/id/k{k}/mean"] = knn_results["id"][k]["mean"]
             log_dict[f"knn_dist/id/k{k}/std"] = knn_results["id"][k]["std"]
             log_dict[f"knn_dist/id/k{k}/median"] = knn_results["id"][k]["percentiles"][50]
+            for p, pval in knn_results["id"][k]["percentiles"].items():
+                log_dict[f"knn_dist/id/k{k}/p{p}"] = pval
             for ood_name in knn_results["ood"]:
-                log_dict[f"knn_dist/ood/{ood_name}/k{k}/mean"] = knn_results["ood"][ood_name][k]["mean"]
+                ood_k = knn_results["ood"][ood_name][k]
+                log_dict[f"knn_dist/ood/{ood_name}/k{k}/mean"] = ood_k["mean"]
+                log_dict[f"knn_dist/ood/{ood_name}/k{k}/std"] = ood_k["std"]
+                log_dict[f"knn_dist/ood/{ood_name}/k{k}/median"] = ood_k["percentiles"][50]
+                # Separation: how much further OOD is from ID (higher = better for OOD detection)
+                log_dict[f"knn_dist/ood/{ood_name}/k{k}/mean_gap"] = ood_k["mean"] - knn_results["id"][k]["mean"]
     else:
         knn_indices = None
 
@@ -387,6 +394,12 @@ def main(
         timings["svd"] = time.time() - t0
 
         log_dict["svd/effective_rank"] = results["svd"]["effective_rank"]
+        log_dict["svd/effective_rank_ratio"] = results["svd"]["effective_rank"] / id_features.shape[1]
+        # Variance concentration
+        cumvar = np.cumsum(results["svd"]["explained_variance_ratio"])
+        for pct in [0.5, 0.9, 0.95, 0.99]:
+            idx = int(np.searchsorted(cumvar, pct)) + 1
+            log_dict[f"svd/components_for_{int(pct*100)}pct_var"] = idx
 
     # 3. Hubness analysis
     if "hubness" in analyses:
@@ -405,6 +418,8 @@ def main(
         for k in knn_k_values:
             log_dict[f"hubness/k{k}/skewness"] = results["hubness"][k]["skewness"]
             log_dict[f"hubness/k{k}/max_count"] = results["hubness"][k]["max_count"]
+            log_dict[f"hubness/k{k}/mean_count"] = results["hubness"][k]["mean_count"]
+            log_dict[f"hubness/k{k}/std_count"] = results["hubness"][k]["std_count"]
 
     # 4. Class separation analysis
     if "class_separation" in analyses:
@@ -435,6 +450,9 @@ def main(
 
         log_dict["feature_norms/mean"] = results["feature_norms"]["mean"]
         log_dict["feature_norms/std"] = results["feature_norms"]["std"]
+        log_dict["feature_norms/min"] = results["feature_norms"]["min"]
+        log_dict["feature_norms/max"] = results["feature_norms"]["max"]
+        log_dict["feature_norms/cv"] = results["feature_norms"]["std"] / results["feature_norms"]["mean"]
         log_dict["feature_norms/uniformity"] = results["feature_norms"]["uniformity"]
 
     # 6. Mahalanobis diagnostics
@@ -504,12 +522,17 @@ def main(
 
     # Log to wandb
     if use_wandb:
-        # Replace inf/nan with None for wandb
+        # Filter out inf/nan values
         clean_log = {}
         for k, v in log_dict.items():
             if isinstance(v, float) and (np.isinf(v) or np.isnan(v)):
                 continue
             clean_log[k] = v
+
+        # Use wandb.summary for single-shot eval (no step dimension)
+        wandb.summary.update(clean_log)
+
+        # Also log as a single step for table/chart compatibility
         wandb.log(clean_log)
         wandb.finish(exit_code=0)
 
