@@ -37,11 +37,11 @@ fi
 
 # NINCO (No ImageNet Class Objects)
 # From: https://github.com/j-cb/NINCO
-if [ ! -d "ninco" ]; then
+# Extracts to NINCO/ (matching OpenOOD structure)
+if [ ! -d "NINCO" ]; then
     echo "Downloading NINCO..."
     wget -q --show-progress https://zenodo.org/records/8013288/files/NINCO_all.tar.gz
-    mkdir -p ninco
-    tar -xzf NINCO_all.tar.gz -C ninco
+    tar -xzf NINCO_all.tar.gz
     rm NINCO_all.tar.gz
     echo "NINCO downloaded."
 else
@@ -57,11 +57,11 @@ echo "=== Far-OOD Datasets ==="
 
 # iNaturalist OOD subset (10k plant species)
 # Different from full iNaturalist-2021 classification dataset
-if [ ! -d "iNaturalist_ood" ]; then
+# Extracts to iNaturalist/ (matching OpenOOD structure)
+if [ ! -d "iNaturalist" ]; then
     echo "Downloading iNaturalist OOD..."
     wget -q --show-progress https://zenodo.org/records/10411507/files/iNaturalist.zip
     unzip -q iNaturalist.zip
-    mv iNaturalist iNaturalist_ood
     rm iNaturalist.zip
     echo "iNaturalist OOD downloaded."
 else
@@ -82,12 +82,12 @@ fi
 
 # OpenImage-O
 # From OpenOOD benchmark
-# Note: zip extracts to images/ directly, not openimage_o/images/
-if [ ! -d "openimage_o" ]; then
+# Extracts to OpenImagesO/images/ (matching OpenOOD structure)
+if [ ! -d "OpenImagesO" ]; then
     echo "Downloading OpenImage-O..."
     wget -q --show-progress https://zenodo.org/records/10411507/files/openimage_o.zip
-    mkdir -p openimage_o
-    unzip -q openimage_o.zip -d openimage_o
+    mkdir -p OpenImagesO
+    unzip -q openimage_o.zip -d OpenImagesO
     rm openimage_o.zip
     echo "OpenImage-O downloaded."
 else
@@ -179,14 +179,14 @@ fi
 echo ""
 echo "=== Download Complete ==="
 echo ""
-echo "Dataset locations:"
+echo "Dataset locations (matching OpenOOD structure):"
 echo "  Near-OOD:"
 echo "    - ssb_hard:       $DATASET_ROOT/ssb_hard/"
-echo "    - ninco:          $DATASET_ROOT/ninco/NINCO/"
+echo "    - ninco:          $DATASET_ROOT/NINCO/"
 echo "  Far-OOD:"
-echo "    - inat_ood:       $DATASET_ROOT/iNaturalist_ood/"
+echo "    - inat_ood:       $DATASET_ROOT/iNaturalist/"
 echo "    - dtd:            $DATASET_ROOT/dtd/images/"
-echo "    - openimage_o:    $DATASET_ROOT/openimage_o/images/"
+echo "    - openimage_o:    $DATASET_ROOT/OpenImagesO/images/"
 echo "  Covariate Shift:"
 echo "    - imagenet_a:     $DATASET_ROOT/imagenet-a/"
 echo "    - imagenet_o:     $DATASET_ROOT/imagenet-o/"

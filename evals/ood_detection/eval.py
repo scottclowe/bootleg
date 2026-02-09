@@ -62,13 +62,13 @@ OOD_DATASETS = {
         "description": "SSB-hard (Semantic Shift Benchmark - hard split)",
     },
     "ninco": {
-        "folder": "ninco/NINCO",
+        "folder": "NINCO",
         "category": "near_ood",
         "description": "NINCO (No ImageNet Class Objects)",
     },
     # Far-OOD (different domain)
     "inat_ood": {
-        "folder": "iNaturalist_ood",
+        "folder": "iNaturalistOOD",
         "category": "far_ood",
         "description": "iNaturalist OOD subset (10k plant species)",
     },
@@ -78,7 +78,7 @@ OOD_DATASETS = {
         "description": "Describable Textures Dataset",
     },
     "openimage_o": {
-        "folder": "openimage_o/images",
+        "folder": "OpenImagesO/images",
         "category": "far_ood",
         "description": "OpenImage-O (curated OOD from OpenImages)",
     },
