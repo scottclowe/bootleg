@@ -709,8 +709,16 @@ def main(
         import wandb
 
         pretrain_folder_name = os.path.basename(pretrain_folder.rstrip("/")) if pretrain_folder else ""
-        if eval_tag and pretrain_folder_name:
-            wandb_run_name = f"{eval_tag}__{pretrain_folder_name}"
+        # Use checkpoint name (without extension) as identifier when it's more
+        # specific than the folder name (e.g. third-party models where folder is
+        # just "mae" but checkpoint is "mae_pretrain_vit_base").
+        ckp_stem = os.path.splitext(os.path.splitext(ckp_fname)[0])[0] if ckp_fname else ""
+        if ckp_stem and ckp_stem not in ("checkpoint", "latest"):
+            pretrain_id = ckp_stem
+        else:
+            pretrain_id = pretrain_folder_name
+        if eval_tag and pretrain_id:
+            wandb_run_name = f"{eval_tag}__{pretrain_id}"
         else:
             wandb_run_name = eval_tag or "ood_detection"
         wandb_run_id = os.environ.get("SLURM_JOB_ID", None)
