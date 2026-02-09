@@ -64,6 +64,12 @@ pp = pprint.PrettyPrinter(indent=4)
 
 DEFAULT_NORMALIZATION = ((0.485, 0.456, 0.406), (0.229, 0.224, 0.225))
 
+
+class iNaturalistOOD(iNaturalist):
+
+    target_dir = "iNaturalist_ood"
+
+
 # OOD dataset configurations
 # Datasets with pytorch_ood_class use pytorch-ood (with auto-download)
 # Datasets with folder use ImageFolder (for datasets not in pytorch-ood)
@@ -81,7 +87,7 @@ OOD_DATASETS = {
     },
     # Far-OOD (different domain)
     "inat_ood": {
-        "pytorch_ood_class": iNaturalist,
+        "pytorch_ood_class": iNaturalistOOD,
         "category": "far_ood",
         "description": "iNaturalist OOD subset (10k plant species)",
     },
