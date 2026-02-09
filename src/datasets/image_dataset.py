@@ -20,6 +20,20 @@ from .imagenet1k import ImageNet, ImageNetSubset
 logger = getLogger()
 
 
+class LabelRemapper:
+    """Picklable callable to remap labels via a dictionary.
+
+    Used as target_transform for datasets like ImageNet-V2 where class folder
+    names are lexicographically sorted strings that need remapping to numeric indices.
+    """
+
+    def __init__(self, mapping: dict):
+        self.mapping = mapping
+
+    def __call__(self, y):
+        return self.mapping[y]
+
+
 def worker_seed_fn(worker_id):
     r"""
     Seed builtin :mod:`random` and :mod:`numpy`.
@@ -135,7 +149,7 @@ def make_image_dataset(
         # labels. Detect this and remap to numeric class indices.
         if all(c.isdigit() for c in dataset.classes):
             lex_to_numeric = {i: int(name) for i, name in enumerate(dataset.classes)}
-            dataset.target_transform = lambda y: lex_to_numeric[y]
+            dataset.target_transform = LabelRemapper(lex_to_numeric)
         logger.info("ImageNet-V2 dataset created")
 
     elif u_dataset_name in {"imagenetr", "imagenetrendition"}:
