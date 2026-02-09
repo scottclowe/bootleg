@@ -5,6 +5,7 @@ filelock
 h5py
 numpy
 opencv-python
+pytorch-ood
 pyyaml
 scikit-learn
 submitit>=1.5.4
