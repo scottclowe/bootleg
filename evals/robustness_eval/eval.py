@@ -254,6 +254,17 @@ def main(
     probe_config = probe_ckpt.get("config", {})
     probe_pretrain = probe_config.get("pretrain", {})
 
+    # Infer model name from probe config when using third-party checkpoint
+    if third_party_checkpoint is not None and pretrained_checkpoint is None:
+        pretrained_checkpoint = probe_pretrain.get("checkpoint")
+        if pretrained_checkpoint:
+            logger.info(f"Inferred model name from probe config: {pretrained_checkpoint}")
+        else:
+            raise ValueError(
+                "--third-party-checkpoint requires --pretrained-checkpoint (model name), "
+                "and probe config does not contain checkpoint info."
+            )
+
     # Infer encoder checkpoint from probe config if not provided
     if pretrained_checkpoint is None and third_party_checkpoint is None:
         probe_folder = probe_pretrain.get("folder")
