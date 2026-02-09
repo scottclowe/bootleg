@@ -782,7 +782,6 @@ def main(
     timeout=None,
     pretrained_checkpoint=None,
     third_party_checkpoint=None,
-    probe_checkpoint=None,
 ):
     """Main entry point for CAPI-style semantic segmentation evaluation."""
 

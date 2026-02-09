@@ -65,7 +65,6 @@ def main(
     resume_preempt=False,
     third_party_checkpoint=None,
     pretrained_checkpoint=None,
-    probe_checkpoint=None,
     **kwargs,
 ):
     logger.info(f"Running evaluation: {eval_name}")
@@ -78,6 +77,5 @@ def main(
         resume_preempt=resume_preempt,
         third_party_checkpoint=third_party_checkpoint,
         pretrained_checkpoint=pretrained_checkpoint,
-        probe_checkpoint=probe_checkpoint,
         **kwargs,
     )

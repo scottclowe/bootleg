@@ -31,7 +31,6 @@ def main(
     timeout=None,
     pretrained_checkpoint=None,
     third_party_checkpoint=None,
-    probe_checkpoint=None,
 ) -> dict:
     """
     Main entry point for embedding correlation evaluation.

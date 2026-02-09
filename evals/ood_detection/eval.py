@@ -452,7 +452,6 @@ def main(
     timeout=None,
     pretrained_checkpoint=None,
     third_party_checkpoint=None,
-    probe_checkpoint=None,
 ):
     """
     Main entry point for OOD detection evaluation.
@@ -664,13 +663,10 @@ def main(
     if not ood_loaders:
         raise RuntimeError("No OOD datasets could be loaded. Check dataset paths.")
 
-    # -- Load classifier if provided (for energy score)
+    # -- Energy score requires a classifier (not yet implemented)
     classifier = None
-    if probe_checkpoint is not None and "energy" in methods:
-        logger.info(f"Loading classifier from: {probe_checkpoint}")
-        _probe_ckpt = torch.load(probe_checkpoint, map_location="cpu")  # noqa: F841
-        # TODO: Load classifier from probe checkpoint
-        logger.warning("Classifier loading not yet implemented, skipping energy method")
+    if "energy" in methods:
+        logger.warning("Energy method requires classifier - not yet implemented, skipping")
 
     # -- log/checkpointing paths
     folder = os.path.join(pretrain_folder, "ood_detection/") if pretrain_folder else "ood_detection/"

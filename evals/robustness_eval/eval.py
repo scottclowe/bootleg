@@ -243,21 +243,18 @@ def main(
     timeout=None,
     pretrained_checkpoint=None,
     third_party_checkpoint=None,  # Optional override, otherwise auto-detected
-    probe_checkpoint=None,  # Deprecated, use pretrained_checkpoint instead
 ):
     # ----------------------------------------------------------------------- #
     # Load probe/fine-tuned checkpoint
     # ----------------------------------------------------------------------- #
 
-    # Support both --pretrained-checkpoint and legacy --probe-checkpoint
-    checkpoint_path = pretrained_checkpoint or probe_checkpoint
-    if checkpoint_path is None:
+    if pretrained_checkpoint is None:
         raise ValueError(
             "--pretrained-checkpoint is required. Provide a path to a trained probe or fine-tuned checkpoint."
         )
-    logger.info(f"Loading checkpoint from: {checkpoint_path}")
+    logger.info(f"Loading checkpoint from: {pretrained_checkpoint}")
 
-    ckpt = torch.load(checkpoint_path, map_location="cpu")
+    ckpt = torch.load(pretrained_checkpoint, map_location="cpu")
     ckpt_config = ckpt.get("config", {})
     ckpt_pretrain = ckpt_config.get("pretrain", {})
 
@@ -580,7 +577,7 @@ def main(
     # -- log/checkpointing paths
     # Use checkpoint directory as base (not pretrain folder) since there can be
     # multiple probes/fine-tunes per pretrained checkpoint
-    ckpt_folder = os.path.dirname(checkpoint_path)
+    ckpt_folder = os.path.dirname(pretrained_checkpoint)
     folder = os.path.join(ckpt_folder, "robustness_eval/")
     if eval_tag is not None:
         folder = os.path.join(folder, eval_tag)
@@ -588,19 +585,19 @@ def main(
         os.makedirs(folder, exist_ok=True)
 
     # -- Checkpoint for resuming after preemption
-    progress_checkpoint_path = os.path.join(folder, "robustness-checkpoint.pth.tar")
+    progress_pretrained_checkpoint = os.path.join(folder, "robustness-checkpoint.pth.tar")
     resume_checkpoint = resume_preempt or args_eval.get("resume_checkpoint", False)
     saved_state = None
-    if resume_checkpoint and os.path.exists(progress_checkpoint_path):
-        logger.info(f"Loading progress checkpoint from {progress_checkpoint_path}")
-        saved_state = torch.load(progress_checkpoint_path, map_location="cpu")
+    if resume_checkpoint and os.path.exists(progress_pretrained_checkpoint):
+        logger.info(f"Loading progress checkpoint from {progress_pretrained_checkpoint}")
+        saved_state = torch.load(progress_pretrained_checkpoint, map_location="cpu")
         logger.info(f"  Completed datasets: {saved_state.get('completed_datasets', [])}")
         logger.info(f"  Completed corruptions: {len(saved_state.get('completed_corruptions', []))}")
 
     def save_progress_checkpoint(state):
         if rank == 0:
-            torch.save(state, progress_checkpoint_path)
-            logger.info(f"Progress checkpoint saved to {progress_checkpoint_path}")
+            torch.save(state, progress_pretrained_checkpoint)
+            logger.info(f"Progress checkpoint saved to {progress_pretrained_checkpoint}")
 
     # Synchronize all ranks before wandb.init to prevent timeout issues.
     # wandb.init can block for a long time on rank 0, causing other ranks to timeout
@@ -1010,8 +1007,8 @@ def main(
         wandb.finish(exit_code=0)
 
     # Clean up progress checkpoint on successful completion
-    if rank == 0 and os.path.exists(progress_checkpoint_path):
-        os.remove(progress_checkpoint_path)
-        logger.info(f"Removed progress checkpoint: {progress_checkpoint_path}")
+    if rank == 0 and os.path.exists(progress_pretrained_checkpoint):
+        os.remove(progress_pretrained_checkpoint)
+        logger.info(f"Removed progress checkpoint: {progress_pretrained_checkpoint}")
 
     logger.info("Robustness evaluation complete!")

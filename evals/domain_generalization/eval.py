@@ -252,7 +252,6 @@ def main(
     timeout=None,
     pretrained_checkpoint=None,
     third_party_checkpoint=None,
-    probe_checkpoint=None,
 ):
 
     if third_party_checkpoint is not None:
