@@ -347,6 +347,7 @@ def main(
         ["imagenet-v2", "imagenet-r", "imagenet-sketch", "imagenet-a", "imagenet-c"],
     )
     imagenet_c_severities = args_robustness.get("imagenet_c_severities", [1, 2, 3, 4, 5])
+    best_head_only = args_robustness.get("best_head_only", True)
 
     # -- OPTIMIZATION (only for AMP dtype and batch size)
     args_opt = args_eval.get("optimization", {})
@@ -711,6 +712,23 @@ def main(
     for ctype, (acc, _idx, code) in in1k_best_per_type.items():
         logger.info(f"  {ctype}: {acc:.2f}% ({code})")
 
+    # -- Optionally reduce to only the IN-1k-best head per type for shifted evals
+    if best_head_only:
+        best_indices = sorted({idx for _, idx, _ in in1k_best_per_type.values()})
+        logger.info(f"best_head_only=True: using {len(best_indices)} heads (of {len(classifiers)}) for shifted evals")
+        # Build index mapping: new position -> old position
+        idx_old_to_new = {old: new for new, old in enumerate(best_indices)}
+        rob_classifiers = [classifiers[i] for i in best_indices]
+        rob_classifiers_kwargs = [classifiers_kwargs[i] for i in best_indices]
+        # Remap in1k_best_per_type indices
+        rob_in1k_best_per_type = {}
+        for ctype, (acc, old_idx, code) in in1k_best_per_type.items():
+            rob_in1k_best_per_type[ctype] = (acc, idx_old_to_new[old_idx], code)
+    else:
+        rob_classifiers = classifiers
+        rob_classifiers_kwargs = classifiers_kwargs
+        rob_in1k_best_per_type = in1k_best_per_type
+
     # ===================================================================== #
     # Step 2: Evaluate on robustness datasets with dual tracking
     # ===================================================================== #
@@ -736,7 +754,7 @@ def main(
             logger.info(f"Evaluating on {eval_ds}...")
             accs = evaluate_dataset(
                 encoder=encoder,
-                classifiers=classifiers,
+                classifiers=rob_classifiers,
                 device=device,
                 dataset_name=eval_ds,
                 root_path=root_path,
@@ -754,19 +772,19 @@ def main(
             # Track per-type metrics
             robustness_results[eval_ds] = {}
             for ctype in classifier_types:
-                type_indices = [i for i, ck in enumerate(classifiers_kwargs) if ck["classifier_type"] == ctype]
+                type_indices = [i for i, ck in enumerate(rob_classifiers_kwargs) if ck["classifier_type"] == ctype]
                 type_accs = [accs[i] for i in type_indices]
 
                 # Best on this dataset
                 best_idx_in_type = type_accs.index(max(type_accs))
                 best_idx = type_indices[best_idx_in_type]
                 best_acc = type_accs[best_idx_in_type]
-                best_code = classifiers_kwargs[best_idx]["classifier_code"]
+                best_code = rob_classifiers_kwargs[best_idx]["classifier_code"]
 
                 # IN-1k-best head's performance on this dataset
-                in1k_best_idx = in1k_best_per_type[ctype][1]
+                in1k_best_idx = rob_in1k_best_per_type[ctype][1]
                 in1k_best_acc = accs[in1k_best_idx]
-                in1k_best_code = in1k_best_per_type[ctype][2]
+                in1k_best_code = rob_in1k_best_per_type[ctype][2]
 
                 robustness_results[eval_ds][ctype] = {
                     "best_acc": best_acc,
@@ -804,7 +822,7 @@ def main(
                 try:
                     accs = evaluate_dataset(
                         encoder=encoder,
-                        classifiers=classifiers,
+                        classifiers=rob_classifiers,
                         device=device,
                         dataset_name=ds_key,
                         root_path=root_path,
@@ -824,16 +842,18 @@ def main(
                     result_key = f"imagenet_c_{corruption_type}_{severity}"
                     robustness_results[result_key] = {}
                     for ctype in classifier_types:
-                        type_indices = [i for i, ck in enumerate(classifiers_kwargs) if ck["classifier_type"] == ctype]
+                        type_indices = [
+                            i for i, ck in enumerate(rob_classifiers_kwargs) if ck["classifier_type"] == ctype
+                        ]
                         type_accs = [accs[i] for i in type_indices]
                         best_idx_in_type = type_accs.index(max(type_accs))
                         best_idx = type_indices[best_idx_in_type]
-                        in1k_best_idx = in1k_best_per_type[ctype][1]
+                        in1k_best_idx = rob_in1k_best_per_type[ctype][1]
                         robustness_results[result_key][ctype] = {
                             "best_acc": type_accs[best_idx_in_type],
-                            "best_head": classifiers_kwargs[best_idx]["classifier_code"],
+                            "best_head": rob_classifiers_kwargs[best_idx]["classifier_code"],
                             "in1k_best_acc": accs[in1k_best_idx],
-                            "in1k_best_head": in1k_best_per_type[ctype][2],
+                            "in1k_best_head": rob_in1k_best_per_type[ctype][2],
                         }
 
                     logger.info(f"ImageNet-C {corruption_type} sev={severity}: {[f'{a:.2f}%' for a in accs]}")
@@ -864,8 +884,8 @@ def main(
             robustness_results["CE"][corruption_type] = {}
 
             for ctype in classifier_types:
-                type_indices = [i for i, ck in enumerate(classifiers_kwargs) if ck["classifier_type"] == ctype]
-                in1k_best_idx = in1k_best_per_type[ctype][1]
+                type_indices = [i for i, ck in enumerate(rob_classifiers_kwargs) if ck["classifier_type"] == ctype]
+                in1k_best_idx = rob_in1k_best_per_type[ctype][1]
 
                 # Best head per severity for this corruption
                 best_sev_errors = []
