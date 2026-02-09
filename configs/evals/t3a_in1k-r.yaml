@@ -14,7 +14,7 @@ data:
 
 t3a:
   filter_k: 100
-  best_head_only: false
+  best_head_only: true
   eval_datasets:
     - imagenet-r
 
