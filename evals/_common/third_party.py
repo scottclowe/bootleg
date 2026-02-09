@@ -7,7 +7,8 @@ Supports:
 - CaPI (Cluster and Predict latent patches) models from Meta
 - DINOv2 models from Meta
 - Franca (DINOv2 + CyclicMask) models from Valeo.ai
-- Supervised ViT models from timm (ImageNet pretrained)
+- timm ViT models (ImageNet pretrained, supervised, DeiT, AugReg, etc.)
+- torchvision ViT models (supervised, SWAG, etc.)
 """
 
 import logging
@@ -22,8 +23,10 @@ from .franca.api import load_pretrained_model as load_franca_model
 from .franca.api import model_name_to_url as franca_models
 from .mae.api import load_pretrained_model as load_mae_model
 from .mae.api import model_name_to_url as mae_models
-from .supervised import get_available_models as supervised_models
-from .supervised import load_pretrained_model as load_supervised_model
+from .timm_vit import get_available_models as timm_models
+from .timm_vit import load_pretrained_model as load_timm_model
+from .torchvision_vit import get_available_models as torchvision_models
+from .torchvision_vit import load_pretrained_model as load_torchvision_model
 
 logger = logging.getLogger(__name__)
 
@@ -38,8 +41,10 @@ MODEL_TYPE_ALIASES = {
     "dinov2": "dinov2",
     "dino2": "dinov2",
     "franca": "franca",
-    "supervised": "supervised",
-    "timm": "supervised",
+    "timm": "timm",
+    "supervised": "timm",  # backward compat alias
+    "torchvision": "torchvision",
+    "tv": "torchvision",
 }
 
 # Prefixes used to auto-detect model type from checkpoint name
@@ -49,7 +54,8 @@ MODEL_TYPE_PREFIXES = {
     "capi": ["capi_"],
     "dinov2": ["dinov2_"],
     "franca": ["franca_"],
-    "supervised": ["vit_", "deit_", "deit3_"],
+    "timm": ["vit_", "deit_", "deit3_"],
+    "torchvision": ["tv_vit_", "tv_deit_"],
 }
 
 
@@ -190,8 +196,18 @@ def load_pretrained_model(
             device=device,
             download=download,
         )
-    elif model_type == "supervised":
-        model, config = load_supervised_model(
+    elif model_type == "timm":
+        model, config = load_timm_model(
+            model_name=model_name,
+            img_size=img_size,
+            drop_path=drop_path,
+            global_pool=global_pool,
+            device=device,
+            download=download,
+            num_classes=num_classes,
+        )
+    elif model_type == "torchvision":
+        model, config = load_torchvision_model(
             model_name=model_name,
             img_size=img_size,
             drop_path=drop_path,
@@ -240,7 +256,8 @@ def get_available_models(model_type=None):
         "capi": list(capi_models.keys()),
         "dinov2": list(dinov2_models.keys()),
         "franca": list(franca_models.keys()),
-        "supervised": list(supervised_models().keys()),
+        "timm": list(timm_models().keys()),
+        "torchvision": list(torchvision_models().keys()),
     }
 
     if model_type is not None:

@@ -120,19 +120,22 @@ IMAGENET_A_CLASS_INDICES = [
 # fmt: on
 
 
-class TimmBuiltinClassifier(torch.nn.Module):
-    """Wraps a timm model's built-in classification head for direct evaluation.
+class BuiltinClassifier(torch.nn.Module):
+    """Wraps a third-party model's built-in classification head for direct evaluation.
 
-    Uses ``model.forward_head()`` which applies: pool → fc_norm → head_drop → head (Linear).
+    Calls ``encoder.forward_head(features)`` which applies the model's classification
+    pipeline. Works with both timm (SupervisedViTWrapper) and torchvision
+    (TorchvisionViTWrapper) models.
+
     Input is ``(B, seq_len, D)`` features from ``forward_features()``, output is ``(B, num_classes)``.
     """
 
-    def __init__(self, timm_model):
+    def __init__(self, encoder):
         super().__init__()
-        self.timm_model = timm_model
+        self.encoder = encoder
 
     def forward(self, features):
-        return self.timm_model.forward_head(features)
+        return self.encoder.forward_head(features)
 
 
 def make_eval_transform(resolution, normalization=None):
@@ -573,7 +576,7 @@ def main(
     # -- Initialize classifiers
     if is_direct_model:
         # Use the model's built-in classification head
-        builtin_classifier = TimmBuiltinClassifier(encoder.model)
+        builtin_classifier = BuiltinClassifier(encoder)
         builtin_classifier = builtin_classifier.to(device)
         builtin_classifier.eval()
         classifiers = [builtin_classifier]

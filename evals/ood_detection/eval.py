@@ -575,26 +575,13 @@ def main(
 
     # -- Initialize encoder
     if third_party_checkpoint is not None:
-        # Check if it's a supervised model
-        if third_party_checkpoint.lower() == "supervised":
-            from evals._common.supervised import (
-                load_pretrained_model as load_supervised_model,
-            )
-
-            encoder, pretraining_info = load_supervised_model(
-                model_name=pretrained_checkpoint or "vit_base_patch16_224.augreg_in21k_ft_in1k",
-                img_size=resolution,
-                drop_path=drop_path_rate,
-                device=device,
-            )
-        else:
-            encoder, pretraining_info = load_third_party_model(
-                model_type=third_party_checkpoint,
-                model_name=pretrained_checkpoint or ckp_fname,
-                img_size=resolution,
-                device=device,
-                checkpoint_key=checkpoint_key,
-            )
+        encoder, pretraining_info = load_third_party_model(
+            model_type=third_party_checkpoint,
+            model_name=pretrained_checkpoint or ckp_fname,
+            img_size=resolution,
+            device=device,
+            checkpoint_key=checkpoint_key,
+        )
     else:
         encoder, pretraining_info = init_model(
             crop_size=resolution,

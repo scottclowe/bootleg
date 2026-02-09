@@ -1,7 +1,8 @@
 """
-API for loading supervised pretrained vision models from timm.
+API for loading pretrained ViT models from timm.
 
-Provides access to ImageNet-supervised ViT models for comparison with SSL methods.
+Provides access to timm ViT models (supervised, DeiT, AugReg, etc.) for comparison
+with SSL methods.
 
 References
 ----------
@@ -160,6 +161,10 @@ class SupervisedViTWrapper(nn.Module):
 
         reps["final"] = x
         return reps
+
+    def forward_head(self, features: torch.Tensor) -> torch.Tensor:
+        """Apply the classification head to features from forward_features()."""
+        return self.model.forward_head(features)
 
     def get_classifier(self) -> nn.Module:
         """Get the classification head."""
