@@ -173,6 +173,7 @@ def load_pretrained_model(
     global_pool: bool = False,
     device: Optional[torch.device] = None,
     download: bool = True,
+    num_classes: int = 0,
 ) -> Tuple[nn.Module, dict]:
     """
     Load a pretrained supervised vision model from timm.
@@ -191,6 +192,9 @@ def load_pretrained_model(
         Device to load model on.
     download : bool, default=True
         Whether to download weights if not present.
+    num_classes : int, default=0
+        Number of output classes. Use 0 for feature extraction mode (removes
+        classification head). Use 1000 to keep the pretrained ImageNet-1k head.
 
     Returns
     -------
@@ -233,7 +237,7 @@ def load_pretrained_model(
         model = timm.create_model(
             model_name,
             pretrained=download,
-            num_classes=0,  # Feature extraction mode
+            num_classes=num_classes,
             drop_path_rate=drop_path,
             img_size=img_size,
         )
@@ -247,7 +251,7 @@ def load_pretrained_model(
     model.eval()
 
     # Wrap the model
-    wrapper = SupervisedViTWrapper(model, num_classes=0)
+    wrapper = SupervisedViTWrapper(model, num_classes=num_classes)
 
     # Extract patch size from model name or model config
     patch_size = 16  # Default
@@ -280,6 +284,7 @@ def load_pretrained_model(
         "use_rope": False,
         "use_layer_scale": False,
         "dataset_name": dataset_name,
+        "num_classes": num_classes,
     }
 
     if device is not None:

@@ -120,6 +120,21 @@ IMAGENET_A_CLASS_INDICES = [
 # fmt: on
 
 
+class TimmBuiltinClassifier(torch.nn.Module):
+    """Wraps a timm model's built-in classification head for direct evaluation.
+
+    Uses ``model.forward_head()`` which applies: pool → fc_norm → head_drop → head (Linear).
+    Input is ``(B, seq_len, D)`` features from ``forward_features()``, output is ``(B, num_classes)``.
+    """
+
+    def __init__(self, timm_model):
+        super().__init__()
+        self.timm_model = timm_model
+
+    def forward(self, features):
+        return self.timm_model.forward_head(features)
+
+
 def make_eval_transform(resolution, normalization=None):
     """Create evaluation transform (resize + center crop + normalize)."""
     if normalization is None:
@@ -251,63 +266,80 @@ def main(
         raise ValueError(
             "--pretrained-checkpoint is required. Provide a path to a trained probe or fine-tuned checkpoint."
         )
-    logger.info(f"Loading checkpoint from: {pretrained_checkpoint}")
 
-    ckpt = torch.load(pretrained_checkpoint, map_location="cpu")
-    ckpt_config = ckpt.get("config", {})
-    ckpt_pretrain = ckpt_config.get("pretrain", {})
+    # Detect direct model evaluation mode: third-party model type is specified
+    # and pretrained_checkpoint is a model name rather than a file path.
+    is_direct_model = third_party_checkpoint is not None and not os.path.isfile(pretrained_checkpoint)
+    if is_direct_model:
+        logger.info(f"Direct model evaluation mode: type={third_party_checkpoint}, model={pretrained_checkpoint}")
 
-    # Detect if this is a fine-tuned checkpoint (has encoder weights) vs frozen probe (no encoder)
-    is_finetuned = "encoder" in ckpt
-    if is_finetuned:
-        logger.info("Detected fine-tuned checkpoint (contains encoder weights)")
+    if not is_direct_model:
+        logger.info(f"Loading checkpoint from: {pretrained_checkpoint}")
 
-    # For frozen probes, infer encoder info from checkpoint config
-    # For fine-tuned models, encoder is in the checkpoint itself
-    if not is_finetuned:
-        encoder_folder = ckpt_pretrain.get("folder", "")
-        encoder_ckp = ckpt_pretrain.get("checkpoint", "")
+        ckpt = torch.load(pretrained_checkpoint, map_location="cpu")
+        ckpt_config = ckpt.get("config", {})
+        ckpt_pretrain = ckpt_config.get("pretrain", {})
 
-        if not encoder_folder or not encoder_ckp:
-            raise ValueError("Checkpoint does not contain encoder path info (corrupted or incompatible checkpoint).")
+    if is_direct_model:
+        is_finetuned = False
+        ckpt = None
+        ckpt_config = {}
+        ckpt_pretrain = {}
+        args_eval.setdefault("pretrain", {})
+    else:
+        # Detect if this is a fine-tuned checkpoint (has encoder weights) vs frozen probe (no encoder)
+        is_finetuned = "encoder" in ckpt
+        if is_finetuned:
+            logger.info("Detected fine-tuned checkpoint (contains encoder weights)")
 
-        # Auto-detect third-party models from folder structure
-        # Third-party checkpoints have folder like "dinov2/vit_base_patch14" or "mae/vit_base_patch16"
-        # Our checkpoints have folder like "/path/to/pretrain/folder"
-        from evals._common.third_party import MODEL_TYPE_ALIASES
+        # For frozen probes, infer encoder info from checkpoint config
+        # For fine-tuned models, encoder is in the checkpoint itself
+        if not is_finetuned:
+            encoder_folder = ckpt_pretrain.get("folder", "")
+            encoder_ckp = ckpt_pretrain.get("checkpoint", "")
 
-        folder_parts = encoder_folder.split("/")
-        if folder_parts and folder_parts[0].lower() in MODEL_TYPE_ALIASES:
-            # This is a third-party model
-            detected_third_party = folder_parts[0].lower()
-            if third_party_checkpoint is None:
-                third_party_checkpoint = detected_third_party
-                logger.info(f"Auto-detected third-party model type: {third_party_checkpoint}")
-            elif third_party_checkpoint.lower() != detected_third_party:
-                logger.warning(
-                    f"--third-party-checkpoint={third_party_checkpoint} overrides "
-                    f"auto-detected type={detected_third_party}"
+            if not encoder_folder or not encoder_ckp:
+                raise ValueError(
+                    "Checkpoint does not contain encoder path info (corrupted or incompatible checkpoint)."
                 )
 
-    # Validate checkpoint_key matches checkpoint config if specified in eval config
-    eval_checkpoint_key = args_eval.get("pretrain", {}).get("checkpoint_key")
-    ckpt_checkpoint_key = ckpt_pretrain.get("checkpoint_key")
-    if eval_checkpoint_key is not None and ckpt_checkpoint_key is not None:
-        if eval_checkpoint_key != ckpt_checkpoint_key:
-            raise ValueError(
-                f"checkpoint_key mismatch!\n"
-                f"  Eval config specifies: {eval_checkpoint_key}\n"
-                f"  Checkpoint was trained with: {ckpt_checkpoint_key}\n"
-                f"Remove checkpoint_key from eval config to inherit from checkpoint."
-            )
+            # Auto-detect third-party models from folder structure
+            # Third-party checkpoints have folder like "dinov2/vit_base_patch14" or "mae/vit_base_patch16"
+            # Our checkpoints have folder like "/path/to/pretrain/folder"
+            from evals._common.third_party import MODEL_TYPE_ALIASES
 
-    # Apply pretrain config from checkpoint
-    args_eval.setdefault("pretrain", {})
-    if not is_finetuned:
-        args_eval["pretrain"]["folder"] = ckpt_pretrain.get("folder", "")
-        args_eval["pretrain"]["checkpoint"] = ckpt_pretrain.get("checkpoint", "")
-        encoder_path = f"{args_eval['pretrain']['folder']}/{args_eval['pretrain']['checkpoint']}"
-        logger.info(f"Using encoder from checkpoint config: {encoder_path}")
+            folder_parts = encoder_folder.split("/")
+            if folder_parts and folder_parts[0].lower() in MODEL_TYPE_ALIASES:
+                # This is a third-party model
+                detected_third_party = folder_parts[0].lower()
+                if third_party_checkpoint is None:
+                    third_party_checkpoint = detected_third_party
+                    logger.info(f"Auto-detected third-party model type: {third_party_checkpoint}")
+                elif third_party_checkpoint.lower() != detected_third_party:
+                    logger.warning(
+                        f"--third-party-checkpoint={third_party_checkpoint} overrides "
+                        f"auto-detected type={detected_third_party}"
+                    )
+
+        # Validate checkpoint_key matches checkpoint config if specified in eval config
+        eval_checkpoint_key = args_eval.get("pretrain", {}).get("checkpoint_key")
+        ckpt_checkpoint_key = ckpt_pretrain.get("checkpoint_key")
+        if eval_checkpoint_key is not None and ckpt_checkpoint_key is not None:
+            if eval_checkpoint_key != ckpt_checkpoint_key:
+                raise ValueError(
+                    f"checkpoint_key mismatch!\n"
+                    f"  Eval config specifies: {eval_checkpoint_key}\n"
+                    f"  Checkpoint was trained with: {ckpt_checkpoint_key}\n"
+                    f"Remove checkpoint_key from eval config to inherit from checkpoint."
+                )
+
+        # Apply pretrain config from checkpoint
+        args_eval.setdefault("pretrain", {})
+        if not is_finetuned:
+            args_eval["pretrain"]["folder"] = ckpt_pretrain.get("folder", "")
+            args_eval["pretrain"]["checkpoint"] = ckpt_pretrain.get("checkpoint", "")
+            encoder_path = f"{args_eval['pretrain']['folder']}/{args_eval['pretrain']['checkpoint']}"
+            logger.info(f"Using encoder from checkpoint config: {encoder_path}")
 
     # ----------------------------------------------------------------------- #
     #  PASSED IN PARAMS FROM CONFIG FILE
@@ -323,8 +355,8 @@ def main(
     patch_size = args_pretrain.get("patch_size", None)
     cls_tokens = args_pretrain.get("cls_tokens", None)
     reg_tokens = args_pretrain.get("reg_tokens", None)
-    pretrain_folder = args_pretrain["folder"]
-    ckp_fname = args_pretrain["checkpoint"]
+    pretrain_folder = args_pretrain.get("folder", "")
+    ckp_fname = args_pretrain.get("checkpoint", "")
     use_sdpa = args_pretrain["use_sdpa"] = args_pretrain.get("use_sdpa", ckpt_pretrain.get("use_sdpa", True))
     eval_in_chans = args_pretrain.get("eval_in_chans", None)
     adapt_patch_embed = args_pretrain.get("adapt_patch_embed", None)
@@ -415,13 +447,29 @@ def main(
     if rank > 0:
         logger.setLevel(logging.ERROR)
         use_wandb = False
-    if not classifiers_kwargs:
+    if not classifiers_kwargs and not is_direct_model:
         raise ValueError(
             "No classifiers configuration found. Specify in eval config or ensure probe checkpoint contains config."
         )
 
     # -- Initialize encoder
-    if is_finetuned:
+    if is_direct_model:
+        # Load third-party model with its built-in classification head
+        encoder, pretraining_info = load_third_party_model(
+            model_type=third_party_checkpoint,
+            model_name=pretrained_checkpoint,
+            img_size=resolution,
+            device=device,
+            checkpoint_key=checkpoint_key,
+            num_classes=num_classes,
+        )
+        if remove_final_norm:
+            is_post_norm = getattr(encoder, "layer_norm_first", True) is False
+            if is_post_norm:
+                logger.warning("Skipping remove_final_norm for POST-norm model")
+            else:
+                encoder.norm = torch.nn.Identity()
+    elif is_finetuned:
         # For fine-tuned checkpoints, load encoder from the checkpoint itself
         from src.models import vision_transformer as vit
 
@@ -522,73 +570,95 @@ def main(
     if reg_tokens is None:
         reg_tokens = args_eval["pretrain"]["reg_tokens"] = config_meta.get("reg_tokens", 0)
 
-    # -- Initialize classifiers and load weights from probe checkpoint
-    classifiers = []
-    classifiers_kwargs_use = []
-    classifier_state_dicts = ckpt["classifiers"]
+    # -- Initialize classifiers
+    if is_direct_model:
+        # Use the model's built-in classification head
+        builtin_classifier = TimmBuiltinClassifier(encoder.model)
+        builtin_classifier = builtin_classifier.to(device)
+        builtin_classifier.eval()
+        classifiers = [builtin_classifier]
+        classifier_code = f"builtin_{pretrained_checkpoint}"
+        classifiers_kwargs = [
+            {
+                "classifier_type": "builtin",
+                "classifier_type_sh": "builtin",
+                "classifier_code": classifier_code,
+            }
+        ]
+        logger.info(f"Using built-in classification head: {classifier_code}")
+    else:
+        # Load weights from probe checkpoint
+        classifiers = []
+        classifiers_kwargs_use = []
+        classifier_state_dicts = ckpt["classifiers"]
 
-    sd_idx = 0  # Separate index for state dicts (skipped classifiers have no state dict)
-    for ckwargs in classifiers_kwargs:
-        classifier, classifier_codes = make_classifier_head(
-            classifier_type=ckwargs["classifier_type"],
-            ckwargs=ckwargs,
-            encoder=encoder,
-            num_cls_tokens=cls_tokens,
-            num_reg_tokens=reg_tokens,
-            num_classes=num_classes,
-        )
-        if classifier is None:
-            logger.info(f"Skipping classifier {ckwargs['classifier_type']} (not valid for this encoder)")
-            continue
+        sd_idx = 0  # Separate index for state dicts (skipped classifiers have no state dict)
+        for ckwargs in classifiers_kwargs:
+            classifier, classifier_codes = make_classifier_head(
+                classifier_type=ckwargs["classifier_type"],
+                ckwargs=ckwargs,
+                encoder=encoder,
+                num_cls_tokens=cls_tokens,
+                num_reg_tokens=reg_tokens,
+                num_classes=num_classes,
+            )
+            if classifier is None:
+                logger.info(f"Skipping classifier {ckwargs['classifier_type']} (not valid for this encoder)")
+                continue
 
-        if sd_idx >= len(classifier_state_dicts):
+            if sd_idx >= len(classifier_state_dicts):
+                raise ValueError(
+                    f"More valid classifier configs than checkpoint state dicts ({len(classifier_state_dicts)}). "
+                    f"Ensure the eval config matches the probe checkpoint."
+                )
+
+            classifier_type, classifier_type_sh, classifier_code = classifier_codes
+            ckwargs["classifier_type"] = classifier_type
+            ckwargs["classifier_type_sh"] = classifier_type_sh
+
+            # Load pretrained weights
+            classifier.load_state_dict(classifier_state_dicts[sd_idx], strict=True)
+            sd_idx += 1
+            classifier = classifier.to(device)
+            classifier.eval()
+            classifiers.append(classifier)
+
+            # Build classifier code for identification
+            lr_code = f"{ckwargs.get('lr_ref', 0)}"
+            if ckwargs.get("lr_start") is not None and ckwargs["lr_start"] != ckwargs.get("lr_ref"):
+                lr_code = f"{ckwargs['lr_start']},{lr_code}"
+            if ckwargs.get("lr_final") is not None and ckwargs["lr_final"] != ckwargs.get("lr_ref"):
+                lr_code = f"{lr_code},{ckwargs['lr_final']}"
+            wd_code = f"{ckwargs.get('wd_ref', 0)}"
+            if ckwargs.get("start_wd") is not None and ckwargs["start_wd"] != ckwargs.get("wd_ref"):
+                wd_code = f"{ckwargs['start_wd']},{wd_code}"
+            if ckwargs.get("wd_final") is not None and ckwargs["wd_final"] != ckwargs.get("wd_ref"):
+                wd_code = f"{wd_code},{ckwargs['wd_final']}"
+            classifier_code = f"{classifier_code}_lr{lr_code}_wd{wd_code}_wu{ckwargs.get('warmup', 0)}"
+            ckwargs["classifier_code"] = classifier_code
+            classifiers_kwargs_use.append(ckwargs)
+
+        classifiers_kwargs = classifiers_kwargs_use
+
+        if sd_idx != len(classifier_state_dicts):
             raise ValueError(
-                f"More valid classifier configs than checkpoint state dicts ({len(classifier_state_dicts)}). "
+                f"Mismatch between valid classifier configs ({sd_idx}) "
+                f"and checkpoint state dicts ({len(classifier_state_dicts)}). "
                 f"Ensure the eval config matches the probe checkpoint."
             )
 
-        classifier_type, classifier_type_sh, classifier_code = classifier_codes
-        ckwargs["classifier_type"] = classifier_type
-        ckwargs["classifier_type_sh"] = classifier_type_sh
-
-        # Load pretrained weights
-        classifier.load_state_dict(classifier_state_dicts[sd_idx], strict=True)
-        sd_idx += 1
-        classifier = classifier.to(device)
-        classifier.eval()
-        classifiers.append(classifier)
-
-        # Build classifier code for identification
-        lr_code = f"{ckwargs.get('lr_ref', 0)}"
-        if ckwargs.get("lr_start") is not None and ckwargs["lr_start"] != ckwargs.get("lr_ref"):
-            lr_code = f"{ckwargs['lr_start']},{lr_code}"
-        if ckwargs.get("lr_final") is not None and ckwargs["lr_final"] != ckwargs.get("lr_ref"):
-            lr_code = f"{lr_code},{ckwargs['lr_final']}"
-        wd_code = f"{ckwargs.get('wd_ref', 0)}"
-        if ckwargs.get("start_wd") is not None and ckwargs["start_wd"] != ckwargs.get("wd_ref"):
-            wd_code = f"{ckwargs['start_wd']},{wd_code}"
-        if ckwargs.get("wd_final") is not None and ckwargs["wd_final"] != ckwargs.get("wd_ref"):
-            wd_code = f"{wd_code},{ckwargs['wd_final']}"
-        classifier_code = f"{classifier_code}_lr{lr_code}_wd{wd_code}_wu{ckwargs.get('warmup', 0)}"
-        ckwargs["classifier_code"] = classifier_code
-        classifiers_kwargs_use.append(ckwargs)
-
-    classifiers_kwargs = classifiers_kwargs_use
-
-    if sd_idx != len(classifier_state_dicts):
-        raise ValueError(
-            f"Mismatch between valid classifier configs ({sd_idx}) "
-            f"and checkpoint state dicts ({len(classifier_state_dicts)}). "
-            f"Ensure the eval config matches the probe checkpoint."
-        )
-
-    logger.info(f"Loaded {len(classifiers)} classifiers from checkpoint")
+        logger.info(f"Loaded {len(classifiers)} classifiers from checkpoint")
 
     # -- log/checkpointing paths
     # Use checkpoint directory as base (not pretrain folder) since there can be
     # multiple probes/fine-tunes per pretrained checkpoint
-    ckpt_folder = os.path.dirname(pretrained_checkpoint)
-    folder = os.path.join(ckpt_folder, "robustness_eval/")
+    if is_direct_model:
+        # For direct model evaluation, use logging folder or current directory
+        ckpt_folder = args_logging.get("folder", ".")
+        folder = os.path.join(ckpt_folder, "robustness_eval", pretrained_checkpoint)
+    else:
+        ckpt_folder = os.path.dirname(pretrained_checkpoint)
+        folder = os.path.join(ckpt_folder, "robustness_eval/")
     if eval_tag is not None:
         folder = os.path.join(folder, eval_tag)
     if not os.path.exists(folder):
@@ -621,9 +691,12 @@ def main(
         import wandb
 
         # Include checkpoint folder name in wandb run name to distinguish between different checkpoints
-        ckpt_folder_name = os.path.basename(ckpt_folder.rstrip("/"))
-        pretrain_folder_name = os.path.basename(pretrain_folder.rstrip("/"))
-        wandb_run_name = f"{eval_tag}__{ckpt_folder_name}__{pretrain_folder_name}"
+        if is_direct_model:
+            wandb_run_name = f"{eval_tag}__{pretrained_checkpoint}"
+        else:
+            ckpt_folder_name = os.path.basename(ckpt_folder.rstrip("/"))
+            pretrain_folder_name = os.path.basename(pretrain_folder.rstrip("/"))
+            wandb_run_name = f"{eval_tag}__{ckpt_folder_name}__{pretrain_folder_name}"
         wandb_run_id = os.environ.get("SLURM_JOB_ID", None)
         if wandb_run_id is not None and os.environ.get("SLURM_CLUSTER_NAME", "") != "":
             wandb_run_id = os.environ["SLURM_CLUSTER_NAME"] + "." + wandb_run_id

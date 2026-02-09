@@ -97,6 +97,7 @@ def load_pretrained_model(
     device=None,
     download=True,
     checkpoint_key="target_encoder",
+    num_classes=0,
 ):
     """
     Load a pretrained third-party vision model.
@@ -197,6 +198,7 @@ def load_pretrained_model(
             global_pool=global_pool,
             device=device,
             download=download,
+            num_classes=num_classes,
         )
     else:
         raise ValueError(f"Unsupported model type: {model_type}")
