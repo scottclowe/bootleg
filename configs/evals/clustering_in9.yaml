@@ -1,0 +1,20 @@
+eval_name: clustering_eval
+
+logging:
+  use_wandb: true
+
+data:
+  root_path: ~/datasets/
+  resolution: 224
+  batch_size: 128
+  num_workers: 8
+
+clustering:
+  pca_dim: 200
+  umap_dim: 50
+  umap_n_neighbors: 30
+  methods: [kmeans, agglomerative]
+  datasets: [in9original, in9mixedrand, in9mixedsame, in9onlyfg, in9nofg]
+
+optimization:
+  use_bfloat16: true

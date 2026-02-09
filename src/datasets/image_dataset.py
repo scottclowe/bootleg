@@ -160,6 +160,20 @@ def make_image_dataset(
         )
         logger.info("ImageNet-R dataset created")
 
+    elif u_dataset_name in {"imagenetrrendition", "imagenetrenditionrendition"}:
+        from .imagenet_r import ImageNetRRendition
+
+        r_folder = image_folder if image_folder else "imagenet-r"
+        dataset = ImageNetRRendition(os.path.join(root_path, r_folder), transform=transform)
+        logger.info("ImageNet-R (rendition labels) dataset created")
+
+    elif u_dataset_name in {"imagenetrjoint", "imagenetrenditionjoint"}:
+        from .imagenet_r import ImageNetRJoint
+
+        r_folder = image_folder if image_folder else "imagenet-r"
+        dataset = ImageNetRJoint(os.path.join(root_path, r_folder), transform=transform)
+        logger.info("ImageNet-R (joint labels) dataset created")
+
     elif u_dataset_name == "imagenetsketch":
         sketch_folder = image_folder if image_folder else "imagenet-sketch"
         dataset = torchvision.datasets.ImageFolder(
@@ -183,6 +197,35 @@ def make_image_dataset(
             transform=transform,
         )
         logger.info("ImageNet-O dataset created")
+
+    elif u_dataset_name.startswith("in9"):
+        bg_root = os.path.join(root_path, image_folder if image_folder else "in9_bg_challenge")
+        if u_dataset_name in {"in9", "in9original"}:
+            variant_dir = "original"
+        elif u_dataset_name in {"in9l", "in9large"}:
+            variant_dir = "in9l"
+        elif u_dataset_name == "in9mixednext":
+            variant_dir = "mixed_next"
+        elif u_dataset_name == "in9mixedrand":
+            variant_dir = "mixed_rand"
+        elif u_dataset_name == "in9mixedsame":
+            variant_dir = "mixed_same"
+        elif u_dataset_name == "in9nofg":
+            variant_dir = "no_fg"
+        elif u_dataset_name == "in9onlybgb":
+            variant_dir = "only_bg_b"
+        elif u_dataset_name == "in9onlybgt":
+            variant_dir = "only_bg_t"
+        elif u_dataset_name == "in9onlyfg":
+            variant_dir = "only_fg"
+        else:
+            raise ValueError(f"Unrecognised IN-9 variant: {dataset_name}")
+        split = "train" if training else "val"
+        dataset = torchvision.datasets.ImageFolder(
+            os.path.join(bg_root, variant_dir, split),
+            transform=transform,
+        )
+        logger.info(f"IN-9 ({variant_dir}/{split}) dataset created")
 
     elif u_dataset_name in {"galileo"}:
         from .galileo import GalileoDataset

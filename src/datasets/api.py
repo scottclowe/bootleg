@@ -87,6 +87,18 @@ def image_dataset_sizes(dataset):
         img_size = None
         num_channels = 3
 
+    elif dataset in ["imagenetrrendition", "imagenetrenditionrendition"]:
+        # Approximate; actual count depends on filenames (~12-17 types)
+        num_classes = 17
+        img_size = None
+        num_channels = 3
+
+    elif dataset in ["imagenetrjoint", "imagenetrenditionjoint"]:
+        # Approximate; actual count depends on (class, rendition) combinations
+        num_classes = 2000
+        img_size = None
+        num_channels = 3
+
     elif dataset == "imageneta":
         num_classes = 200
         img_size = None
