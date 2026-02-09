@@ -27,7 +27,7 @@ sar:
     - imagenet-r
     - imagenet-sketch
     - imagenet-c
-  imagenet_c_severities: [3, 5]
+  imagenet_c_severities: [5]
   # Evaluate a representative subset of corruptions to save time
   imagenet_c_corruptions:
     - gaussian_noise

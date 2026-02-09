@@ -17,7 +17,7 @@ t3a:
   best_head_only: true
   eval_datasets:
     - imagenet-c
-  imagenet_c_severities: [3, 5]
+  imagenet_c_severities: [5]
 
 optimization:
   batch_size: 256
