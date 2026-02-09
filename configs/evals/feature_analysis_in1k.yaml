@@ -1,0 +1,54 @@
+eval_name: feature_analysis
+
+logging:
+  use_wandb: true
+
+data:
+  root_path: ~/datasets/
+  image_folder: imagenet/
+  num_classes: 1000
+  resolution: 224
+  num_workers: 16
+
+feature_analysis:
+  # Which analyses to run (default: all)
+  analyses:
+    - knn_distances
+    - svd
+    - hubness
+    - class_separation
+    - feature_norms
+    - mahalanobis
+
+  # kNN k values for distance and hubness analyses
+  knn_k_values:
+    - 1
+    - 10
+    - 50
+    - 100
+
+  # Number of ID training samples to use
+  id_subset_size: 50000
+
+  # Histogram resolution for distribution analyses
+  histogram_bins: 200
+
+  # OOD datasets for kNN distance comparison
+  near_ood_datasets:
+    - ssb_hard
+    - ninco
+
+  far_ood_datasets:
+    - inat_ood
+    - dtd
+    - openimage_o
+
+  covariate_shift_datasets:
+    - imagenet_v2
+    - imagenet_r
+    - imagenet_sketch
+    - imagenet_es
+
+optimization:
+  batch_size: 256
+  use_bfloat16: true
