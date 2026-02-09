@@ -308,6 +308,7 @@ def main(
             )
 
     # Now apply the checkpoint overrides
+    args_eval.setdefault("pretrain", {})
     if third_party_checkpoint is not None:
         logger.info(
             f"Using third-party checkpoint override: {third_party_checkpoint} with checkpoint {pretrained_checkpoint}"
