@@ -1,13 +1,17 @@
 """
-Robustness evaluation: evaluate pretrained probes on shifted test sets.
+Robustness evaluation: evaluate frozen probes or fine-tuned models on shifted test sets.
 
-Evaluates a frozen pretrained encoder with pretrained classifier heads on:
+Supports two checkpoint types:
+- Frozen probe checkpoints: encoder loaded separately from pretrain checkpoint (inferred from config)
+- Fine-tuned checkpoints: encoder weights included in the checkpoint itself
+
+Evaluates on:
 - ImageNet-1k (clean validation)
 - ImageNet-V2 (reproduction shift)
 - ImageNet-R (rendition shift, 200 classes)
 - ImageNet-Sketch (sketch domain shift)
 - ImageNet-A (natural adversarial examples, 200 classes)
-- ImageNet-C (15 corruption types x 5 severities)
+- ImageNet-C (19 corruption types x 5 severities)
 
 Reports top-1 accuracy on each shifted set and mCE for ImageNet-C.
 
@@ -238,96 +242,76 @@ def main(
     resume_preempt=False,
     timeout=None,
     pretrained_checkpoint=None,
-    third_party_checkpoint=None,
-    probe_checkpoint=None,
+    third_party_checkpoint=None,  # Optional override, otherwise auto-detected
+    probe_checkpoint=None,  # Deprecated, use pretrained_checkpoint instead
 ):
     # ----------------------------------------------------------------------- #
-    # Load probe checkpoint first to infer/validate encoder path
+    # Load probe/fine-tuned checkpoint
     # ----------------------------------------------------------------------- #
 
-    probe_checkpoint_path = probe_checkpoint or args_eval.get("probe_checkpoint")
-    if probe_checkpoint_path is None:
-        raise ValueError("--probe-checkpoint is required. Provide a path to a trained probe checkpoint.")
-    logger.info(f"Loading probe checkpoint from: {probe_checkpoint_path}")
+    # Support both --pretrained-checkpoint and legacy --probe-checkpoint
+    checkpoint_path = pretrained_checkpoint or probe_checkpoint
+    if checkpoint_path is None:
+        raise ValueError(
+            "--pretrained-checkpoint is required. Provide a path to a trained probe or fine-tuned checkpoint."
+        )
+    logger.info(f"Loading checkpoint from: {checkpoint_path}")
 
-    probe_ckpt = torch.load(probe_checkpoint_path, map_location="cpu")
-    probe_config = probe_ckpt.get("config", {})
-    probe_pretrain = probe_config.get("pretrain", {})
+    ckpt = torch.load(checkpoint_path, map_location="cpu")
+    ckpt_config = ckpt.get("config", {})
+    ckpt_pretrain = ckpt_config.get("pretrain", {})
 
     # Detect if this is a fine-tuned checkpoint (has encoder weights) vs frozen probe (no encoder)
-    is_finetuned = "encoder" in probe_ckpt
+    is_finetuned = "encoder" in ckpt
     if is_finetuned:
         logger.info("Detected fine-tuned checkpoint (contains encoder weights)")
 
-    # For frozen probes, we need to load encoder from pretrain checkpoint
+    # For frozen probes, infer encoder info from checkpoint config
     # For fine-tuned models, encoder is in the checkpoint itself
     if not is_finetuned:
-        # Infer model name from probe config when using third-party checkpoint
-        if third_party_checkpoint is not None and pretrained_checkpoint is None:
-            pretrained_checkpoint = probe_pretrain.get("checkpoint")
-            if pretrained_checkpoint:
-                logger.info(f"Inferred model name from probe config: {pretrained_checkpoint}")
-            else:
-                raise ValueError(
-                    "--third-party-checkpoint requires --pretrained-checkpoint (model name), "
-                    "and probe config does not contain checkpoint info."
+        encoder_folder = ckpt_pretrain.get("folder", "")
+        encoder_ckp = ckpt_pretrain.get("checkpoint", "")
+
+        if not encoder_folder or not encoder_ckp:
+            raise ValueError("Checkpoint does not contain encoder path info (corrupted or incompatible checkpoint).")
+
+        # Auto-detect third-party models from folder structure
+        # Third-party checkpoints have folder like "dinov2/vit_base_patch14" or "mae/vit_base_patch16"
+        # Our checkpoints have folder like "/path/to/pretrain/folder"
+        from evals._common.third_party import MODEL_TYPE_ALIASES
+
+        folder_parts = encoder_folder.split("/")
+        if folder_parts and folder_parts[0].lower() in MODEL_TYPE_ALIASES:
+            # This is a third-party model
+            detected_third_party = folder_parts[0].lower()
+            if third_party_checkpoint is None:
+                third_party_checkpoint = detected_third_party
+                logger.info(f"Auto-detected third-party model type: {third_party_checkpoint}")
+            elif third_party_checkpoint.lower() != detected_third_party:
+                logger.warning(
+                    f"--third-party-checkpoint={third_party_checkpoint} overrides "
+                    f"auto-detected type={detected_third_party}"
                 )
 
-        # Infer encoder checkpoint from probe config if not provided
-        if pretrained_checkpoint is None and third_party_checkpoint is None:
-            probe_folder = probe_pretrain.get("folder")
-            probe_ckp = probe_pretrain.get("checkpoint")
-            if probe_folder and probe_ckp:
-                pretrained_checkpoint = os.path.join(probe_folder, probe_ckp)
-                logger.info(f"Inferred encoder checkpoint from probe config: {pretrained_checkpoint}")
-            else:
-                raise ValueError(
-                    "No --pretrained-checkpoint provided and probe checkpoint does not contain encoder path. "
-                    "Please provide --pretrained-checkpoint explicitly."
-                )
-
-        # Validate encoder checkpoint matches probe config if both are provided
-        if pretrained_checkpoint is not None and probe_pretrain:
-            probe_encoder_path = os.path.join(
-                probe_pretrain.get("folder", ""),
-                probe_pretrain.get("checkpoint", ""),
-            )
-            # Normalize paths for comparison
-            cli_path = os.path.normpath(os.path.expanduser(pretrained_checkpoint))
-            probe_path = os.path.normpath(os.path.expanduser(probe_encoder_path))
-            if cli_path != probe_path:
-                raise ValueError(
-                    f"Encoder checkpoint mismatch!\n"
-                    f"  --pretrained-checkpoint: {cli_path}\n"
-                    f"  Probe was trained with:  {probe_path}\n"
-                    f"Use the same encoder the probe was trained on, or omit --pretrained-checkpoint to auto-infer."
-                )
-
-    # Validate checkpoint_key matches probe config if specified in eval config
+    # Validate checkpoint_key matches checkpoint config if specified in eval config
     eval_checkpoint_key = args_eval.get("pretrain", {}).get("checkpoint_key")
-    probe_checkpoint_key = probe_pretrain.get("checkpoint_key")
-    if eval_checkpoint_key is not None and probe_checkpoint_key is not None:
-        if eval_checkpoint_key != probe_checkpoint_key:
+    ckpt_checkpoint_key = ckpt_pretrain.get("checkpoint_key")
+    if eval_checkpoint_key is not None and ckpt_checkpoint_key is not None:
+        if eval_checkpoint_key != ckpt_checkpoint_key:
             raise ValueError(
                 f"checkpoint_key mismatch!\n"
                 f"  Eval config specifies: {eval_checkpoint_key}\n"
-                f"  Probe was trained with: {probe_checkpoint_key}\n"
-                f"Remove checkpoint_key from eval config to inherit from probe checkpoint."
+                f"  Checkpoint was trained with: {ckpt_checkpoint_key}\n"
+                f"Remove checkpoint_key from eval config to inherit from checkpoint."
             )
 
-    # Now apply the checkpoint overrides
+    # Apply pretrain config from checkpoint
     args_eval.setdefault("pretrain", {})
-    if third_party_checkpoint is not None:
-        logger.info(
-            f"Using third-party checkpoint override: {third_party_checkpoint} with checkpoint {pretrained_checkpoint}"
-        )
-        args_eval["pretrain"]["folder"] = os.path.join(str(third_party_checkpoint), pretrained_checkpoint)
-        args_eval["pretrain"]["checkpoint"] = pretrained_checkpoint
-    elif pretrained_checkpoint is not None:
-        logger.info(f"Using pretrained checkpoint: {pretrained_checkpoint}")
-        pretrain_folder, ckp_fname = os.path.split(pretrained_checkpoint)
-        args_eval["pretrain"]["folder"] = pretrain_folder
-        args_eval["pretrain"]["checkpoint"] = ckp_fname
+    if not is_finetuned:
+        args_eval["pretrain"]["folder"] = ckpt_pretrain.get("folder", "")
+        args_eval["pretrain"]["checkpoint"] = ckpt_pretrain.get("checkpoint", "")
+        encoder_path = f"{args_eval['pretrain']['folder']}/{args_eval['pretrain']['checkpoint']}"
+        logger.info(f"Using encoder from checkpoint config: {encoder_path}")
 
     # ----------------------------------------------------------------------- #
     #  PASSED IN PARAMS FROM CONFIG FILE
@@ -337,7 +321,7 @@ def main(
     # Inherit checkpoint_key and use_sdpa from probe config if not specified in eval config
     args_pretrain = args_eval["pretrain"]
     checkpoint_key = args_pretrain["checkpoint_key"] = args_pretrain.get(
-        "checkpoint_key", probe_pretrain.get("checkpoint_key", "target_encoder")
+        "checkpoint_key", ckpt_pretrain.get("checkpoint_key", "target_encoder")
     )
     model_name = args_pretrain.get("model_name", None)
     patch_size = args_pretrain.get("patch_size", None)
@@ -345,7 +329,7 @@ def main(
     reg_tokens = args_pretrain.get("reg_tokens", None)
     pretrain_folder = args_pretrain["folder"]
     ckp_fname = args_pretrain["checkpoint"]
-    use_sdpa = args_pretrain["use_sdpa"] = args_pretrain.get("use_sdpa", probe_pretrain.get("use_sdpa", True))
+    use_sdpa = args_pretrain["use_sdpa"] = args_pretrain.get("use_sdpa", ckpt_pretrain.get("use_sdpa", True))
     eval_in_chans = args_pretrain.get("eval_in_chans", None)
     adapt_patch_embed = args_pretrain.get("adapt_patch_embed", None)
     pretrained_path = os.path.join(pretrain_folder, ckp_fname)
@@ -382,7 +366,7 @@ def main(
     # Get classifiers config from probe checkpoint if not specified in eval config
     classifiers_kwargs = args_eval.get("classifiers", [])
     if not classifiers_kwargs:
-        classifiers_kwargs = probe_config.get("classifiers", [])
+        classifiers_kwargs = ckpt_config.get("classifiers", [])
 
     # -- ENCODER OVERWRITE ARGS
     args_eval.setdefault("encoder", {})
@@ -439,8 +423,8 @@ def main(
         from src.models import vision_transformer as vit
 
         # Get architecture parameters from the fine-tune config's pretrain section
-        ft_pretrain = probe_pretrain
-        ft_meta = probe_config.get("meta", ft_pretrain)  # Fallback to pretrain for older configs
+        ft_pretrain = ckpt_pretrain
+        ft_meta = ckpt_config.get("meta", ft_pretrain)  # Fallback to pretrain for older configs
 
         # Build encoder args from checkpoint config
         encoder_model_name = model_name or ft_meta.get("model_name") or ft_pretrain.get("model_name")
@@ -465,7 +449,7 @@ def main(
         encoder = vit.__dict__[encoder_model_name](**encoder_args)
 
         # Load encoder weights from checkpoint
-        encoder_state_dict = probe_ckpt["encoder"]
+        encoder_state_dict = ckpt["encoder"]
         encoder_state_dict = {k.replace("module.", ""): v for k, v in encoder_state_dict.items()}
         msg = encoder.load_state_dict(encoder_state_dict, strict=True)
         logger.info(f"Loaded encoder weights from fine-tuned checkpoint with msg: {msg}")
@@ -475,9 +459,9 @@ def main(
 
         encoder.to(device)
         pretraining_info = {
-            "epoch": probe_ckpt.get("epoch", 0),
-            "config": probe_config,
-            "run_id": probe_ckpt.get("run_id", None),
+            "epoch": ckpt.get("epoch", 0),
+            "config": ckpt_config,
+            "run_id": ckpt.get("run_id", None),
         }
     elif third_party_checkpoint is not None:
         encoder, pretraining_info = load_third_party_model(
@@ -538,7 +522,7 @@ def main(
     # -- Initialize classifiers and load weights from probe checkpoint
     classifiers = []
     classifiers_kwargs_use = []
-    classifier_state_dicts = probe_ckpt["classifiers"]
+    classifier_state_dicts = ckpt["classifiers"]
 
     if len(classifiers_kwargs) != len(classifier_state_dicts):
         raise ValueError(
@@ -585,13 +569,13 @@ def main(
         classifiers_kwargs_use.append(ckwargs)
 
     classifiers_kwargs = classifiers_kwargs_use
-    logger.info(f"Loaded {len(classifiers)} classifiers from probe checkpoint")
+    logger.info(f"Loaded {len(classifiers)} classifiers from checkpoint")
 
     # -- log/checkpointing paths
-    # Use probe checkpoint directory as base (not pretrain folder) since there can be
-    # multiple probes per pretrained checkpoint
-    probe_folder = os.path.dirname(probe_checkpoint_path)
-    folder = os.path.join(probe_folder, "robustness_eval/")
+    # Use checkpoint directory as base (not pretrain folder) since there can be
+    # multiple probes/fine-tunes per pretrained checkpoint
+    ckpt_folder = os.path.dirname(checkpoint_path)
+    folder = os.path.join(ckpt_folder, "robustness_eval/")
     if eval_tag is not None:
         folder = os.path.join(folder, eval_tag)
     if not os.path.exists(folder):
@@ -608,10 +592,10 @@ def main(
     if use_wandb:
         import wandb
 
-        # Include probe folder name in wandb run name to distinguish between different probes
-        probe_folder_name = os.path.basename(probe_folder.rstrip("/"))
+        # Include checkpoint folder name in wandb run name to distinguish between different checkpoints
+        ckpt_folder_name = os.path.basename(ckpt_folder.rstrip("/"))
         pretrain_folder_name = os.path.basename(pretrain_folder.rstrip("/"))
-        wandb_run_name = f"{eval_tag}__{probe_folder_name}__{pretrain_folder_name}"
+        wandb_run_name = f"{eval_tag}__{ckpt_folder_name}__{pretrain_folder_name}"
         wandb_run_id = os.environ.get("SLURM_JOB_ID", None)
         if wandb_run_id is not None and os.environ.get("SLURM_CLUSTER_NAME", "") != "":
             wandb_run_id = os.environ["SLURM_CLUSTER_NAME"] + "." + wandb_run_id
