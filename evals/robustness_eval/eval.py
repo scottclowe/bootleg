@@ -469,7 +469,7 @@ def main(
     elif third_party_checkpoint is not None:
         encoder, pretraining_info = load_third_party_model(
             model_type=third_party_checkpoint,
-            model_name=pretrained_checkpoint,
+            model_name=ckp_fname,
             img_size=resolution,
             device=device,
             checkpoint_key=checkpoint_key,
