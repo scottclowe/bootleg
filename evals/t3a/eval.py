@@ -458,29 +458,29 @@ def main(
         if is_finetuned:
             logger.info("Detected fine-tuned checkpoint (contains encoder weights)")
 
-        if not is_finetuned:
-            encoder_folder = ckpt_pretrain.get("folder", "")
-            encoder_ckp = ckpt_pretrain.get("checkpoint", "")
+        # Auto-detect third-party model type from pretrain folder path
+        # (applies to both fine-tuned and probe checkpoints)
+        encoder_folder = ckpt_pretrain.get("folder", "")
+        from evals._common.third_party import MODEL_TYPE_ALIASES
 
+        folder_parts = encoder_folder.split("/") if encoder_folder else []
+        if folder_parts and folder_parts[0].lower() in MODEL_TYPE_ALIASES:
+            detected_third_party = folder_parts[0].lower()
+            if third_party_checkpoint is None:
+                third_party_checkpoint = detected_third_party
+                logger.info(f"Auto-detected third-party model type: {third_party_checkpoint}")
+            elif third_party_checkpoint.lower() != detected_third_party:
+                logger.warning(
+                    f"--third-party-checkpoint={third_party_checkpoint} overrides "
+                    f"auto-detected type={detected_third_party}"
+                )
+
+        if not is_finetuned:
+            encoder_ckp = ckpt_pretrain.get("checkpoint", "")
             if not encoder_folder or not encoder_ckp:
                 raise ValueError(
                     "Checkpoint does not contain encoder path info (corrupted or incompatible checkpoint)."
                 )
-
-            # Auto-detect third-party models from folder structure
-            from evals._common.third_party import MODEL_TYPE_ALIASES
-
-            folder_parts = encoder_folder.split("/")
-            if folder_parts and folder_parts[0].lower() in MODEL_TYPE_ALIASES:
-                detected_third_party = folder_parts[0].lower()
-                if third_party_checkpoint is None:
-                    third_party_checkpoint = detected_third_party
-                    logger.info(f"Auto-detected third-party model type: {third_party_checkpoint}")
-                elif third_party_checkpoint.lower() != detected_third_party:
-                    logger.warning(
-                        f"--third-party-checkpoint={third_party_checkpoint} overrides "
-                        f"auto-detected type={detected_third_party}"
-                    )
 
         # Validate checkpoint_key
         eval_checkpoint_key = args_eval.get("pretrain", {}).get("checkpoint_key")
@@ -636,37 +636,63 @@ def main(
             else:
                 encoder.norm = torch.nn.Identity()
     elif is_finetuned:
-        from src.models import vision_transformer as vit
-
         ft_pretrain = ckpt_pretrain
         ft_meta = ckpt_config.get("meta", ft_pretrain)
 
         encoder_model_name = model_name or ft_meta.get("model_name") or ft_pretrain.get("model_name")
-        encoder_args = {
-            "img_size": resolution,
-            "patch_size": patch_size or ft_pretrain.get("patch_size"),
-            "cls_tokens": (
-                cls_tokens if cls_tokens is not None else ft_meta.get("cls_tokens", ft_pretrain.get("cls_tokens", 0))
-            ),
-            "reg_tokens": (
-                reg_tokens if reg_tokens is not None else ft_meta.get("reg_tokens", ft_pretrain.get("reg_tokens", 0))
-            ),
-            "use_rope": ft_meta.get("use_rope", ft_pretrain.get("use_rope", False)),
-            "use_layer_scale": ft_meta.get("use_layer_scale", ft_pretrain.get("use_layer_scale", False)),
-            "use_sdpa": use_sdpa,
-            "drop_path_rate": drop_path_rate,
-        }
-        if eval_in_chans is not None:
-            encoder_args["in_chans"] = eval_in_chans
 
-        logger.info(f"Creating encoder {encoder_model_name} from fine-tuned checkpoint config")
-        encoder = vit.__dict__[encoder_model_name](**encoder_args)
+        if third_party_checkpoint is not None:
+            # Fine-tuned third-party model: create architecture via third-party loader
+            logger.info(
+                f"Creating third-party encoder {encoder_model_name} (type={third_party_checkpoint}) "
+                f"from fine-tuned checkpoint"
+            )
+            encoder, _ = load_third_party_model(
+                model_type=third_party_checkpoint,
+                model_name=encoder_model_name,
+                img_size=resolution,
+                device=device,
+                checkpoint_key=checkpoint_key,
+            )
+            if remove_final_norm:
+                is_post_norm = getattr(encoder, "layer_norm_first", True) is False
+                if is_post_norm:
+                    logger.warning("Skipping remove_final_norm for POST-norm model")
+                else:
+                    encoder.norm = torch.nn.Identity()
+        else:
+            from src.models import vision_transformer as vit
 
-        # Apply remove_final_norm BEFORE loading state dict so the model
-        # structure matches the checkpoint (which was saved without norm params).
-        if remove_final_norm:
-            encoder.norm = torch.nn.Identity()
+            encoder_args = {
+                "img_size": resolution,
+                "patch_size": patch_size or ft_pretrain.get("patch_size"),
+                "cls_tokens": (
+                    cls_tokens
+                    if cls_tokens is not None
+                    else ft_meta.get("cls_tokens", ft_pretrain.get("cls_tokens", 0))
+                ),
+                "reg_tokens": (
+                    reg_tokens
+                    if reg_tokens is not None
+                    else ft_meta.get("reg_tokens", ft_pretrain.get("reg_tokens", 0))
+                ),
+                "use_rope": ft_meta.get("use_rope", ft_pretrain.get("use_rope", False)),
+                "use_layer_scale": ft_meta.get("use_layer_scale", ft_pretrain.get("use_layer_scale", False)),
+                "use_sdpa": use_sdpa,
+                "drop_path_rate": drop_path_rate,
+            }
+            if eval_in_chans is not None:
+                encoder_args["in_chans"] = eval_in_chans
 
+            logger.info(f"Creating encoder {encoder_model_name} from fine-tuned checkpoint config")
+            encoder = vit.__dict__[encoder_model_name](**encoder_args)
+
+            # Apply remove_final_norm BEFORE loading state dict so the model
+            # structure matches the checkpoint (which was saved without norm params).
+            if remove_final_norm:
+                encoder.norm = torch.nn.Identity()
+
+        # Load fine-tuned weights (overriding pretrained weights for third-party models)
         encoder_state_dict = ckpt["encoder"]
         encoder_state_dict = {k.replace("module.", ""): v for k, v in encoder_state_dict.items()}
         msg = encoder.load_state_dict(encoder_state_dict, strict=True)
