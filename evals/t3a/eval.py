@@ -654,12 +654,8 @@ def main(
                 device=device,
                 checkpoint_key=checkpoint_key,
             )
-            if remove_final_norm:
-                is_post_norm = getattr(encoder, "layer_norm_first", True) is False
-                if is_post_norm:
-                    logger.warning("Skipping remove_final_norm for POST-norm model")
-                else:
-                    encoder.norm = torch.nn.Identity()
+            # NOTE: remove_final_norm is handled after loading the FT state dict below,
+            # since the FT may have been trained with or without remove_final_norm.
         else:
             from src.models import vision_transformer as vit
 
@@ -695,8 +691,28 @@ def main(
         # Load fine-tuned weights (overriding pretrained weights for third-party models)
         encoder_state_dict = ckpt["encoder"]
         encoder_state_dict = {k.replace("module.", ""): v for k, v in encoder_state_dict.items()}
+
+        if third_party_checkpoint is not None:
+            # For third-party FT models, the checkpoint may have been trained with
+            # or without remove_final_norm. Match model structure to the checkpoint
+            # before loading, then apply remove_final_norm afterwards if needed.
+            ckpt_has_norm = "norm.weight" in encoder_state_dict
+            model_has_norm = hasattr(encoder, "norm") and not isinstance(encoder.norm, torch.nn.Identity)
+            if model_has_norm and not ckpt_has_norm:
+                # FT was trained with remove_final_norm — remove norm from model to match
+                encoder.norm = torch.nn.Identity()
+
         msg = encoder.load_state_dict(encoder_state_dict, strict=True)
         logger.info(f"Loaded encoder weights from fine-tuned checkpoint with msg: {msg}")
+
+        if third_party_checkpoint is not None and remove_final_norm:
+            # Apply remove_final_norm after loading for third-party FT models
+            if not isinstance(encoder.norm, torch.nn.Identity):
+                is_post_norm = getattr(encoder, "layer_norm_first", True) is False
+                if is_post_norm:
+                    logger.warning("Skipping remove_final_norm for POST-norm model")
+                else:
+                    encoder.norm = torch.nn.Identity()
 
         encoder.to(device)
         pretraining_info = {
