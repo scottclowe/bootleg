@@ -22,14 +22,13 @@ ROOT = sys.argv[1] if len(sys.argv) > 1 else os.getcwd()
 # Known models and their checkpoint directories
 # ============================================================
 # Each model defines:
-#   - checkpoint_dir: directory containing the pretrain checkpoint and eval subdirs
+#   - checkpoint_dirs: directories containing the pretrain checkpoint and eval subdirs
 #   - third_party: None or the --third-party-checkpoint type
-#   - pretrain_files: list of pretrain checkpoint filenames to check (relative to checkpoint_dir)
 #
-# The script will automatically discover all probe and finetune eval tags
-# by searching:
-#   {checkpoint_dir}/image_classification_frozen/*/probe-latest.pth.tar
-#   {checkpoint_dir}/image_classification_finetune/*/finetune-latest.pth.tar
+# The script automatically discovers all checkpoints by searching:
+#   {checkpoint_dir}/*.pth.tar                                          (pretrain)
+#   {checkpoint_dir}/image_classification_frozen/*/probe-latest.pth.tar (probe)
+#   {checkpoint_dir}/image_classification_finetune/*/finetune-latest.pth.tar (finetune)
 
 MODELS = [
     # ── ViT-S/16 ──────────────────────────────────────────────
@@ -46,7 +45,6 @@ MODELS = [
         "third_party": None,
         "basenames": ["in1k_vits16_mae_ep800_image"],
         "checkpoint_dirs": ["checkpoints_vits-mae/in1k_vits16_mae_ep800_image"],
-        "pretrain_files": ["mae-latest.pth.tar"],
     },
     {
         "name": "CrossMAE",
@@ -69,7 +67,6 @@ MODELS = [
             "checkpoints_vits-ijepa/in1k_vits16_ijepa_ep300_fin_sC",
             "checkpoints_vits-ijepa/in1k_vits16_ijepa_ep300_fin_sD",
         ],
-        "pretrain_files": ["jepa-ep300.pth.tar"],
     },
     {
         "name": "Bootleg",
@@ -77,7 +74,6 @@ MODELS = [
         "third_party": None,
         "basenames": ["in1k_vits16_mae-ijmp_ep600_b0,3,7,11out-i_4r_nmo-side-rand-flip"],
         "checkpoint_dirs": ["checkpoints_vits-mae-ijm/in1k_vits16_mae-ijmp_ep600_b0,3,7,11out-i_4r_nmo-side-rand-flip"],
-        "pretrain_files": ["model-latest.pth.tar"],
     },
     # ── ViT-B/16 ──────────────────────────────────────────────
     {
@@ -128,7 +124,6 @@ MODELS = [
         "third_party": None,
         "basenames": ["in1k_vitb16_ep300_g8b256_unfixed"],
         "checkpoint_dirs": ["checkpoints_unfixed/in1k_vitb16_ep300_g8b256_unfixed"],
-        "pretrain_files": ["jepa-latest-addconfig.pth.tar"],
     },
     {
         "name": "Bootleg",
@@ -136,7 +131,6 @@ MODELS = [
         "third_party": None,
         "basenames": ["in1k_vitb16_mae-ijmpp-maedec_ep600_b0,3,7,11out-i_4r"],
         "checkpoint_dirs": ["checkpoints_vitb/in1k_vitb16_mae-ijmpp-maedec_ep600_b0,3,7,11out-i_4r"],
-        "pretrain_files": ["model-ep600.pth.tar"],
     },
     # ── ViT-L/16 ──────────────────────────────────────────────
     {
@@ -180,7 +174,6 @@ MODELS = [
         "third_party": None,
         "basenames": ["in1k_vitl16_ijepa_ep300"],
         "checkpoint_dirs": ["checkpoints_vitl-ijepa/in1k_vitl16_ijepa_ep300"],
-        "pretrain_files": ["jepa-ep300.pth.tar"],
     },
     {
         "name": "Bootleg",
@@ -188,7 +181,6 @@ MODELS = [
         "third_party": None,
         "basenames": ["in1k_vitl16_mae-ijmpp-maedec_ep300_b0,3,7,11,15,19,23out-i_4r"],
         "checkpoint_dirs": ["checkpoints_vitl/in1k_vitl16_mae-ijmpp-maedec_ep300_b0,3,7,11,15,19,23out-i_4r"],
-        "pretrain_files": ["model-ep300.pth.tar"],
     },
     # ── Additional models not in main table but in robustness.sh ──
     {
@@ -197,7 +189,6 @@ MODELS = [
         "third_party": None,
         "basenames": ["in1k_vits16_mae_ep300_image_sB"],
         "checkpoint_dirs": ["checkpoints_vits-mae/in1k_vits16_mae_ep300_image_sB"],
-        "pretrain_files": ["mae-ep300.pth.tar"],
     },
     {
         "name": "Bootleg-beta",
@@ -205,7 +196,6 @@ MODELS = [
         "third_party": None,
         "basenames": ["in1k_vits16_bootleg-beta_ep300_sB"],
         "checkpoint_dirs": ["checkpoints_vits-bootleg-beta/in1k_vits16_bootleg-beta_ep300_sB"],
-        "pretrain_files": ["model-ep300.pth.tar"],
     },
     {
         "name": "Bootleg (300ep)",
@@ -213,7 +203,6 @@ MODELS = [
         "third_party": None,
         "basenames": ["in1k_vitb16_mae-ijmpp-maedec_ep300_b0,3,7,11out-i_4r"],
         "checkpoint_dirs": ["checkpoints_vitb/in1k_vitb16_mae-ijmpp-maedec_ep300_b0,3,7,11out-i_4r"],
-        "pretrain_files": ["model-ep300.pth.tar"],
     },
 ]
 
@@ -227,13 +216,20 @@ def sizeof_fmt(num):
 
 
 def find_checkpoints_in_dir(checkpoint_dir):
-    """Search a checkpoint directory for all probe and finetune checkpoints.
+    """Search a checkpoint directory for pretrain, probe, and finetune checkpoints.
 
-    Returns dict with keys "probe" and "finetune", each mapping
-    eval_tag -> relative path from ROOT.
+    Returns dict with keys "pretrain", "probe", and "finetune".
+    "pretrain" maps filename -> relative path from ROOT.
+    "probe" and "finetune" map eval_tag -> relative path from ROOT.
     """
-    result = {"probe": {}, "finetune": {}}
+    result = {"pretrain": {}, "probe": {}, "finetune": {}}
     abs_dir = os.path.join(ROOT, checkpoint_dir)
+
+    # Pretrain: {dir}/*.pth.tar (top-level checkpoint files only)
+    pretrain_pattern = os.path.join(abs_dir, "*.pth.tar")
+    for match in glob.glob(pretrain_pattern):
+        fname = os.path.basename(match)
+        result["pretrain"][fname] = os.path.relpath(match, ROOT)
 
     # Probe: {dir}/image_classification_frozen/{eval_tag}/probe-latest.pth.tar
     probe_pattern = os.path.join(abs_dir, "image_classification_frozen", "*", "probe-latest.pth.tar")
@@ -281,27 +277,21 @@ def main():
 
             if not dir_exists:
                 print(f"    DIR MISSING: {checkpoint_dir}")
-                # Still count expected pretrain files
-                for _pf in model.get("pretrain_files", []):
-                    summary["pretrain"][1] += 1
                 print()
                 continue
 
-            # Check pretrain files
-            for pf in model.get("pretrain_files", []):
-                pretrain_path = os.path.join(checkpoint_dir, pf)
-                full_path = os.path.join(ROOT, pretrain_path)
-                exists = os.path.isfile(full_path)
-                summary["pretrain"][1] += 1
-                if exists:
-                    summary["pretrain"][0] += 1
-                    size = sizeof_fmt(os.path.getsize(full_path))
-                    print(f"    pretrain:  OK ({size})  {pf}")
-                else:
-                    print(f"    pretrain:  MISSING           {pf}")
-
-            # Discover all probe and finetune eval tags
+            # Discover all checkpoints in this directory
             found = find_checkpoints_in_dir(checkpoint_dir)
+
+            if found["pretrain"]:
+                for fname in sorted(found["pretrain"]):
+                    path = found["pretrain"][fname]
+                    size = sizeof_fmt(os.path.getsize(os.path.join(ROOT, path)))
+                    print(f"    pretrain:  OK ({size})  {fname}")
+                    summary["pretrain"][0] += 1
+                    summary["pretrain"][1] += 1
+            else:
+                print("    pretrain:  (none found)")
 
             if found["probe"]:
                 for eval_tag in sorted(found["probe"]):
@@ -336,22 +326,32 @@ def main():
     print()
 
     # ── Discover unknown checkpoint directories ─────────────────
+    # Only search in directories that could contain eval checkpoints
+    # (checkpoints_*, mae/, data2vec/), skipping slogs_* and other dirs.
     print("=" * 80)
     print("Searching for checkpoints in unknown directories...")
     print()
 
-    patterns = [
-        ("probe", "**/image_classification_frozen/*/probe-latest.pth.tar"),
-        ("finetune", "**/image_classification_finetune/*/finetune-latest.pth.tar"),
+    search_prefixes = set()
+    for d in all_known_dirs:
+        # Extract top-level directory (e.g. "checkpoints_vitb", "mae", "data2vec")
+        search_prefixes.add(d.split("/")[0])
+
+    eval_patterns = [
+        ("probe", "image_classification_frozen/*/probe-latest.pth.tar"),
+        ("finetune", "image_classification_finetune/*/finetune-latest.pth.tar"),
     ]
     discovered = []
-    for ckpt_type, pattern in patterns:
-        for match in glob.glob(os.path.join(ROOT, pattern), recursive=True):
-            relpath = os.path.relpath(match, ROOT)
-            # Check if this is under any known checkpoint dir
-            under_known = any(relpath.startswith(d + "/") or relpath.startswith(d + os.sep) for d in all_known_dirs)
-            if not under_known:
-                discovered.append((ckpt_type, relpath))
+    for prefix in sorted(search_prefixes):
+        prefix_dir = os.path.join(ROOT, prefix)
+        if not os.path.isdir(prefix_dir):
+            continue
+        for ckpt_type, pattern in eval_patterns:
+            for match in glob.glob(os.path.join(prefix_dir, "**", pattern), recursive=True):
+                relpath = os.path.relpath(match, ROOT)
+                under_known = any(relpath.startswith(d + "/") or relpath.startswith(d + os.sep) for d in all_known_dirs)
+                if not under_known:
+                    discovered.append((ckpt_type, relpath))
 
     if discovered:
         print(f"Found {len(discovered)} checkpoint(s) in unknown directories:")
