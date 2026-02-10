@@ -1,0 +1,1782 @@
+"""
+TTT-Bootleg: Test-Time Training with Hidden Self-Distillation.
+
+Adapts a pre-trained Bootleg encoder at test time by optimizing the SSL loss
+(hidden self-distillation MSE) on each test image before classifying.
+
+Protocol:
+1. Load pretrained encoder + predictor (from pretrain checkpoint) and
+   classifiers (from probe checkpoint)
+2. For each test image:
+   a. Teacher forward (frozen EMA encoder, no masking) to get multi-layer targets
+   b. N steps of SGD on student encoder + predictor to minimize MSE between
+      predicted and teacher hidden-layer representations under masking
+   c. Classify with adapted encoder (all classifiers simultaneously)
+   d. Reset encoder + predictor to initial weights
+
+Since TTT uses task-agnostic SSL loss, the encoder is adapted once per image
+and all classifiers evaluate simultaneously. No per-classifier cost scaling.
+
+Reference: TTT-MAE (Gandelsman et al., NeurIPS 2022)
+"""
+
+import copy
+import logging
+import os
+import time
+
+_GLOBAL_T0 = time.time()
+
+try:
+    os.environ["CUDA_VISIBLE_DEVICES"] = os.environ["SLURM_LOCALID"]
+except Exception:
+    pass
+
+import random
+
+import numpy as np
+import torch
+import torch.distributed as dist
+import torch.multiprocessing as mp
+import torch.nn as nn
+import torch.nn.functional as F
+
+from evals._common.helper import init_model
+from evals._common.third_party import load_pretrained_model as load_third_party_model
+from evals.robustness_eval.eval import (
+    IMAGENET_A_CLASS_INDICES,
+    IMAGENET_R_CLASS_INDICES,
+    BuiltinClassifier,
+    make_eval_transform,
+)
+from src.datasets.api import IMAGENET_C_CORRUPTION_TYPES
+from src.datasets.image_dataset import make_image_dataloader
+from src.masks.multiblock import MaskCollator
+from src.masks.utils import apply_masks
+from src.models import vision_transformer as vit
+from src.models.classifiers import make_classifier_head
+from src.utils.distributed import concat_all_gather, init_distributed
+from src.utils.standardization import apply_standardization
+from src.utils.tensors import repeat_interleave_batch
+
+logging.basicConfig()
+logger = logging.getLogger()
+logger.setLevel(logging.INFO)
+
+
+# =========================================================================== #
+# Predictor Loading
+# =========================================================================== #
+
+
+def load_predictor(pretrain_ckpt, encoder, device):
+    """
+    Reconstruct and load predictor from a pretrain checkpoint.
+
+    Parameters
+    ----------
+    pretrain_ckpt : dict
+        Full pretrain checkpoint dict (with "config" and "predictor" keys).
+    encoder : nn.Module
+        Encoder module (needed for embed_dim, grid_size, num_heads).
+    device : torch.device
+        Device to load predictor onto.
+
+    Returns
+    -------
+    predictor : nn.Module
+        Loaded predictor with weights from checkpoint.
+    pretrain_config : dict
+        The pretrain config from the checkpoint.
+    """
+    pretrain_config = pretrain_ckpt["config"]
+    meta = pretrain_config["meta"]
+    mask_config = pretrain_config.get("mask", {})
+
+    # Extract predictor architecture params
+    pred_depth = meta["pred_depth"]
+    pred_emb_dim = meta["pred_emb_dim"]
+    pred_attn_heads = meta.get("pred_attn_heads", None) or encoder.num_heads
+    cls_tokens = meta.get("cls_tokens", 0)
+    pred_reg_tokens = meta.get("pred_reg_tokens", meta.get("reg_tokens", 0))
+    zero_init_mask_tokens = meta.get("zero_init_mask_tokens", False)
+    use_rope = meta.get("use_rope", False)
+    learnable_pos_emb = meta.get("learnable_pos_emb", False)
+    use_sdpa = meta.get("use_sdpa", True)
+    use_layer_scale = meta.get("use_layer_scale", False)
+    use_layer_scale_pred = meta.get("use_layer_scale_pred", use_layer_scale)
+    layer_scale_init_values = meta.get("layer_scale_init_values", 1e-5)
+    pred_cross_attention = meta.get("pred_cross_attention", False)
+    in_chans = meta.get("in_chans", 3)
+    patch_size = mask_config.get("patch_size", 16)
+
+    # Compute target_dim from target_names
+    target_names = meta.get("targets", ["final"])
+    if isinstance(target_names[0], str):
+        target_names = [target_names]
+    num_target_groups = len(target_names)
+
+    target_combine_method = meta.get("target_combine_method", "concat")
+    input_dim = (patch_size**2) * in_chans
+
+    target_dim_per_group = []
+    for tn_i in target_names:
+        if target_combine_method == "average":
+            target_dim = encoder.embed_dim
+        elif target_combine_method == "concat":
+            target_dim = 0
+            for k in tn_i:
+                if "image" in k:
+                    target_dim += input_dim
+                else:
+                    target_dim += encoder.embed_dim
+        else:
+            raise ValueError(f"Unknown target_combine_method: {target_combine_method}")
+        target_dim_per_group.append(target_dim)
+    target_dim = max(target_dim_per_group)
+
+    num_global_targets = meta.get("num_global_targets", 0)
+    # Infer num_global_targets from target_reg_tokens if not explicit
+    if num_global_targets == 0 and meta.get("target_reg_tokens", False):
+        num_global_targets = cls_tokens + meta.get("reg_tokens", 0)
+
+    # Build predictor
+    pred_name = "vit_predictor_cross_attention" if pred_cross_attention else "vit_predictor"
+    predictor_kwargs = {}
+    if pred_cross_attention:
+        pred_self_attn = meta.get("pred_self_attn", "none")
+        pred_weight_fm = meta.get("pred_weight_fm", False)
+        pred_weight_fm_use_tok = meta.get("pred_weight_fm_use_tok", False)
+        predictor_kwargs["self_attn"] = pred_self_attn
+        if not pred_weight_fm:
+            predictor_kwargs["weight_fm"] = pred_weight_fm
+        else:
+            predictor_kwargs["weight_fm"] = len(encoder.blocks)
+            if pred_weight_fm_use_tok:
+                predictor_kwargs["weight_fm"] += 1
+
+    predictor = vit.__dict__[pred_name](
+        grid_size=encoder.grid_size,
+        embed_dim=encoder.embed_dim,
+        predictor_embed_dim=pred_emb_dim,
+        depth=pred_depth,
+        num_heads=pred_attn_heads,
+        zero_init_mask_tokens=zero_init_mask_tokens,
+        prefix_tokens=cls_tokens,
+        reg_tokens=pred_reg_tokens,
+        num_global_targets=num_global_targets,
+        target_dim=target_dim,
+        num_target_groups=num_target_groups,
+        use_rope=use_rope,
+        learnable_pos_emb=learnable_pos_emb,
+        use_sdpa=use_sdpa,
+        use_layer_scale=use_layer_scale_pred,
+        layer_scale_init_values=layer_scale_init_values,
+        **predictor_kwargs,
+    )
+
+    # Load weights
+    predictor_state = pretrain_ckpt["predictor"]
+    predictor_state = {k.replace("module.", ""): v for k, v in predictor_state.items()}
+    msg = predictor.load_state_dict(predictor_state, strict=True)
+    logger.info(f"Loaded predictor with msg: {msg}")
+
+    predictor.to(device)
+    return predictor, pretrain_config
+
+
+# =========================================================================== #
+# Mask Generation
+# =========================================================================== #
+
+
+def make_ttt_mask_collator(pretrain_config, crop_size, patch_size):
+    """
+    Create a MaskCollator using pretrain config's mask parameters.
+
+    Parameters
+    ----------
+    pretrain_config : dict
+        Full pretrain config dict.
+    crop_size : int
+        Image crop size.
+    patch_size : int
+        Patch size.
+
+    Returns
+    -------
+    mask_collator : MaskCollator
+    """
+    mask_cfg = pretrain_config["mask"]
+    return MaskCollator(
+        input_size=(crop_size, crop_size),
+        patch_size=patch_size,
+        pred_mask_scale=mask_cfg.get("pred_mask_scale", (0.2, 0.8)),
+        enc_mask_scale=mask_cfg.get("enc_mask_scale", (0.85, 1.0)),
+        aspect_ratio=mask_cfg.get("aspect_ratio", (0.3, 3.0)),
+        nenc=mask_cfg.get("num_enc_masks", 1),
+        npred=mask_cfg.get("num_pred_masks", 4),
+        min_keep=mask_cfg.get("min_keep", 10),
+        allow_overlap=mask_cfg.get("allow_overlap", False),
+        alternating_orientation=mask_cfg.get("alternating_orientation", False),
+        log_uniform_aspect_ratio=mask_cfg.get("log_uniform_aspect_ratio", False),
+        truncation_method=mask_cfg.get("truncation_method", "last"),
+        fix_size_bug=mask_cfg.get("fix_size_bug", True),
+        fix_place_bug=mask_cfg.get("fix_place_bug", True),
+        decorrelate_rng=mask_cfg.get("decorrelate_rng", False),
+        conditional_hw=mask_cfg.get("conditional_hw", False),
+        world_size=1,
+        rank=0,
+        seed=0,
+    )
+
+
+def generate_ttt_masks(mask_collator, batch_size, device):
+    """
+    Generate masks for one TTT step by calling the mask collator.
+
+    Parameters
+    ----------
+    mask_collator : MaskCollator
+        Mask collator configured with pretrain mask params.
+    batch_size : int
+        Number of masked copies (inner TTT batch size).
+    device : torch.device
+        Device to move masks to.
+
+    Returns
+    -------
+    masks_enc : list of torch.Tensor
+        Encoder (context) masks. Each tensor shape (B, num_keep_enc).
+    masks_pred : list of torch.Tensor
+        Predictor (target) masks. Each tensor shape (B, num_keep_pred).
+    """
+    # Create dummy batch of zeros with the right batch size
+    # The collator only uses the batch for len(batch) and default_collate
+    dummy_batch = [torch.zeros(3, 1, 1) for _ in range(batch_size)]
+    _, masks_enc, masks_pred = mask_collator(dummy_batch)
+
+    # masks_enc: tensor of shape (B, nenc, num_keep_enc)
+    # masks_pred: tensor of shape (B, npred, num_keep_pred)
+    # We need to convert to list-of-tensors format expected by the model
+    # Each element in the list corresponds to one mask variant
+    masks_enc_list = [masks_enc[:, i].to(device) for i in range(masks_enc.shape[1])]
+    masks_pred_list = [masks_pred[:, i].to(device) for i in range(masks_pred.shape[1])]
+
+    return masks_enc_list, masks_pred_list
+
+
+# =========================================================================== #
+# Target Preparation
+# =========================================================================== #
+
+
+def prepare_ttt_targets(
+    teacher_features,
+    masks_enc,
+    masks_pred,
+    target_names,
+    target_standardization,
+    multitarget_standardization,
+    target_combine_method,
+    target_combine_standardization,
+    num_global_targets,
+    eps=1e-05,
+):
+    """
+    Prepare targets for TTT loss computation, replicating src/train.py logic.
+
+    Parameters
+    ----------
+    teacher_features : dict
+        Teacher encoder outputs keyed by target name (e.g. "block0.out").
+        Each value shape (B, num_patches, embed_dim).
+    masks_enc : list of torch.Tensor
+        Encoder masks.
+    masks_pred : list of torch.Tensor
+        Predictor (target) masks.
+    target_names : list of list of str
+        Target names grouped by target group.
+    target_standardization : str
+        Standardization method (e.g. "layer_norm").
+    multitarget_standardization : bool
+        Whether to combine first then standardize.
+    target_combine_method : str
+        "concat" or "average".
+    target_combine_standardization : str
+        Standardization after combining.
+    num_global_targets : int
+        Number of global (CLS+reg) target tokens.
+    eps : float
+        Numerical stability epsilon.
+
+    Returns
+    -------
+    targets : torch.Tensor
+        Target tensor ready for MSE loss.
+    """
+    num_pred_masks = len(masks_pred)
+    num_target_groups = len(target_names)
+    u_target_names = sorted({name for sublist in target_names for name in sublist})
+
+    # Make a mutable copy of teacher features
+    hs = {k: v.clone() for k, v in teacher_features.items()}
+
+    # Separate global targets if needed
+    hs_global = {}
+    if num_global_targets != 0:
+        for k in u_target_names:
+            hs_global[k] = hs[k][:, :num_global_targets]
+            hs[k] = hs[k][:, num_global_targets:]
+
+    # Apply masks to each target group
+    hs_groups = []
+    for i_pred, masks_pred_i in enumerate(masks_pred):
+        i_target_group = (i_pred * num_target_groups) // num_pred_masks
+        group_target_names = target_names[i_target_group]
+        hs_group = {}
+        for k in group_target_names:
+            hs_group[k] = apply_masks(hs[k], [masks_pred_i], cat_dim=None)[0]
+            if num_global_targets != 0:
+                hs_group[k] = torch.cat([hs_global[k], hs_group[k]], dim=-2)
+        hs_groups.append(hs_group)
+
+    hs_individual_groups = None
+
+    if multitarget_standardization:
+        if target_combine_method == "average":
+            hs_individual_groups = [
+                torch.stack([hs_group[k] for k in target_names[(i * num_target_groups) // num_pred_masks]], dim=0)
+                for i, hs_group in enumerate(hs_groups)
+            ]
+            hs_groups = [h.mean(dim=0) for h in hs_individual_groups]
+        else:
+            hs_groups = [
+                torch.cat([hs_group[k] for k in target_names[(i * num_target_groups) // num_pred_masks]], dim=-1)
+                for i, hs_group in enumerate(hs_groups)
+            ]
+        hs_groups = apply_standardization(hs_groups, target_standardization, eps)
+    else:
+        for hs_group in hs_groups:
+            for k in hs_group:
+                [hs_group[k]] = apply_standardization([hs_group[k]], target_standardization, eps)
+        if target_combine_method == "average":
+            hs_individual_groups = [
+                torch.stack([hs_group[k] for k in target_names[(i * num_target_groups) // num_pred_masks]], dim=0)
+                for i, hs_group in enumerate(hs_groups)
+            ]
+            hs_groups = [h.mean(dim=0) for h in hs_individual_groups]
+        else:
+            hs_groups = [
+                torch.cat([hs_group[k] for k in target_names[(i * num_target_groups) // num_pred_masks]], dim=-1)
+                for i, hs_group in enumerate(hs_groups)
+            ]
+
+    hs_groups = apply_standardization(hs_groups, target_combine_standardization, eps)
+
+    # Stack or concatenate target groups
+    # In training: stack_pred_masks is True when using mse_loss_no_forward
+    # For TTT we always stack (used by most Bootleg configs)
+    h = torch.stack(hs_groups, dim=0)
+
+    # Repeat targets for each encoder mask
+    h = repeat_interleave_batch(h, len(h), repeat=len(masks_enc))
+
+    return h
+
+
+# =========================================================================== #
+# TTT Adaptation
+# =========================================================================== #
+
+
+def ttt_adapt_one_image(
+    img,
+    label,
+    student_encoder,
+    predictor,
+    teacher_encoder,
+    classifiers,
+    mask_collator,
+    target_names,
+    target_standardization,
+    multitarget_standardization,
+    target_combine_method,
+    target_combine_standardization,
+    num_global_targets,
+    target_reg_tokens,
+    ttt_config,
+    amp_dtype,
+    remove_final_norm,
+    original_norm,
+    class_indices=None,
+):
+    """
+    Perform TTT adaptation on a single image.
+
+    Parameters
+    ----------
+    img : torch.Tensor
+        Single image, shape (1, C, H, W).
+    label : torch.Tensor
+        Ground-truth label, shape (1,).
+    student_encoder : nn.Module
+        Student encoder (will be modified in-place).
+    predictor : nn.Module
+        Predictor (will be modified in-place).
+    teacher_encoder : nn.Module
+        Frozen teacher encoder.
+    classifiers : list of nn.Module
+        Classifier heads.
+    mask_collator : MaskCollator
+        Mask collator for generating masks.
+    target_names : list of list of str
+        Target name groups.
+    target_standardization : str
+    multitarget_standardization : bool
+    target_combine_method : str
+    target_combine_standardization : str
+    num_global_targets : int
+    target_reg_tokens : bool
+    ttt_config : dict
+        TTT hyperparameters (num_steps, ttt_batch_size, lr, momentum, weight_decay, adapt_params).
+    amp_dtype : torch.dtype or None
+    remove_final_norm : bool
+    original_norm : nn.Module
+        The original LayerNorm to restore for classification when remove_final_norm is True.
+    class_indices : list of int, optional
+        Class indices for accuracy evaluation.
+
+    Returns
+    -------
+    per_classifier_correct : list of int
+        1 if correct, 0 if wrong, for each classifier.
+    ttt_losses : list of float
+        Loss at each TTT step.
+    """
+    device = img.device
+    num_steps = ttt_config.get("num_steps", 20)
+    ttt_batch_size = ttt_config.get("ttt_batch_size", 128)
+    lr = ttt_config.get("lr", 0.005)
+    momentum = ttt_config.get("momentum", 0.9)
+    weight_decay = ttt_config.get("weight_decay", 0.2)
+    adapt_params = ttt_config.get("adapt_params", "all")
+
+    if amp_dtype is None:
+        amp_dtype_use = torch.float32
+        use_amp = False
+    else:
+        amp_dtype_use = amp_dtype
+        use_amp = True
+
+    # Flatten target_names to a set for teacher forward
+    u_target_names = sorted({name for sublist in target_names for name in sublist})
+
+    # --- Step 1: Teacher forward (once, frozen, no masking) ---
+    teacher_encoder.eval()
+    with torch.no_grad():
+        with torch.amp.autocast("cuda", dtype=amp_dtype_use, enabled=use_amp):
+            teacher_feats = teacher_encoder(img, target_names=u_target_names, remove_reg_tokens=not target_reg_tokens)
+
+    # --- Step 2: TTT optimization ---
+    student_encoder.train()
+    predictor.train()
+
+    # Collect parameters to optimize
+    if adapt_params == "all":
+        params = list(student_encoder.parameters()) + list(predictor.parameters())
+    elif adapt_params == "layernorm":
+        # Only encoder LayerNorm params + all predictor params
+        params = []
+        for name, p in student_encoder.named_parameters():
+            if "norm" in name and ("weight" in name or "bias" in name):
+                params.append(p)
+            else:
+                p.requires_grad_(False)
+        params += list(predictor.parameters())
+    else:
+        raise ValueError(f"Unknown adapt_params: {adapt_params}")
+
+    optimizer = torch.optim.SGD(
+        [p for p in params if p.requires_grad],
+        lr=lr,
+        momentum=momentum,
+        weight_decay=weight_decay,
+    )
+
+    ttt_losses = []
+    for _step in range(num_steps):
+        # Generate random masks for this step
+        masks_enc, masks_pred = generate_ttt_masks(mask_collator, ttt_batch_size, device)
+
+        # Expand image to batch
+        imgs_batch = img.expand(ttt_batch_size, -1, -1, -1)
+
+        # Expand teacher features to batch (memory-efficient expand)
+        teacher_feats_batch = {k: v.expand(ttt_batch_size, -1, -1) for k, v in teacher_feats.items()}
+
+        with torch.amp.autocast("cuda", dtype=amp_dtype_use, enabled=use_amp):
+            # Student encoder forward with masks (visible patches only)
+            context = student_encoder(imgs_batch, masks_enc, target_names=None, remove_cls_tokens=False)
+
+            # Predictor forward
+            pred = predictor(context, masks_enc, masks_pred)
+
+            # Prepare targets
+            with torch.no_grad():
+                targets = prepare_ttt_targets(
+                    teacher_feats_batch,
+                    masks_enc,
+                    masks_pred,
+                    target_names,
+                    target_standardization,
+                    multitarget_standardization,
+                    target_combine_method,
+                    target_combine_standardization,
+                    num_global_targets,
+                )
+
+            # MSE loss
+            loss = F.mse_loss(pred, targets)
+
+        ttt_losses.append(loss.item())
+
+        optimizer.zero_grad()
+        loss.backward()
+        optimizer.step()
+
+    # --- Step 3: Classify with adapted encoder ---
+    student_encoder.eval()
+
+    # Swap norm for classification if needed
+    if remove_final_norm:
+        student_encoder.norm = nn.Identity()
+
+    encoder_kwargs = {}
+    if hasattr(student_encoder, "reg_tokens") and student_encoder.reg_tokens is not None:
+        encoder_kwargs["remove_reg_tokens"] = False
+
+    with torch.no_grad():
+        with torch.amp.autocast("cuda", dtype=amp_dtype_use, enabled=use_amp):
+            features = student_encoder(img, **encoder_kwargs)
+            outputs = [c(features) for c in classifiers]
+
+    per_classifier_correct = []
+    for out in outputs:
+        if class_indices is not None:
+            out = out[:, class_indices]
+        pred_label = out.max(dim=1).indices
+        correct = int(pred_label.eq(label).sum())
+        per_classifier_correct.append(correct)
+
+    # Restore original norm for next image's TTT
+    if remove_final_norm:
+        student_encoder.norm = original_norm
+
+    return per_classifier_correct, ttt_losses
+
+
+# =========================================================================== #
+# Baseline Evaluation
+# =========================================================================== #
+
+
+def evaluate_baseline(
+    encoder,
+    classifiers,
+    classifiers_kwargs,
+    device,
+    dataset_name,
+    root_path,
+    image_folder,
+    resolution,
+    batch_size,
+    world_size,
+    rank,
+    num_workers,
+    amp_dtype,
+    normalization=None,
+    class_indices=None,
+):
+    """
+    Evaluate baseline accuracy with frozen encoder (eval mode).
+
+    Returns
+    -------
+    results : dict
+        Keyed by classifier_code with {"baseline": float}.
+    """
+    if amp_dtype is None:
+        amp_dtype_use = torch.float32
+        use_amp = False
+    else:
+        amp_dtype_use = amp_dtype
+        use_amp = True
+
+    transform = make_eval_transform(resolution, normalization)
+
+    _, data_loader, _ = make_image_dataloader(
+        dataset_name=dataset_name,
+        transform=transform,
+        batch_size=batch_size,
+        num_workers=num_workers,
+        world_size=world_size,
+        rank=rank,
+        root_path=root_path,
+        image_folder=image_folder,
+        training=False,
+        drop_last=False,
+        persistent_workers=False,
+    )
+
+    encoder.eval()
+    for c in classifiers:
+        c.eval()
+
+    encoder_kwargs = {}
+    if hasattr(encoder, "module") and hasattr(encoder.module, "reg_tokens") or hasattr(encoder, "reg_tokens"):
+        encoder_kwargs["remove_reg_tokens"] = False
+
+    dataset_length = len(data_loader.dataset)
+    running_total_samples = 0
+    n_classifiers = len(classifiers)
+    baseline_correct = [0] * n_classifiers
+    total_seen = 0
+
+    with torch.no_grad():
+        for imgs, labels in data_loader:
+            with torch.amp.autocast("cuda", dtype=amp_dtype_use, enabled=use_amp):
+                imgs = imgs.to(device, non_blocking=True)
+                labels = labels.to(device, non_blocking=True)
+                features = encoder(imgs, **encoder_kwargs)
+                outputs = [c(features) for c in classifiers]
+
+            for ci in range(n_classifiers):
+                out = outputs[ci]
+                if class_indices is not None:
+                    out = out[:, class_indices]
+                preds = out.max(dim=1).indices
+
+                if world_size > 1:
+                    all_preds = concat_all_gather(preds.unsqueeze(0), dim=1).squeeze(0)
+                    all_labels = concat_all_gather(labels)
+                else:
+                    all_preds = preds
+                    all_labels = labels
+
+                real_samples = min(len(all_labels), dataset_length - running_total_samples)
+                all_preds = all_preds[:real_samples]
+                lbl = all_labels[:real_samples]
+                baseline_correct[ci] += int(all_preds.eq(lbl).sum())
+
+            real_samples = min(len(all_labels), dataset_length - running_total_samples)
+            running_total_samples += real_samples
+            total_seen += real_samples
+
+    results = {}
+    for ci in range(n_classifiers):
+        code = classifiers_kwargs[ci].get("classifier_code", f"classifier_{ci}")
+        results[code] = {"baseline": 100.0 * baseline_correct[ci] / max(total_seen, 1)}
+    return results
+
+
+# =========================================================================== #
+# TTT Dataset Evaluation
+# =========================================================================== #
+
+
+def evaluate_ttt_dataset(
+    student_encoder,
+    predictor,
+    teacher_encoder,
+    classifiers,
+    classifiers_kwargs,
+    initial_encoder_state,
+    initial_predictor_state,
+    mask_collator,
+    target_names,
+    target_standardization,
+    multitarget_standardization,
+    target_combine_method,
+    target_combine_standardization,
+    num_global_targets,
+    target_reg_tokens,
+    ttt_config,
+    device,
+    dataset_name,
+    root_path,
+    image_folder,
+    resolution,
+    world_size,
+    rank,
+    num_workers,
+    amp_dtype,
+    remove_final_norm,
+    original_norm,
+    normalization=None,
+    class_indices=None,
+):
+    """
+    Run TTT adaptation over an entire dataset.
+
+    Parameters
+    ----------
+    student_encoder : nn.Module
+    predictor : nn.Module
+    teacher_encoder : nn.Module
+    classifiers : list of nn.Module
+    classifiers_kwargs : list of dict
+    initial_encoder_state : dict
+    initial_predictor_state : dict
+    mask_collator : MaskCollator
+    target_names : list of list of str
+    target_standardization : str
+    multitarget_standardization : bool
+    target_combine_method : str
+    target_combine_standardization : str
+    num_global_targets : int
+    target_reg_tokens : bool
+    ttt_config : dict
+    device : torch.device
+    dataset_name : str
+    root_path : str
+    image_folder : str or None
+    resolution : int
+    world_size : int
+    rank : int
+    num_workers : int
+    amp_dtype : torch.dtype or None
+    remove_final_norm : bool
+    original_norm : nn.Module
+    normalization : str or None
+    class_indices : list of int, optional
+
+    Returns
+    -------
+    results : dict
+        Keyed by classifier_code with {"ttt": float accuracy}.
+    mean_ttt_loss : float
+        Mean TTT loss across all images.
+    """
+    transform = make_eval_transform(resolution, normalization)
+
+    _, data_loader, _ = make_image_dataloader(
+        dataset_name=dataset_name,
+        transform=transform,
+        batch_size=1,  # One image at a time for TTT
+        num_workers=num_workers,
+        world_size=world_size,
+        rank=rank,
+        root_path=root_path,
+        image_folder=image_folder,
+        training=False,
+        drop_last=False,
+        persistent_workers=False,
+    )
+
+    for c in classifiers:
+        c.eval()
+
+    n_classifiers = len(classifiers)
+    ttt_correct = [0] * n_classifiers
+    total_seen = 0
+    all_mean_losses = []
+    dataset_length = len(data_loader.dataset)
+    running_total_samples = 0
+
+    log_interval = max(1, dataset_length // (world_size * 20))  # Log ~20 times
+
+    for batch_idx, (imgs, labels) in enumerate(data_loader):
+        imgs = imgs.to(device, non_blocking=True)
+        labels = labels.to(device, non_blocking=True)
+
+        # Reset encoder + predictor to initial weights
+        student_encoder.load_state_dict(initial_encoder_state, strict=True)
+        predictor.load_state_dict(initial_predictor_state, strict=True)
+
+        # Re-enable gradients (load_state_dict doesn't change requires_grad)
+        student_encoder.requires_grad_(True)
+        predictor.requires_grad_(True)
+
+        # Adapt and classify
+        per_classifier_correct, ttt_losses = ttt_adapt_one_image(
+            img=imgs,
+            label=labels,
+            student_encoder=student_encoder,
+            predictor=predictor,
+            teacher_encoder=teacher_encoder,
+            classifiers=classifiers,
+            mask_collator=mask_collator,
+            target_names=target_names,
+            target_standardization=target_standardization,
+            multitarget_standardization=multitarget_standardization,
+            target_combine_method=target_combine_method,
+            target_combine_standardization=target_combine_standardization,
+            num_global_targets=num_global_targets,
+            target_reg_tokens=target_reg_tokens,
+            ttt_config=ttt_config,
+            amp_dtype=amp_dtype,
+            remove_final_norm=remove_final_norm,
+            original_norm=original_norm,
+            class_indices=class_indices,
+        )
+
+        if ttt_losses:
+            all_mean_losses.append(np.mean(ttt_losses))
+
+        # Gather results across ranks
+        for ci in range(n_classifiers):
+            correct_tensor = torch.tensor([per_classifier_correct[ci]], device=device)
+            if world_size > 1:
+                all_correct = concat_all_gather(correct_tensor)
+                real_samples = min(len(all_correct), dataset_length - running_total_samples)
+                ttt_correct[ci] += int(all_correct[:real_samples].sum())
+            else:
+                ttt_correct[ci] += per_classifier_correct[ci]
+
+        if world_size > 1:
+            real_samples = min(world_size, dataset_length - running_total_samples)
+        else:
+            real_samples = 1
+        running_total_samples += real_samples
+        total_seen += real_samples
+
+        if batch_idx % log_interval == 0 and rank == 0:
+            elapsed = time.time() - _GLOBAL_T0
+            pct = 100.0 * running_total_samples / dataset_length
+            acc_so_far = 100.0 * ttt_correct[0] / max(total_seen, 1) if n_classifiers > 0 else 0
+            logger.info(
+                f"  [{pct:5.1f}%] {running_total_samples}/{dataset_length} images, "
+                f"acc={acc_so_far:.2f}%, elapsed={elapsed:.0f}s"
+            )
+
+    mean_ttt_loss = float(np.mean(all_mean_losses)) if all_mean_losses else 0.0
+
+    results = {}
+    for ci in range(n_classifiers):
+        code = classifiers_kwargs[ci].get("classifier_code", f"classifier_{ci}")
+        results[code] = {"ttt": 100.0 * ttt_correct[ci] / max(total_seen, 1)}
+    return results, mean_ttt_loss
+
+
+# =========================================================================== #
+# Main Entry Point
+# =========================================================================== #
+
+
+def main(
+    args_eval,
+    resume_preempt=False,
+    timeout=None,
+    pretrained_checkpoint=None,
+    third_party_checkpoint=None,
+):
+    # ----------------------------------------------------------------------- #
+    # Load probe/fine-tuned checkpoint
+    # ----------------------------------------------------------------------- #
+
+    if pretrained_checkpoint is None:
+        raise ValueError("--pretrained-checkpoint is required. Provide a path to a trained probe checkpoint.")
+
+    # Detect direct model evaluation mode
+    is_direct_model = third_party_checkpoint is not None and not os.path.isfile(pretrained_checkpoint)
+    if is_direct_model:
+        logger.info(f"Direct model evaluation mode: type={third_party_checkpoint}, model={pretrained_checkpoint}")
+
+    if not is_direct_model:
+        logger.info(f"Loading checkpoint from: {pretrained_checkpoint}")
+        ckpt = torch.load(pretrained_checkpoint, map_location="cpu")
+        ckpt_config = ckpt.get("config", {})
+        ckpt_pretrain = ckpt_config.get("pretrain", {})
+
+    if is_direct_model:
+        is_finetuned = False
+        ckpt = None
+        ckpt_config = {}
+        ckpt_pretrain = {}
+        args_eval.setdefault("pretrain", {})
+    else:
+        is_finetuned = "encoder" in ckpt
+        if is_finetuned:
+            logger.info("Detected fine-tuned checkpoint (contains encoder weights)")
+
+        if not is_finetuned:
+            encoder_folder = ckpt_pretrain.get("folder", "")
+            encoder_ckp = ckpt_pretrain.get("checkpoint", "")
+
+            if not encoder_folder or not encoder_ckp:
+                raise ValueError(
+                    "Checkpoint does not contain encoder path info (corrupted or incompatible checkpoint)."
+                )
+
+            from evals._common.third_party import MODEL_TYPE_ALIASES
+
+            folder_parts = encoder_folder.split("/")
+            if folder_parts and folder_parts[0].lower() in MODEL_TYPE_ALIASES:
+                detected_third_party = folder_parts[0].lower()
+                if third_party_checkpoint is None:
+                    third_party_checkpoint = detected_third_party
+                    logger.info(f"Auto-detected third-party model type: {third_party_checkpoint}")
+                elif third_party_checkpoint.lower() != detected_third_party:
+                    logger.warning(
+                        f"--third-party-checkpoint={third_party_checkpoint} overrides "
+                        f"auto-detected type={detected_third_party}"
+                    )
+
+        eval_checkpoint_key = args_eval.get("pretrain", {}).get("checkpoint_key")
+        ckpt_checkpoint_key = ckpt_pretrain.get("checkpoint_key")
+        if eval_checkpoint_key is not None and ckpt_checkpoint_key is not None:
+            if eval_checkpoint_key != ckpt_checkpoint_key:
+                raise ValueError(
+                    f"checkpoint_key mismatch!\n"
+                    f"  Eval config specifies: {eval_checkpoint_key}\n"
+                    f"  Checkpoint was trained with: {ckpt_checkpoint_key}\n"
+                    f"Remove checkpoint_key from eval config to inherit from checkpoint."
+                )
+
+        args_eval.setdefault("pretrain", {})
+        if not is_finetuned:
+            args_eval["pretrain"]["folder"] = ckpt_pretrain.get("folder", "")
+            args_eval["pretrain"]["checkpoint"] = ckpt_pretrain.get("checkpoint", "")
+            encoder_path = f"{args_eval['pretrain']['folder']}/{args_eval['pretrain']['checkpoint']}"
+            logger.info(f"Using encoder from checkpoint config: {encoder_path}")
+
+    # ----------------------------------------------------------------------- #
+    #  PASSED IN PARAMS FROM CONFIG FILE
+    # ----------------------------------------------------------------------- #
+
+    # -- PRETRAIN
+    args_pretrain = args_eval["pretrain"]
+    checkpoint_key = args_pretrain["checkpoint_key"] = args_pretrain.get(
+        "checkpoint_key", ckpt_pretrain.get("checkpoint_key", "target_encoder")
+    )
+    model_name = args_pretrain.get("model_name", None)
+    patch_size = args_pretrain.get("patch_size", None)
+    cls_tokens = args_pretrain.get("cls_tokens", None)
+    reg_tokens = args_pretrain.get("reg_tokens", None)
+    pretrain_folder = args_pretrain.get("folder", "")
+    ckp_fname = args_pretrain.get("checkpoint", "")
+    use_sdpa = args_pretrain["use_sdpa"] = args_pretrain.get("use_sdpa", ckpt_pretrain.get("use_sdpa", True))
+    eval_in_chans = args_pretrain.get("eval_in_chans", None)
+    adapt_patch_embed = args_pretrain.get("adapt_patch_embed", None)
+    pretrained_path = os.path.join(pretrain_folder, ckp_fname)
+
+    # -- DATA
+    args_data = args_eval["data"]
+    num_workers = args_data["num_workers"]
+    dataset_name = args_data["dataset_name"]
+    num_classes = args_data["num_classes"]
+    root_path = args_data["root_path"]
+    image_folder = args_data.get("image_folder", None)
+    resolution = args_data["resolution"] = args_data.get("resolution", args_data.get("crop_size", 224))
+    normalization = args_data["normalization"] = args_data.get("normalization", None)
+
+    # -- TTT CONFIG
+    args_ttt = args_eval.get("ttt", {})
+    ttt_num_steps = args_ttt.get("num_steps", 20)
+    ttt_batch_size = args_ttt.get("ttt_batch_size", 128)
+    ttt_lr = args_ttt.get("lr", 0.005)
+    ttt_momentum = args_ttt.get("momentum", 0.9)
+    ttt_weight_decay = args_ttt.get("weight_decay", 0.2)
+    ttt_adapt_params = args_ttt.get("adapt_params", "all")
+    eval_datasets = args_ttt.get(
+        "eval_datasets",
+        ["imagenet-v2", "imagenet-r", "imagenet-sketch"],
+    )
+    imagenet_c_severities = args_ttt.get("imagenet_c_severities", [3, 5])
+    imagenet_c_corruptions = args_ttt.get("imagenet_c_corruptions", None)
+
+    ttt_config = {
+        "num_steps": ttt_num_steps,
+        "ttt_batch_size": ttt_batch_size,
+        "lr": ttt_lr,
+        "momentum": ttt_momentum,
+        "weight_decay": ttt_weight_decay,
+        "adapt_params": ttt_adapt_params,
+    }
+
+    # -- OPTIMIZATION (only for AMP dtype and baseline batch size)
+    args_opt = args_eval.get("optimization", {})
+    baseline_batch_size = args_opt.get("batch_size", 128)
+    amp_dtype = args_opt.get("use_bfloat16", None)
+    if amp_dtype == "float16":
+        amp_dtype = torch.float16
+    elif amp_dtype:
+        amp_dtype = torch.bfloat16
+    else:
+        amp_dtype = None
+
+    # Get classifiers config from probe checkpoint if not specified in eval config
+    classifiers_kwargs = args_eval.get("classifiers", [])
+    if not classifiers_kwargs:
+        classifiers_kwargs = ckpt_config.get("classifiers", [])
+
+    # -- ENCODER OVERWRITE ARGS
+    args_eval.setdefault("encoder", {})
+    drop_path_rate = args_eval["encoder"]["drop_path_rate"] = args_eval["encoder"].get("drop_path_rate", 0.0)
+    probe_remove_final_norm = ckpt_config.get("encoder", {}).get("remove_final_norm", False)
+    if "remove_final_norm" not in args_eval["encoder"] and probe_remove_final_norm:
+        logger.info(f"Inherited remove_final_norm={probe_remove_final_norm} from probe config")
+    remove_final_norm = args_eval["encoder"]["remove_final_norm"] = args_eval["encoder"].get(
+        "remove_final_norm", probe_remove_final_norm
+    )
+
+    global_seed = args_eval.get("seed", 0)
+    random.seed(global_seed)
+    np.random.seed(global_seed)
+    torch.manual_seed(global_seed)
+    torch.backends.cudnn.benchmark = True
+
+    resume_checkpoint = args_eval.get("resume_checkpoint", False) or resume_preempt
+
+    # -- LOGGING
+    args_logging = args_eval.get("logging", {})
+    eval_tag = args_logging["tag"] = args_logging.get("tag", args_eval.get("tag", None))
+    write_tag = "ttt"
+    use_wandb = args_logging.get("use_wandb", False)
+
+    if eval_tag is not None:
+        pass
+    elif args_eval.get("config_file") is not None:
+        config_filename = os.path.splitext(os.path.basename(args_eval["config_file"]))[0]
+        eval_tag = args_logging["tag"] = config_filename
+
+    # ----------------------------------------------------------------------- #
+
+    try:
+        mp.set_start_method("spawn")
+    except Exception:
+        pass
+
+    if not torch.cuda.is_available():
+        device = torch.device("cpu")
+    else:
+        device = torch.device("cuda:0")
+        torch.cuda.set_device(device)
+
+    world_size, rank = init_distributed()
+    logger.info(f"Initialized (rank/world-size) {rank}/{world_size}")
+    if rank > 0:
+        logger.setLevel(logging.ERROR)
+        use_wandb = False
+    if not classifiers_kwargs and not is_direct_model:
+        raise ValueError(
+            "No classifiers configuration found. Specify in eval config or ensure probe checkpoint contains config."
+        )
+
+    # Baseline batch size per GPU
+    if baseline_batch_size % world_size != 0:
+        raise ValueError(f"Baseline batch size {baseline_batch_size} must be divisible by world size {world_size}")
+    baseline_bs_per_gpu = baseline_batch_size // world_size
+
+    # ----------------------------------------------------------------------- #
+    # Initialize encoder (4-path loading)
+    # ----------------------------------------------------------------------- #
+
+    has_predictor = False  # Track whether we can do TTT
+
+    if is_direct_model:
+        encoder, pretraining_info = load_third_party_model(
+            model_type=third_party_checkpoint,
+            model_name=pretrained_checkpoint,
+            img_size=resolution,
+            device=device,
+            checkpoint_key=checkpoint_key,
+            num_classes=num_classes,
+        )
+        if remove_final_norm:
+            is_post_norm = getattr(encoder, "layer_norm_first", True) is False
+            if is_post_norm:
+                logger.warning("Skipping remove_final_norm for POST-norm model")
+            else:
+                encoder.norm = torch.nn.Identity()
+    elif is_finetuned:
+        ft_pretrain = ckpt_pretrain
+        ft_meta = ckpt_config.get("meta", ft_pretrain)
+
+        encoder_model_name = model_name or ft_meta.get("model_name") or ft_pretrain.get("model_name")
+        encoder_args = {
+            "img_size": resolution,
+            "patch_size": patch_size or ft_pretrain.get("patch_size"),
+            "cls_tokens": (
+                cls_tokens if cls_tokens is not None else ft_meta.get("cls_tokens", ft_pretrain.get("cls_tokens", 0))
+            ),
+            "reg_tokens": (
+                reg_tokens if reg_tokens is not None else ft_meta.get("reg_tokens", ft_pretrain.get("reg_tokens", 0))
+            ),
+            "use_rope": ft_meta.get("use_rope", ft_pretrain.get("use_rope", False)),
+            "use_layer_scale": ft_meta.get("use_layer_scale", ft_pretrain.get("use_layer_scale", False)),
+            "use_sdpa": use_sdpa,
+            "drop_path_rate": drop_path_rate,
+        }
+        if eval_in_chans is not None:
+            encoder_args["in_chans"] = eval_in_chans
+
+        logger.info(f"Creating encoder {encoder_model_name} from fine-tuned checkpoint config")
+        encoder = vit.__dict__[encoder_model_name](**encoder_args)
+
+        encoder_state_dict = ckpt["encoder"]
+        encoder_state_dict = {k.replace("module.", ""): v for k, v in encoder_state_dict.items()}
+        msg = encoder.load_state_dict(encoder_state_dict, strict=True)
+        logger.info(f"Loaded encoder weights from fine-tuned checkpoint with msg: {msg}")
+
+        if remove_final_norm:
+            encoder.norm = torch.nn.Identity()
+
+        encoder.to(device)
+        pretraining_info = {
+            "epoch": ckpt.get("epoch", 0),
+            "config": ckpt_config,
+            "run_id": ckpt.get("run_id", None),
+        }
+    elif third_party_checkpoint is not None:
+        encoder, pretraining_info = load_third_party_model(
+            model_type=third_party_checkpoint,
+            model_name=ckp_fname,
+            img_size=resolution,
+            device=device,
+            checkpoint_key=checkpoint_key,
+        )
+        if remove_final_norm:
+            is_post_norm = getattr(encoder, "layer_norm_first", True) is False
+            if is_post_norm:
+                logger.warning("Skipping remove_final_norm for POST-norm model")
+            else:
+                encoder.norm = torch.nn.Identity()
+    else:
+        encoder, pretraining_info = init_model(
+            crop_size=resolution,
+            device=device,
+            pretrained=pretrained_path,
+            model_name=model_name,
+            patch_size=patch_size,
+            cls_tokens=cls_tokens,
+            reg_tokens=reg_tokens,
+            drop_path_rate=drop_path_rate,
+            remove_final_norm=remove_final_norm,
+            checkpoint_key=checkpoint_key,
+            use_sdpa=use_sdpa,
+            in_chans=eval_in_chans,
+            adapt_patch_embed=adapt_patch_embed,
+        )
+    encoder.eval()
+    for p in encoder.parameters():
+        p.requires_grad = False
+
+    # Extract model info from pretraining_info
+    pt_config = pretraining_info.get("config", {})
+    if "meta" in pt_config:
+        config_meta = pt_config["meta"]
+        config_mask = pt_config.get("mask", {})
+    else:
+        config_meta = pt_config.get("pretrain", {})
+        config_mask = config_meta
+
+    if model_name is None:
+        model_name = args_eval["pretrain"]["model_name"] = config_meta.get("model_name")
+    if patch_size is None:
+        patch_size = args_eval["pretrain"]["patch_size"] = config_mask.get("patch_size")
+    if cls_tokens is None:
+        cls_tokens = args_eval["pretrain"]["cls_tokens"] = config_meta.get("cls_tokens", 0)
+    if reg_tokens is None:
+        reg_tokens = args_eval["pretrain"]["reg_tokens"] = config_meta.get("reg_tokens", 0)
+
+    # ----------------------------------------------------------------------- #
+    # Load predictor from pretrain checkpoint (for TTT)
+    # ----------------------------------------------------------------------- #
+
+    predictor = None
+    pretrain_config = None
+
+    # For native probe path: load pretrain checkpoint to get predictor
+    if not is_direct_model and not is_finetuned and third_party_checkpoint is None:
+        if os.path.isfile(pretrained_path):
+            logger.info(f"Loading pretrain checkpoint for predictor: {pretrained_path}")
+            pretrain_ckpt = torch.load(pretrained_path, map_location="cpu")
+            if "predictor" in pretrain_ckpt and pretrain_ckpt["predictor"] is not None:
+                predictor, pretrain_config = load_predictor(pretrain_ckpt, encoder, device)
+                has_predictor = True
+                logger.info("Loaded predictor from pretrain checkpoint")
+            else:
+                logger.warning("Pretrain checkpoint has no predictor (Data2Vec mode?) — TTT will be skipped")
+            del pretrain_ckpt
+        else:
+            logger.warning(f"Pretrain checkpoint not found at {pretrained_path} — TTT will be skipped")
+
+    if not has_predictor:
+        logger.warning("No predictor available — will only run baseline evaluation (no TTT)")
+
+    # ----------------------------------------------------------------------- #
+    # Initialize classifiers
+    # ----------------------------------------------------------------------- #
+
+    if is_direct_model:
+        builtin_classifier = BuiltinClassifier(encoder)
+        builtin_classifier = builtin_classifier.to(device)
+        builtin_classifier.eval()
+        classifiers = [builtin_classifier]
+        classifier_code = f"builtin_{pretrained_checkpoint}"
+        classifiers_kwargs = [
+            {
+                "classifier_type": "builtin",
+                "classifier_type_sh": "builtin",
+                "classifier_code": classifier_code,
+            }
+        ]
+        logger.info(f"Using built-in classification head: {classifier_code}")
+    else:
+        classifiers = []
+        classifiers_kwargs_use = []
+        classifier_state_dicts = ckpt["classifiers"]
+
+        sd_idx = 0
+        for ckwargs in classifiers_kwargs:
+            classifier, classifier_codes = make_classifier_head(
+                classifier_type=ckwargs["classifier_type"],
+                ckwargs=ckwargs,
+                encoder=encoder,
+                num_cls_tokens=cls_tokens,
+                num_reg_tokens=reg_tokens,
+                num_classes=num_classes,
+            )
+            if classifier is None:
+                logger.info(f"Skipping classifier {ckwargs['classifier_type']} (not valid for this encoder)")
+                continue
+
+            if sd_idx >= len(classifier_state_dicts):
+                raise ValueError(
+                    f"More valid classifier configs than checkpoint state dicts ({len(classifier_state_dicts)}). "
+                    f"Ensure the eval config matches the probe checkpoint."
+                )
+
+            classifier_type, classifier_type_sh, classifier_code = classifier_codes
+            ckwargs["classifier_type"] = classifier_type
+            ckwargs["classifier_type_sh"] = classifier_type_sh
+
+            classifier.load_state_dict(classifier_state_dicts[sd_idx], strict=True)
+            sd_idx += 1
+            classifier = classifier.to(device)
+            classifier.eval()
+            classifiers.append(classifier)
+
+            # Build classifier code for identification
+            lr_code = f"{ckwargs.get('lr_ref', 0)}"
+            if ckwargs.get("lr_start") is not None and ckwargs["lr_start"] != ckwargs.get("lr_ref"):
+                lr_code = f"{ckwargs['lr_start']},{lr_code}"
+            if ckwargs.get("lr_final") is not None and ckwargs["lr_final"] != ckwargs.get("lr_ref"):
+                lr_code = f"{lr_code},{ckwargs['lr_final']}"
+            wd_code = f"{ckwargs.get('wd_ref', 0)}"
+            if ckwargs.get("start_wd") is not None and ckwargs["start_wd"] != ckwargs.get("wd_ref"):
+                wd_code = f"{ckwargs['start_wd']},{wd_code}"
+            if ckwargs.get("wd_final") is not None and ckwargs["wd_final"] != ckwargs.get("wd_ref"):
+                wd_code = f"{wd_code},{ckwargs['wd_final']}"
+            classifier_code = f"{classifier_code}_lr{lr_code}_wd{wd_code}_wu{ckwargs.get('warmup', 0)}"
+            ckwargs["classifier_code"] = classifier_code
+            classifiers_kwargs_use.append(ckwargs)
+
+        classifiers_kwargs = classifiers_kwargs_use
+
+        if sd_idx != len(classifier_state_dicts):
+            raise ValueError(
+                f"Mismatch between valid classifier configs ({sd_idx}) "
+                f"and checkpoint state dicts ({len(classifier_state_dicts)}). "
+                f"Ensure the eval config matches the probe checkpoint."
+            )
+
+        logger.info(f"Loaded {len(classifiers)} classifiers from checkpoint")
+
+    # ----------------------------------------------------------------------- #
+    # Prepare TTT components
+    # ----------------------------------------------------------------------- #
+
+    # Extract target config from pretrain config
+    if pretrain_config is not None:
+        meta = pretrain_config["meta"]
+    elif pt_config and "meta" in pt_config:
+        meta = pt_config["meta"]
+    else:
+        meta = {}
+
+    target_names_raw = meta.get("targets", ["final"])
+    if isinstance(target_names_raw[0], str):
+        target_names = [target_names_raw]
+    else:
+        target_names = target_names_raw
+
+    target_standardization = meta.get("target_standardization", "layer_norm")
+    multitarget_standardization = meta.get("multitarget_standardization", True)
+    target_combine_method = meta.get("target_combine_method", "concat")
+    target_combine_standardization = meta.get("target_combine_standardization", "noop")
+    target_reg_tokens = meta.get("target_reg_tokens", False)
+    num_global_targets = meta.get("num_global_targets", 0)
+    if num_global_targets == 0 and target_reg_tokens:
+        num_global_targets = cls_tokens + reg_tokens
+
+    # Create teacher encoder (deep copy of encoder, with real norm)
+    teacher_encoder = None
+    original_norm = None
+    mask_collator_ttt = None
+    initial_encoder_state = None
+    initial_predictor_state = None
+
+    if has_predictor:
+        # We need the encoder WITH its real LayerNorm for TTT
+        # The loaded encoder may have norm=Identity if remove_final_norm=True
+        # We need to reconstruct it from the pretrain checkpoint
+        if remove_final_norm:
+            # The encoder was loaded with remove_final_norm=True (norm=Identity)
+            # Load a fresh copy from pretrain for teacher + initial student state
+            logger.info("Loading fresh encoder with real LayerNorm for TTT...")
+            teacher_encoder, _ = init_model(
+                crop_size=resolution,
+                device=device,
+                pretrained=pretrained_path,
+                model_name=model_name,
+                patch_size=patch_size,
+                cls_tokens=cls_tokens,
+                reg_tokens=reg_tokens,
+                drop_path_rate=0.0,
+                remove_final_norm=False,  # Keep real norm
+                checkpoint_key=checkpoint_key,
+                use_sdpa=use_sdpa,
+                in_chans=eval_in_chans,
+                adapt_patch_embed=adapt_patch_embed,
+            )
+            teacher_encoder.eval()
+            for p in teacher_encoder.parameters():
+                p.requires_grad = False
+
+            # Student encoder also needs real norm for TTT
+            # Create a fresh student encoder from pretrain checkpoint
+            student_encoder, _ = init_model(
+                crop_size=resolution,
+                device=device,
+                pretrained=pretrained_path,
+                model_name=model_name,
+                patch_size=patch_size,
+                cls_tokens=cls_tokens,
+                reg_tokens=reg_tokens,
+                drop_path_rate=drop_path_rate,
+                remove_final_norm=False,  # Keep real norm for TTT
+                checkpoint_key=checkpoint_key,
+                use_sdpa=use_sdpa,
+                in_chans=eval_in_chans,
+                adapt_patch_embed=adapt_patch_embed,
+            )
+            original_norm = student_encoder.norm  # The real LayerNorm
+        else:
+            # norm is already real — use encoder directly
+            teacher_encoder = copy.deepcopy(encoder)
+            teacher_encoder.eval()
+            for p in teacher_encoder.parameters():
+                p.requires_grad = False
+
+            student_encoder = copy.deepcopy(encoder)
+            original_norm = student_encoder.norm
+
+        initial_encoder_state = copy.deepcopy(student_encoder.state_dict())
+        initial_predictor_state = copy.deepcopy(predictor.state_dict())
+
+        # Create mask collator for TTT
+        ttt_pretrain_config = pretrain_config if pretrain_config is not None else pt_config
+        mask_collator_ttt = make_ttt_mask_collator(ttt_pretrain_config, resolution, patch_size)
+
+        logger.info(f"TTT config: num_steps={ttt_num_steps}, ttt_batch_size={ttt_batch_size}")
+        logger.info(f"  lr={ttt_lr}, momentum={ttt_momentum}, weight_decay={ttt_weight_decay}")
+        logger.info(f"  adapt_params={ttt_adapt_params}")
+        logger.info(f"  target_names={target_names}")
+        logger.info(f"  target_standardization={target_standardization}")
+        logger.info(f"  target_combine_method={target_combine_method}")
+    else:
+        student_encoder = None
+
+    # ----------------------------------------------------------------------- #
+    # Output directory and resume checkpoint
+    # ----------------------------------------------------------------------- #
+
+    if is_direct_model:
+        ckpt_folder = args_logging.get("folder", ".")
+        folder = os.path.join(ckpt_folder, "ttt", pretrained_checkpoint)
+    else:
+        ckpt_folder = os.path.dirname(pretrained_checkpoint)
+        folder = os.path.join(ckpt_folder, "ttt/")
+    if eval_tag is not None:
+        folder = os.path.join(folder, eval_tag)
+    os.makedirs(folder, exist_ok=True)
+
+    # Config signature for invalidating cached results
+    ttt_config_signature = {
+        "num_steps": ttt_num_steps,
+        "ttt_batch_size": ttt_batch_size,
+        "lr": ttt_lr,
+        "momentum": ttt_momentum,
+        "weight_decay": ttt_weight_decay,
+        "adapt_params": ttt_adapt_params,
+        "eval_datasets": sorted(eval_datasets),
+        "imagenet_c_severities": sorted(imagenet_c_severities),
+        "imagenet_c_corruptions": sorted(imagenet_c_corruptions) if imagenet_c_corruptions else None,
+        "classifier_codes": sorted(ck.get("classifier_code", "") for ck in classifiers_kwargs),
+    }
+
+    progress_checkpoint_path = os.path.join(folder, "ttt-checkpoint.pth.tar")
+    saved_state = None
+    if resume_checkpoint and os.path.exists(progress_checkpoint_path):
+        logger.info(f"Loading progress checkpoint from {progress_checkpoint_path}")
+        saved_state = torch.load(progress_checkpoint_path, map_location="cpu")
+        logger.info(f"  Completed datasets: {saved_state.get('completed_datasets', [])}")
+        logger.info(f"  Completed corruptions: {len(saved_state.get('completed_corruptions', []))}")
+
+        saved_signature = saved_state.get("ttt_config_signature", None)
+        if saved_signature is not None and saved_signature != ttt_config_signature:
+            logger.warning(
+                f"TTT config changed since checkpoint was saved. Invalidating cached results.\n"
+                f"  Saved: {saved_signature}\n"
+                f"  Current: {ttt_config_signature}"
+            )
+            saved_state = None
+
+    def save_progress_checkpoint(state):
+        if rank == 0:
+            torch.save(state, progress_checkpoint_path)
+            logger.info(f"Progress checkpoint saved to {progress_checkpoint_path}")
+
+    # Initialize state
+    clean_accs = saved_state.get("clean_accs", None) if saved_state else None
+    ttt_results = saved_state.get("ttt_results", {}) if saved_state else {}
+    completed_datasets = set(saved_state.get("completed_datasets", [])) if saved_state else set()
+    completed_corruptions = set()
+    if saved_state:
+        completed_corruptions = {tuple(x) for x in saved_state.get("completed_corruptions", [])}
+
+    # Synchronize all ranks before wandb.init
+    if dist.is_initialized():
+        dist.barrier()
+
+    # -- wandb
+    if use_wandb:
+        import wandb
+
+        if is_direct_model:
+            wandb_run_name = f"{eval_tag}__{pretrained_checkpoint}"
+        else:
+            ckpt_folder_name = os.path.basename(ckpt_folder.rstrip("/"))
+            pretrain_folder_name = os.path.basename(pretrain_folder.rstrip("/"))
+            wandb_run_name = f"{eval_tag}__{ckpt_folder_name}__{pretrain_folder_name}"
+        wandb_run_id = os.environ.get("SLURM_JOB_ID", None)
+        if wandb_run_id is not None and os.environ.get("SLURM_CLUSTER_NAME", "") != "":
+            wandb_run_id = os.environ["SLURM_CLUSTER_NAME"] + "." + wandb_run_id
+        tags = ["eval", "ttt", eval_tag]
+        wandb.init(
+            project="bootleg",
+            name=wandb_run_name,
+            id=wandb_run_id,
+            config=args_eval,
+            dir=folder,
+            job_type="ttt",
+            tags=tags,
+            resume="allow" if resume_checkpoint else "never",
+            settings=wandb.Settings(init_timeout=120),
+        )
+
+    # ===================================================================== #
+    # Step 1: Evaluate on clean IN-1k val (baseline)
+    # ===================================================================== #
+
+    if clean_accs is not None:
+        logger.info("Skipping clean IN-1k eval (loaded from checkpoint)")
+    else:
+        logger.info("Evaluating baseline on clean ImageNet-1k validation set...")
+        clean_results = evaluate_baseline(
+            encoder=encoder,
+            classifiers=classifiers,
+            classifiers_kwargs=classifiers_kwargs,
+            device=device,
+            dataset_name=dataset_name,
+            root_path=root_path,
+            image_folder=image_folder,
+            resolution=resolution,
+            batch_size=baseline_bs_per_gpu,
+            world_size=world_size,
+            rank=rank,
+            num_workers=num_workers,
+            amp_dtype=amp_dtype,
+            normalization=normalization,
+        )
+
+        clean_accs = [clean_results[ck["classifier_code"]]["baseline"] for ck in classifiers_kwargs]
+        ttt_results["imagenet_clean"] = clean_results
+
+        for ckwargs, acc in zip(classifiers_kwargs, clean_accs):
+            logger.info(f"  {ckwargs['classifier_code']}: {acc:.2f}%")
+
+        save_progress_checkpoint(
+            {
+                "clean_accs": clean_accs,
+                "ttt_results": ttt_results,
+                "completed_datasets": sorted(completed_datasets),
+                "completed_corruptions": sorted(completed_corruptions),
+                "ttt_config_signature": ttt_config_signature,
+            }
+        )
+
+    # ===================================================================== #
+    # Step 2: TTT evaluation on shifted test sets
+    # ===================================================================== #
+
+    logger.info("=" * 60)
+    logger.info("Starting TTT evaluation on shifted test sets")
+    logger.info("=" * 60)
+
+    def run_ttt_on_dataset(eval_ds_name, ds_dataset_name, ds_image_folder, ds_class_indices, result_key):
+        """Run baseline + TTT adaptation on one dataset."""
+        ds_results = {}
+
+        # Baseline pass (all classifiers at once, frozen encoder)
+        logger.info(f"  Running baseline eval on {eval_ds_name}...")
+        baseline_results = evaluate_baseline(
+            encoder=encoder,
+            classifiers=classifiers,
+            classifiers_kwargs=classifiers_kwargs,
+            device=device,
+            dataset_name=ds_dataset_name,
+            root_path=root_path,
+            image_folder=ds_image_folder,
+            resolution=resolution,
+            batch_size=baseline_bs_per_gpu,
+            world_size=world_size,
+            rank=rank,
+            num_workers=num_workers,
+            amp_dtype=amp_dtype,
+            normalization=normalization,
+            class_indices=ds_class_indices,
+        )
+
+        for code, metrics in baseline_results.items():
+            ds_results[code] = {"baseline": metrics["baseline"]}
+
+        # TTT pass (per-image adaptation)
+        if has_predictor:
+            logger.info(f"  Running TTT adaptation on {eval_ds_name}...")
+            ttt_accs, mean_loss = evaluate_ttt_dataset(
+                student_encoder=student_encoder,
+                predictor=predictor,
+                teacher_encoder=teacher_encoder,
+                classifiers=classifiers,
+                classifiers_kwargs=classifiers_kwargs,
+                initial_encoder_state=initial_encoder_state,
+                initial_predictor_state=initial_predictor_state,
+                mask_collator=mask_collator_ttt,
+                target_names=target_names,
+                target_standardization=target_standardization,
+                multitarget_standardization=multitarget_standardization,
+                target_combine_method=target_combine_method,
+                target_combine_standardization=target_combine_standardization,
+                num_global_targets=num_global_targets,
+                target_reg_tokens=target_reg_tokens,
+                ttt_config=ttt_config,
+                device=device,
+                dataset_name=ds_dataset_name,
+                root_path=root_path,
+                image_folder=ds_image_folder,
+                resolution=resolution,
+                world_size=world_size,
+                rank=rank,
+                num_workers=num_workers,
+                amp_dtype=amp_dtype,
+                remove_final_norm=remove_final_norm,
+                original_norm=original_norm,
+                normalization=normalization,
+                class_indices=ds_class_indices,
+            )
+
+            ds_results["_mean_ttt_loss"] = mean_loss
+
+            for code, metrics in ttt_accs.items():
+                if code in ds_results:
+                    ds_results[code]["ttt"] = metrics["ttt"]
+                    ds_results[code]["improvement"] = metrics["ttt"] - ds_results[code]["baseline"]
+        else:
+            logger.info(f"  Skipping TTT on {eval_ds_name} (no predictor available)")
+
+        # Log results
+        for code, metrics in ds_results.items():
+            if code.startswith("_"):
+                continue
+            baseline = metrics.get("baseline", 0)
+            ttt_acc = metrics.get("ttt", None)
+            improvement = metrics.get("improvement", None)
+            if ttt_acc is not None:
+                logger.info(f"    {code}: baseline={baseline:.2f}% ttt={ttt_acc:.2f}% (Δ={improvement:+.2f}%)")
+            else:
+                logger.info(f"    {code}: baseline={baseline:.2f}%")
+
+        return ds_results
+
+    def log_wandb_results(ds_name, ds_results):
+        """Log results for a single dataset to wandb incrementally."""
+        if not use_wandb:
+            return
+        log_dict = {}
+        for code, metrics in ds_results.items():
+            if code.startswith("_"):
+                if code == "_mean_ttt_loss":
+                    log_dict[f"TTT/{ds_name}/mean_loss"] = metrics
+                continue
+            if not isinstance(metrics, dict) or "baseline" not in metrics:
+                continue
+            log_dict[f"TTT/{ds_name}/{code}/baseline"] = metrics["baseline"]
+            if "ttt" in metrics:
+                log_dict[f"TTT/{ds_name}/{code}/ttt"] = metrics["ttt"]
+                log_dict[f"TTT/{ds_name}/{code}/improvement"] = metrics["improvement"]
+        if log_dict:
+            wandb.log(log_dict, commit=True)
+
+    # Evaluate on shifted test sets
+    for eval_ds in eval_datasets:
+        ds_key = eval_ds.lower().replace("-", "").replace("_", "")
+
+        # Handle imagenet-c: expand into per-corruption/severity runs
+        if ds_key == "imagenetc":
+            corruptions = imagenet_c_corruptions or IMAGENET_C_CORRUPTION_TYPES
+            for corruption_type in corruptions:
+                for severity in imagenet_c_severities:
+                    if (corruption_type, severity) in completed_corruptions:
+                        logger.info(f"Skipping ImageNet-C {corruption_type} sev={severity} (loaded from checkpoint)")
+                        continue
+
+                    c_ds_key = f"imagenetc{corruption_type.replace('_', '')}{severity}"
+                    logger.info(f"Evaluating TTT on ImageNet-C {corruption_type} sev={severity}...")
+                    try:
+                        c_results = run_ttt_on_dataset(
+                            eval_ds_name=f"imagenet_c_{corruption_type}_{severity}",
+                            ds_dataset_name=c_ds_key,
+                            ds_image_folder=None,
+                            ds_class_indices=None,
+                            result_key=f"imagenet_c_{corruption_type}_{severity}",
+                        )
+                        result_key = f"imagenet_c_{corruption_type}_{severity}"
+                        ttt_results[result_key] = c_results
+
+                        log_wandb_results(result_key, c_results)
+                        completed_corruptions.add((corruption_type, severity))
+                        save_progress_checkpoint(
+                            {
+                                "clean_accs": clean_accs,
+                                "ttt_results": ttt_results,
+                                "completed_datasets": sorted(completed_datasets),
+                                "completed_corruptions": sorted(completed_corruptions),
+                                "ttt_config_signature": ttt_config_signature,
+                            }
+                        )
+                    except Exception as e:
+                        logger.warning(f"Failed to evaluate ImageNet-C {corruption_type} sev={severity}: {e}")
+            continue
+
+        class_indices = None
+        if ds_key in ["imagenetr", "imagenetrendition"]:
+            class_indices = IMAGENET_R_CLASS_INDICES
+        elif ds_key == "imageneta":
+            class_indices = IMAGENET_A_CLASS_INDICES
+
+        if eval_ds in completed_datasets:
+            logger.info(f"Skipping {eval_ds} (loaded from checkpoint)")
+            continue
+
+        logger.info(f"Evaluating TTT on {eval_ds}...")
+        try:
+            ds_results = run_ttt_on_dataset(
+                eval_ds_name=eval_ds,
+                ds_dataset_name=eval_ds,
+                ds_image_folder=None,
+                ds_class_indices=class_indices,
+                result_key=eval_ds,
+            )
+            ttt_results[eval_ds] = ds_results
+
+            log_wandb_results(eval_ds, ds_results)
+            completed_datasets.add(eval_ds)
+            save_progress_checkpoint(
+                {
+                    "clean_accs": clean_accs,
+                    "ttt_results": ttt_results,
+                    "completed_datasets": sorted(completed_datasets),
+                    "completed_corruptions": sorted(completed_corruptions),
+                    "ttt_config_signature": ttt_config_signature,
+                }
+            )
+        except Exception as e:
+            logger.warning(f"Failed to evaluate {eval_ds}: {e}")
+
+    # ===================================================================== #
+    # Output results
+    # ===================================================================== #
+
+    # Write CSV results
+    if rank == 0:
+        results_csv_file = os.path.join(folder, f"{write_tag}_results_r0.csv")
+        with open(results_csv_file, "w") as f:
+            f.write("dataset,classifier_code,baseline_acc,ttt_acc,improvement,mean_ttt_loss\n")
+            for ds_name, ds_results in ttt_results.items():
+                if not isinstance(ds_results, dict):
+                    continue
+                mean_loss = ds_results.get("_mean_ttt_loss", "")
+                if mean_loss != "":
+                    mean_loss = f"{mean_loss:.6f}"
+                for code, metrics in ds_results.items():
+                    if code.startswith("_"):
+                        continue
+                    if not isinstance(metrics, dict) or "baseline" not in metrics:
+                        continue
+                    baseline = metrics["baseline"]
+                    ttt_acc = metrics.get("ttt", "")
+                    improvement = metrics.get("improvement", "")
+                    if ttt_acc != "":
+                        ttt_acc = f"{ttt_acc:.4f}"
+                    if improvement != "":
+                        improvement = f"{improvement:.4f}"
+                    f.write(f"{ds_name},{code},{baseline:.4f},{ttt_acc},{improvement},{mean_loss}\n")
+        logger.info(f"Results written to {results_csv_file}")
+
+        # Save full results checkpoint
+        torch.save(
+            {"ttt_results": ttt_results, "config": args_eval},
+            os.path.join(folder, "ttt_results.pth.tar"),
+        )
+
+    # Finish wandb (results were logged incrementally after each dataset)
+    if use_wandb:
+        wandb.finish(exit_code=0)
+
+    # Clean up progress checkpoint on successful completion
+    if rank == 0 and os.path.exists(progress_checkpoint_path):
+        os.remove(progress_checkpoint_path)
+        logger.info(f"Removed progress checkpoint: {progress_checkpoint_path}")
+
+    # Print summary
+    logger.info("=" * 60)
+    logger.info("TTT Results Summary")
+    logger.info("=" * 60)
+
+    classifier_codes = [ck.get("classifier_code", "") for ck in classifiers_kwargs]
+    for code in classifier_codes:
+        baseline_vals = []
+        ttt_vals = []
+        for ds_name, ds_results in ttt_results.items():
+            if ds_name == "imagenet_clean":
+                continue
+            if not isinstance(ds_results, dict):
+                continue
+            if code in ds_results:
+                baseline_vals.append(ds_results[code]["baseline"])
+                if "ttt" in ds_results[code]:
+                    ttt_vals.append(ds_results[code]["ttt"])
+        if baseline_vals:
+            avg_baseline = np.mean(baseline_vals)
+            logger.info(f"  {code}:")
+            logger.info(f"    Average baseline: {avg_baseline:.2f}%")
+            if ttt_vals:
+                avg_ttt = np.mean(ttt_vals)
+                logger.info(f"    Average TTT:      {avg_ttt:.2f}%")
+                logger.info(f"    Average improvement: {avg_ttt - avg_baseline:+.2f}%")
+
+    logger.info("TTT evaluation complete!")
