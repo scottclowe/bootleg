@@ -12,8 +12,6 @@ Compares Bootleg, I-JEPA, MAE, and supervised ViT models on standard OOD benchma
 import os
 import time
 
-_GLOBAL_T0 = time.time()
-
 try:
     os.environ["CUDA_VISIBLE_DEVICES"] = os.environ["SLURM_LOCALID"]
 except Exception:
@@ -35,6 +33,7 @@ from PIL import Image
 from torch.utils.data import Dataset
 
 from evals._common.helper import init_model
+from evals.scaffold import check_time_and_requeue
 
 
 class FlatImageFolder(Dataset):
@@ -303,6 +302,7 @@ def evaluate_ood_detection(
     prior_results: Optional[Dict] = None,
     completed_datasets: Optional[set] = None,
     save_callback=None,
+    requeue_check=None,
     histogram_bins: int = 200,
 ) -> Dict:
     """
@@ -340,6 +340,8 @@ def evaluate_ood_detection(
         Set of OOD dataset names already evaluated (to skip on resume).
     save_callback : callable, optional
         Called with (results_dict, completed_datasets_set) after each OOD dataset.
+    requeue_check : callable, optional
+        Called with (time_step) after each dataset. Returns True if requeue was triggered.
     histogram_bins : int, default=200
         Number of bins for score distribution histograms.
 
@@ -426,6 +428,7 @@ def evaluate_ood_detection(
         if ood_name in completed_datasets:
             logger.info(f"Skipping OOD dataset {ood_name} (loaded from checkpoint)")
             continue
+        t_start_step = time.time()
         logger.info(f"Evaluating on OOD dataset: {ood_name}")
         results[ood_name] = {}
 
@@ -482,6 +485,10 @@ def evaluate_ood_detection(
         completed_datasets.add(ood_name)
         if save_callback is not None:
             save_callback(results, completed_datasets)
+        if requeue_check is not None:
+            t_step = time.time() - t_start_step
+            if requeue_check(t_step):
+                break
 
     return results
 
@@ -794,6 +801,9 @@ def main(
     logger.info("Starting OOD detection evaluation")
     logger.info("=" * 60)
 
+    def _requeue_check(time_step):
+        return check_time_and_requeue(timeout, time_step, use_wandb, rank, logger)
+
     results = evaluate_ood_detection(
         encoder=encoder,
         id_loader=id_loader,
@@ -810,6 +820,7 @@ def main(
         prior_results=prior_results,
         completed_datasets=prior_completed,
         save_callback=save_ood_progress,
+        requeue_check=_requeue_check,
         histogram_bins=histogram_bins,
     )
 

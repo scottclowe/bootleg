@@ -23,8 +23,6 @@ Reference: https://openreview.net/forum?id=e_yvNqkJKAW
 import os
 import time
 
-_GLOBAL_T0 = time.time()
-
 try:
     os.environ["CUDA_VISIBLE_DEVICES"] = os.environ["SLURM_LOCALID"]
 except Exception:
@@ -42,6 +40,7 @@ import torchvision.transforms as transforms
 from evals._common.helper import init_model
 from evals._common.third_party import load_pretrained_model as load_third_party_model
 from evals.robustness_eval.eval import BuiltinClassifier
+from evals.scaffold import check_time_and_requeue
 from src.datasets.api import IMAGENET_C_CORRUPTION_TYPES
 from src.datasets.image_dataset import make_image_dataloader
 from src.models.attentive_pooler import AttentiveClassifier
@@ -1034,6 +1033,7 @@ def main(
 
                     c_ds_key = f"imagenetc{corruption_type.replace('_', '')}{severity}"
                     logger.info(f"Evaluating T3A on ImageNet-C {corruption_type} sev={severity}...")
+                    t_start_step = time.time()
                     try:
                         c_results = evaluate_with_t3a(
                             encoder=encoder,
@@ -1083,6 +1083,9 @@ def main(
                                 "t3a_config_signature": t3a_config_signature,
                             }
                         )
+                        t_step = time.time() - t_start_step
+                        if check_time_and_requeue(timeout, t_step, use_wandb, rank, logger):
+                            return
                     except Exception as e:
                         logger.warning(f"Failed to evaluate ImageNet-C {corruption_type} sev={severity}: {e}")
             continue
@@ -1099,6 +1102,7 @@ def main(
             continue
 
         logger.info(f"Evaluating T3A on {eval_ds}...")
+        t_start_step = time.time()
         try:
             ds_results = evaluate_with_t3a(
                 encoder=encoder,
@@ -1144,6 +1148,9 @@ def main(
                     "t3a_config_signature": t3a_config_signature,
                 }
             )
+            t_step = time.time() - t_start_step
+            if check_time_and_requeue(timeout, t_step, use_wandb, rank, logger):
+                return
         except Exception as e:
             logger.warning(f"Failed to evaluate {eval_ds}: {e}")
 

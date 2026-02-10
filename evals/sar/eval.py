@@ -28,8 +28,6 @@ import math
 import os
 import time
 
-_GLOBAL_T0 = time.time()
-
 try:
     os.environ["CUDA_VISIBLE_DEVICES"] = os.environ["SLURM_LOCALID"]
 except Exception:
@@ -51,6 +49,7 @@ from evals.robustness_eval.eval import (
     BuiltinClassifier,
     make_eval_transform,
 )
+from evals.scaffold import check_time_and_requeue
 from src.datasets.api import IMAGENET_C_CORRUPTION_TYPES
 from src.datasets.image_dataset import make_image_dataloader
 from src.models.classifiers import make_classifier_head
@@ -1270,6 +1269,7 @@ def main(
 
                     c_ds_key = f"imagenetc{corruption_type.replace('_', '')}{severity}"
                     logger.info(f"Evaluating SAR on ImageNet-C {corruption_type} sev={severity}...")
+                    t_start_step = time.time()
                     try:
                         c_results = run_sar_on_dataset(
                             eval_ds_name=f"imagenet_c_{corruption_type}_{severity}",
@@ -1293,6 +1293,9 @@ def main(
                                 "sar_config_signature": sar_config_signature,
                             }
                         )
+                        t_step = time.time() - t_start_step
+                        if check_time_and_requeue(timeout, t_step, use_wandb, rank, logger):
+                            return
                     except Exception as e:
                         logger.warning(f"Failed to evaluate ImageNet-C {corruption_type} sev={severity}: {e}")
             continue
@@ -1308,6 +1311,7 @@ def main(
             continue
 
         logger.info(f"Evaluating SAR on {eval_ds}...")
+        t_start_step = time.time()
         try:
             ds_results = run_sar_on_dataset(
                 eval_ds_name=eval_ds,
@@ -1330,6 +1334,9 @@ def main(
                     "sar_config_signature": sar_config_signature,
                 }
             )
+            t_step = time.time() - t_start_step
+            if check_time_and_requeue(timeout, t_step, use_wandb, rank, logger):
+                return
         except Exception as e:
             logger.warning(f"Failed to evaluate {eval_ds}: {e}")
 

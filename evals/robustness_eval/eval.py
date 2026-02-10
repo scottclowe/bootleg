@@ -23,8 +23,6 @@ For each classifier type, reports:
 import os
 import time
 
-_GLOBAL_T0 = time.time()
-
 try:
     os.environ["CUDA_VISIBLE_DEVICES"] = os.environ["SLURM_LOCALID"]
 except Exception:
@@ -42,6 +40,7 @@ import torchvision.transforms as transforms
 
 from evals._common.helper import init_model
 from evals._common.third_party import load_pretrained_model as load_third_party_model
+from evals.scaffold import check_time_and_requeue
 from src.datasets.api import IMAGENET_C_CORRUPTION_TYPES
 from src.datasets.image_dataset import make_image_dataloader
 from src.models.classifiers import make_classifier_head
@@ -838,6 +837,7 @@ def main(
             logger.info(f"Skipping {eval_ds} (loaded from checkpoint)")
             continue
 
+        t_start_step = time.time()
         try:
             logger.info(f"Evaluating on {eval_ds}...")
             accs = evaluate_dataset(
@@ -894,6 +894,9 @@ def main(
                     "completed_corruptions": sorted(completed_corruptions),
                 }
             )
+            t_step = time.time() - t_start_step
+            if check_time_and_requeue(timeout, t_step, use_wandb, rank, logger):
+                return
         except Exception as e:
             logger.warning(f"Failed to evaluate {eval_ds}: {e}")
 
@@ -907,6 +910,7 @@ def main(
                     continue
                 ds_name = f"ImageNet-C-{corruption_type}-{severity}"
                 ds_key = f"imagenetc{corruption_type.replace('_', '')}{severity}"
+                t_start_step = time.time()
                 try:
                     accs = evaluate_dataset(
                         encoder=encoder,
@@ -957,6 +961,9 @@ def main(
                             "completed_corruptions": sorted(completed_corruptions),
                         }
                     )
+                    t_step = time.time() - t_start_step
+                    if check_time_and_requeue(timeout, t_step, use_wandb, rank, logger):
+                        return
                 except Exception as e:
                     logger.warning(f"Failed to evaluate ImageNet-C {corruption_type} sev={severity}: {e}")
 

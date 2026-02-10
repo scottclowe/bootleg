@@ -7,10 +7,62 @@
 
 import importlib
 import logging
+import os
 import sys
+import time
 
 logging.basicConfig(stream=sys.stdout, level=logging.INFO)
 logger = logging.getLogger()
+
+_GLOBAL_T0 = time.time()
+
+
+def check_time_and_requeue(timeout, time_step, use_wandb, rank, logger, t0=None):
+    """Check remaining wall-time and requeue SLURM job if insufficient.
+
+    Call after saving a progress checkpoint. Returns True if requeue was
+    triggered (caller should exit its loop).
+    """
+    if timeout is None:
+        return False
+
+    if t0 is None:
+        t0 = _GLOBAL_T0
+
+    logger.info("Checking whether there is enough time for another step...")
+    for h in logger.handlers:
+        h.flush()
+
+    time_elapsed = time.time() - t0 + 5
+    time_remaining = (timeout - 2) * 60 - time_elapsed
+
+    if time_step * 1.05 > time_remaining:
+        logger.info(
+            f"Only {time_remaining / 60:.1f} minutes remaining for the job,"
+            f" but a step takes {time_step / 60:.1f} minutes."
+        )
+        if rank != 0:
+            pass
+        elif "SLURM_JOB_ID" not in os.environ:
+            logger.info("Not running on SLURM, so can not requeue.")
+        else:
+            if use_wandb:
+                import wandb
+
+                wandb.mark_preempting()
+                wandb.finish(exit_code=1)
+            SLURM_JOB_ID = os.environ["SLURM_JOB_ID"]
+            logger.info(f"Requeuing job {SLURM_JOB_ID}...")
+            import subprocess
+
+            subprocess.run(["scontrol", "requeue", SLURM_JOB_ID], check=True)
+            logger.info("Waiting for job to be requeued.")
+        for h in logger.handlers:
+            h.flush()
+        time.sleep(120)
+        return True
+
+    return False
 
 
 def resolve_third_party_checkpoint(third_party_checkpoint, pretrained_checkpoint):
