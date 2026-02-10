@@ -185,7 +185,8 @@ def collect_sar_params(encoder, skip_last_n_blocks=3, skip_final_norm=True):
 
     for i in range(adapt_blocks):
         block = enc.blocks[i]
-        for ln_name in ["norm1", "norm2"]:
+        # Check both naming conventions: norm1/norm2 (timm/native) and ln_1/ln_2 (torchvision)
+        for ln_name in ["norm1", "norm2", "ln_1", "ln_2"]:
             ln = getattr(block, ln_name, None)
             if ln is None:
                 continue
