@@ -47,7 +47,7 @@ from evals.robustness_eval.eval import (
     BuiltinClassifier,
     make_eval_transform,
 )
-from evals.scaffold import check_time_and_requeue
+from evals.scaffold import check_time_and_requeue, verify_checkpoint_complete
 from src.datasets.api import IMAGENET_C_CORRUPTION_TYPES
 from src.datasets.image_dataset import make_image_dataloader
 from src.masks.multiblock import MaskCollator
@@ -889,6 +889,9 @@ def main(
         ckpt = torch.load(pretrained_checkpoint, map_location="cpu")
         ckpt_config = ckpt.get("config", {})
         ckpt_pretrain = ckpt_config.get("pretrain", {})
+
+        if args_eval.setdefault("verify_checkpoint_complete", True):
+            verify_checkpoint_complete(ckpt, pretrained_checkpoint, logger)
 
     if is_direct_model:
         is_finetuned = False

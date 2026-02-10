@@ -65,6 +65,38 @@ def check_time_and_requeue(timeout, time_step, use_wandb, rank, logger, t0=None)
     return False
 
 
+def verify_checkpoint_complete(ckpt, pretrained_checkpoint, logger):
+    """Verify that a probe/fine-tune checkpoint completed all training epochs.
+
+    Compares ckpt["epoch"] against the num_epochs in the checkpoint's saved
+    config.  Raises RuntimeError on mismatch so that downstream evals don't
+    silently run on an incomplete probe.
+
+    Parameters
+    ----------
+    ckpt : dict
+        Loaded checkpoint dictionary.
+    pretrained_checkpoint : str
+        Path to the checkpoint file (for error messages).
+    logger : logging.Logger
+        Logger instance.
+    """
+    ckpt_epoch = ckpt.get("epoch", None)
+    target_epochs = ckpt.get("config", {}).get("optimization", {}).get("num_epochs", None)
+
+    if ckpt_epoch is None or target_epochs is None:
+        logger.warning("Cannot verify checkpoint completeness (epoch or num_epochs not in checkpoint). Skipping check.")
+        return
+
+    if ckpt_epoch < target_epochs:
+        raise RuntimeError(
+            f"Checkpoint is incomplete: {pretrained_checkpoint} "
+            f"trained for {ckpt_epoch}/{target_epochs} epochs. "
+            f"Set verify_checkpoint_complete=false in the eval config to skip this check."
+        )
+    logger.info(f"Checkpoint verified: {ckpt_epoch}/{target_epochs} epochs completed")
+
+
 def resolve_third_party_checkpoint(third_party_checkpoint, pretrained_checkpoint):
     """
     Resolve third_party_checkpoint value, inferring model type if needed.
