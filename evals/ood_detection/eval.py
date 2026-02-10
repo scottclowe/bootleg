@@ -521,39 +521,40 @@ def main(
         args_eval["pretrain"]["checkpoint"] = ckp_fname
 
     # -- PRETRAIN
-    args_pretrain = args_eval.get("pretrain", {})
-    checkpoint_key = args_pretrain.get("checkpoint_key", "target_encoder")
+    args_pretrain = args_eval.setdefault("pretrain", {})
+    checkpoint_key = args_pretrain["checkpoint_key"] = args_pretrain.get("checkpoint_key", "target_encoder")
     model_name = args_pretrain.get("model_name", None)
     patch_size = args_pretrain.get("patch_size", None)
     cls_tokens = args_pretrain.get("cls_tokens", None)
     reg_tokens = args_pretrain.get("reg_tokens", None)
     pretrain_folder = args_pretrain.get("folder", "")
     ckp_fname = args_pretrain.get("checkpoint", "")
-    use_sdpa = args_pretrain.get("use_sdpa", True)
+    use_sdpa = args_pretrain["use_sdpa"] = args_pretrain.get("use_sdpa", True)
     pretrained_path = os.path.join(pretrain_folder, ckp_fname) if pretrain_folder and ckp_fname else None
 
     # -- DATA
-    args_data = args_eval.get("data", {})
-    num_workers = args_data.get("num_workers", 16)
-    root_path = args_data.get("root_path", "~/datasets/")
-    image_folder = args_data.get("image_folder", "imagenet/")
-    resolution = args_data.get("resolution", 224)
-    normalization = args_data.get("normalization", None)
+    args_data = args_eval.setdefault("data", {})
+    num_workers = args_data["num_workers"] = args_data.get("num_workers", 16)
+    root_path = args_data["root_path"] = args_data.get("root_path", "~/datasets/")
+    image_folder = args_data["image_folder"] = args_data.get("image_folder", "imagenet/")
+    resolution = args_data["resolution"] = args_data.get("resolution", 224)
+    normalization = args_data["normalization"] = args_data.get("normalization", None)
 
     # -- OOD DETECTION CONFIG
-    args_ood = args_eval.get("ood_detection", {})
-    id_subset_size = args_ood.get("id_subset_size", 50000)
-    methods = args_ood.get("methods", ["mahalanobis", "knn"])
-    knn_k_values = args_ood.get("knn_k", [10, 50, 100])
+    args_ood = args_eval.setdefault("ood_detection", {})
+    id_subset_size = args_ood["id_subset_size"] = args_ood.get("id_subset_size", 50000)
+    methods = args_ood["methods"] = args_ood.get("methods", ["mahalanobis", "knn"])
+    knn_k_values = args_ood["knn_k"] = args_ood.get("knn_k", [10, 50, 100])
     if isinstance(knn_k_values, int):
-        knn_k_values = [knn_k_values]
-    layer_selection = args_ood.get("layers", {}).get("selection", "quartiles")
-    histogram_bins = args_ood.get("histogram_bins", 200)
+        knn_k_values = args_ood["knn_k"] = [knn_k_values]
+    args_ood.setdefault("layers", {})
+    layer_selection = args_ood["layers"]["selection"] = args_ood["layers"].get("selection", "quartiles")
+    histogram_bins = args_ood["histogram_bins"] = args_ood.get("histogram_bins", 200)
 
     # OOD datasets to evaluate
-    near_ood = args_ood.get("near_ood_datasets", [])
-    far_ood = args_ood.get("far_ood_datasets", [])
-    covariate_shift = args_ood.get("covariate_shift_datasets", [])
+    near_ood = args_ood["near_ood_datasets"] = args_ood.get("near_ood_datasets", [])
+    far_ood = args_ood["far_ood_datasets"] = args_ood.get("far_ood_datasets", [])
+    covariate_shift = args_ood["covariate_shift_datasets"] = args_ood.get("covariate_shift_datasets", [])
 
     # Build list of OOD datasets
     ood_datasets = list(near_ood) + list(far_ood) + list(covariate_shift)
@@ -564,9 +565,9 @@ def main(
         logger.info(f"No OOD datasets specified, using defaults: {ood_datasets}")
 
     # -- OPTIMIZATION (for AMP and batch size)
-    args_opt = args_eval.get("optimization", {})
-    total_batch_size = args_opt.get("batch_size", 512)
-    amp_dtype = args_opt.get("use_bfloat16", None)
+    args_opt = args_eval.setdefault("optimization", {})
+    total_batch_size = args_opt["batch_size"] = args_opt.get("batch_size", 512)
+    amp_dtype = args_opt["use_bfloat16"] = args_opt.get("use_bfloat16", None)
     if amp_dtype == "float16":
         amp_dtype = torch.float16
     elif amp_dtype:
@@ -575,20 +576,20 @@ def main(
         amp_dtype = None
 
     # -- ENCODER OVERWRITE ARGS
-    args_encoder = args_eval.get("encoder", {})
-    drop_path_rate = args_encoder.get("drop_path_rate", 0.0)
+    args_encoder = args_eval.setdefault("encoder", {})
+    drop_path_rate = args_encoder["drop_path_rate"] = args_encoder.get("drop_path_rate", 0.0)
 
     # -- LOGGING
-    args_logging = args_eval.get("logging", {})
-    eval_tag = args_logging.get("tag", args_eval.get("tag", None))
-    use_wandb = args_logging.get("use_wandb", False)
+    args_logging = args_eval.setdefault("logging", {})
+    eval_tag = args_logging["tag"] = args_logging.get("tag", args_eval.get("tag", None))
+    use_wandb = args_logging["use_wandb"] = args_logging.get("use_wandb", False)
 
     if eval_tag is None and args_eval.get("config_file") is not None:
         config_filename = os.path.splitext(os.path.basename(args_eval["config_file"]))[0]
         eval_tag = args_logging["tag"] = config_filename
 
     # Random seed
-    global_seed = args_eval.get("seed", 0)
+    global_seed = args_eval["seed"] = args_eval.get("seed", 0)
     random.seed(global_seed)
     np.random.seed(global_seed)
     torch.manual_seed(global_seed)

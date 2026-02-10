@@ -525,26 +525,26 @@ def main(
     dataset_name = args_data["dataset_name"]
     num_classes = args_data["num_classes"]
     root_path = args_data["root_path"]
-    image_folder = args_data.get("image_folder", None)
+    image_folder = args_data["image_folder"] = args_data.get("image_folder", None)
     resolution = args_data["resolution"] = args_data.get("resolution", args_data.get("crop_size", 224))
     normalization = args_data["normalization"] = args_data.get("normalization", None)
 
     # -- T3A CONFIG
-    args_t3a = args_eval.get("t3a", {})
-    filter_k = args_t3a.get("filter_k", 100)
-    confidence_threshold = args_t3a.get("confidence_threshold", 0.0)
-    eval_datasets = args_t3a.get(
+    args_t3a = args_eval.setdefault("t3a", {})
+    filter_k = args_t3a["filter_k"] = args_t3a.get("filter_k", 100)
+    confidence_threshold = args_t3a["confidence_threshold"] = args_t3a.get("confidence_threshold", 0.0)
+    eval_datasets = args_t3a["eval_datasets"] = args_t3a.get(
         "eval_datasets",
         ["imagenet-v2", "imagenet-r", "imagenet-sketch"],
     )
-    imagenet_c_severities = args_t3a.get("imagenet_c_severities", [3, 5])
-    imagenet_c_corruptions = args_t3a.get("imagenet_c_corruptions", None)
-    best_head_only = args_t3a.get("best_head_only", False)
+    imagenet_c_severities = args_t3a["imagenet_c_severities"] = args_t3a.get("imagenet_c_severities", [3, 5])
+    imagenet_c_corruptions = args_t3a["imagenet_c_corruptions"] = args_t3a.get("imagenet_c_corruptions", None)
+    best_head_only = args_t3a["best_head_only"] = args_t3a.get("best_head_only", False)
 
     # -- OPTIMIZATION (only for AMP dtype and batch size)
-    args_opt = args_eval.get("optimization", {})
-    total_batch_size = args_opt.get("batch_size", 256)
-    amp_dtype = args_opt.get("use_bfloat16", None)
+    args_opt = args_eval.setdefault("optimization", {})
+    total_batch_size = args_opt["batch_size"] = args_opt.get("batch_size", 256)
+    amp_dtype = args_opt["use_bfloat16"] = args_opt.get("use_bfloat16", None)
     if amp_dtype == "float16":
         amp_dtype = torch.float16
     elif amp_dtype:
@@ -567,7 +567,7 @@ def main(
         "remove_final_norm", probe_remove_final_norm
     )
 
-    global_seed = args_eval.get("seed", 0)
+    global_seed = args_eval["seed"] = args_eval.get("seed", 0)
     random.seed(global_seed)
     np.random.seed(global_seed)
     torch.manual_seed(global_seed)
@@ -576,10 +576,10 @@ def main(
     resume_checkpoint = args_eval.get("resume_checkpoint", False) or resume_preempt
 
     # -- LOGGING
-    args_logging = args_eval.get("logging", {})
+    args_logging = args_eval.setdefault("logging", {})
     eval_tag = args_logging["tag"] = args_logging.get("tag", args_eval.get("tag", None))
     write_tag = "t3a"
-    use_wandb = args_logging.get("use_wandb", False)
+    use_wandb = args_logging["use_wandb"] = args_logging.get("use_wandb", False)
 
     if eval_tag is not None:
         pass

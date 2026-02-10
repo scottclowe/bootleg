@@ -370,23 +370,25 @@ def main(
     dataset_name = args_data["dataset_name"]
     num_classes = args_data["num_classes"]
     root_path = args_data["root_path"]
-    image_folder = args_data.get("image_folder", None)
+    image_folder = args_data["image_folder"] = args_data.get("image_folder", None)
     resolution = args_data["resolution"] = args_data.get("resolution", args_data.get("crop_size", 224))
     normalization = args_data["normalization"] = args_data.get("normalization", None)
 
     # -- ROBUSTNESS EVAL CONFIG
-    args_robustness = args_eval.get("robustness", {})
+    args_robustness = args_eval.setdefault("robustness", {})
     eval_datasets = args_robustness["eval_datasets"] = args_robustness.get(
         "eval_datasets",
         ["imagenet-v2", "imagenet-r", "imagenet-sketch", "imagenet-a", "imagenet-c"],
     )
-    imagenet_c_severities = args_robustness.get("imagenet_c_severities", [1, 2, 3, 4, 5])
-    best_head_only = args_robustness.get("best_head_only", True)
+    imagenet_c_severities = args_robustness["imagenet_c_severities"] = args_robustness.get(
+        "imagenet_c_severities", [1, 2, 3, 4, 5]
+    )
+    best_head_only = args_robustness["best_head_only"] = args_robustness.get("best_head_only", True)
 
     # -- OPTIMIZATION (only for AMP dtype and batch size)
-    args_opt = args_eval.get("optimization", {})
-    total_batch_size = args_opt.get("batch_size", 256)
-    amp_dtype = args_opt.get("use_bfloat16", None)
+    args_opt = args_eval.setdefault("optimization", {})
+    total_batch_size = args_opt["batch_size"] = args_opt.get("batch_size", 256)
+    amp_dtype = args_opt["use_bfloat16"] = args_opt.get("use_bfloat16", None)
     if amp_dtype == "float16":
         amp_dtype = torch.float16
     elif amp_dtype:
@@ -410,17 +412,17 @@ def main(
         "remove_final_norm", probe_remove_final_norm
     )
 
-    global_seed = args_eval.get("seed", 0)
+    global_seed = args_eval["seed"] = args_eval.get("seed", 0)
     random.seed(global_seed)
     np.random.seed(global_seed)
     torch.manual_seed(global_seed)
     torch.backends.cudnn.benchmark = True
 
     # -- LOGGING
-    args_logging = args_eval.get("logging", {})
+    args_logging = args_eval.setdefault("logging", {})
     eval_tag = args_logging["tag"] = args_logging.get("tag", args_eval.get("tag", None))
     write_tag = "robustness"
-    use_wandb = args_logging.get("use_wandb", False)
+    use_wandb = args_logging["use_wandb"] = args_logging.get("use_wandb", False)
 
     if eval_tag is not None:
         pass

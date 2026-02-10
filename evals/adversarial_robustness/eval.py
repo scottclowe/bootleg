@@ -486,23 +486,23 @@ def main(
     # -- DATA
     args_data = args_eval["data"]
     num_workers = args_data["num_workers"]
-    dataset_name = args_data.get("dataset_name", "ImageNet1k")
+    dataset_name = args_data["dataset_name"] = args_data.get("dataset_name", "ImageNet1k")
     num_classes = args_data["num_classes"]
     root_path = args_data["root_path"]
-    image_folder = args_data.get("image_folder", None)
+    image_folder = args_data["image_folder"] = args_data.get("image_folder", None)
     resolution = args_data["resolution"] = args_data.get("resolution", args_data.get("crop_size", 224))
     normalization = args_data["normalization"] = args_data.get("normalization", None)
 
     # -- ADVERSARIAL ROBUSTNESS CONFIG
-    args_adv = args_eval.get("adversarial_robustness", {})
-    attacks_config = args_adv.get("attacks", [{"name": "pgd", "eps": 4 / 255, "steps": 20}])
-    subset_size = args_adv.get("subset_size", 5000)
-    best_head_only = args_adv.get("best_head_only", True)
-    attack_batch_size = args_adv.get("attack_batch_size", 64)
+    args_adv = args_eval.setdefault("adversarial_robustness", {})
+    attacks_config = args_adv["attacks"] = args_adv.get("attacks", [{"name": "pgd", "eps": 4 / 255, "steps": 20}])
+    subset_size = args_adv["subset_size"] = args_adv.get("subset_size", 5000)
+    best_head_only = args_adv["best_head_only"] = args_adv.get("best_head_only", True)
+    attack_batch_size = args_adv["attack_batch_size"] = args_adv.get("attack_batch_size", 64)
 
     # -- OPTIMIZATION (only for clean eval batch size)
-    args_opt = args_eval.get("optimization", {})
-    total_batch_size = args_opt.get("batch_size", 256)
+    args_opt = args_eval.setdefault("optimization", {})
+    total_batch_size = args_opt["batch_size"] = args_opt.get("batch_size", 256)
 
     # Get classifiers config from probe checkpoint if not specified in eval config
     classifiers_kwargs = args_eval.get("classifiers", [])
@@ -519,17 +519,17 @@ def main(
         "remove_final_norm", probe_remove_final_norm
     )
 
-    global_seed = args_eval.get("seed", 0)
+    global_seed = args_eval["seed"] = args_eval.get("seed", 0)
     random.seed(global_seed)
     np.random.seed(global_seed)
     torch.manual_seed(global_seed)
     torch.backends.cudnn.benchmark = True
 
     # -- LOGGING
-    args_logging = args_eval.get("logging", {})
+    args_logging = args_eval.setdefault("logging", {})
     eval_tag = args_logging["tag"] = args_logging.get("tag", args_eval.get("tag", None))
     write_tag = "adversarial_robustness"
-    use_wandb = args_logging.get("use_wandb", False)
+    use_wandb = args_logging["use_wandb"] = args_logging.get("use_wandb", False)
 
     if eval_tag is not None:
         pass

@@ -663,33 +663,33 @@ def main(
     dataset_name = args_data["dataset_name"]
     num_classes = args_data["num_classes"]
     root_path = args_data["root_path"]
-    image_folder = args_data.get("image_folder", None)
+    image_folder = args_data["image_folder"] = args_data.get("image_folder", None)
     resolution = args_data["resolution"] = args_data.get("resolution", args_data.get("crop_size", 224))
     normalization = args_data["normalization"] = args_data.get("normalization", None)
 
     # -- SAR CONFIG
-    args_sar = args_eval.get("sar", {})
-    sar_lr = args_sar.get("lr", 0.0001)
-    sar_momentum = args_sar.get("momentum", 0.9)
-    sar_rho = args_sar.get("rho", 0.05)
-    margin_coeff = args_sar.get("margin_coeff", 0.4)
+    args_sar = args_eval.setdefault("sar", {})
+    sar_lr = args_sar["lr"] = args_sar.get("lr", 0.0001)
+    sar_momentum = args_sar["momentum"] = args_sar.get("momentum", 0.9)
+    sar_rho = args_sar["rho"] = args_sar.get("rho", 0.05)
+    margin_coeff = args_sar["margin_coeff"] = args_sar.get("margin_coeff", 0.4)
     margin = margin_coeff * math.log(num_classes)
-    reset_constant = args_sar.get("reset_constant", 0.2)
-    ema_decay = args_sar.get("ema_decay", 0.9)
-    skip_last_n_blocks = args_sar.get("skip_last_n_blocks", 3)
-    skip_final_norm = args_sar.get("skip_final_norm", True)
-    best_head_only = args_sar.get("best_head_only", True)
-    eval_datasets = args_sar.get(
+    reset_constant = args_sar["reset_constant"] = args_sar.get("reset_constant", 0.2)
+    ema_decay = args_sar["ema_decay"] = args_sar.get("ema_decay", 0.9)
+    skip_last_n_blocks = args_sar["skip_last_n_blocks"] = args_sar.get("skip_last_n_blocks", 3)
+    skip_final_norm = args_sar["skip_final_norm"] = args_sar.get("skip_final_norm", True)
+    best_head_only = args_sar["best_head_only"] = args_sar.get("best_head_only", True)
+    eval_datasets = args_sar["eval_datasets"] = args_sar.get(
         "eval_datasets",
         ["imagenet-v2", "imagenet-r", "imagenet-sketch"],
     )
-    imagenet_c_severities = args_sar.get("imagenet_c_severities", [3, 5])
-    imagenet_c_corruptions = args_sar.get("imagenet_c_corruptions", None)
+    imagenet_c_severities = args_sar["imagenet_c_severities"] = args_sar.get("imagenet_c_severities", [3, 5])
+    imagenet_c_corruptions = args_sar["imagenet_c_corruptions"] = args_sar.get("imagenet_c_corruptions", None)
 
     # -- OPTIMIZATION (only for AMP dtype and batch size)
-    args_opt = args_eval.get("optimization", {})
-    total_batch_size = args_opt.get("batch_size", 128)
-    amp_dtype = args_opt.get("use_bfloat16", None)
+    args_opt = args_eval.setdefault("optimization", {})
+    total_batch_size = args_opt["batch_size"] = args_opt.get("batch_size", 128)
+    amp_dtype = args_opt["use_bfloat16"] = args_opt.get("use_bfloat16", None)
     if amp_dtype == "float16":
         amp_dtype = torch.float16
     elif amp_dtype:
@@ -712,7 +712,7 @@ def main(
         "remove_final_norm", probe_remove_final_norm
     )
 
-    global_seed = args_eval.get("seed", 0)
+    global_seed = args_eval["seed"] = args_eval.get("seed", 0)
     random.seed(global_seed)
     np.random.seed(global_seed)
     torch.manual_seed(global_seed)
@@ -721,10 +721,10 @@ def main(
     resume_checkpoint = args_eval.get("resume_checkpoint", False) or resume_preempt
 
     # -- LOGGING
-    args_logging = args_eval.get("logging", {})
+    args_logging = args_eval.setdefault("logging", {})
     eval_tag = args_logging["tag"] = args_logging.get("tag", args_eval.get("tag", None))
     write_tag = "sar"
-    use_wandb = args_logging.get("use_wandb", False)
+    use_wandb = args_logging["use_wandb"] = args_logging.get("use_wandb", False)
 
     if eval_tag is not None:
         pass
