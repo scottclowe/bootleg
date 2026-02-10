@@ -685,6 +685,7 @@ def main(
     )
     imagenet_c_severities = args_sar["imagenet_c_severities"] = args_sar.get("imagenet_c_severities", [3, 5])
     imagenet_c_corruptions = args_sar["imagenet_c_corruptions"] = args_sar.get("imagenet_c_corruptions", None)
+    classifier_types = args_sar["classifier_types"] = args_sar.get("classifier_types", None)
 
     # -- OPTIMIZATION (only for AMP dtype and batch size)
     args_opt = args_eval.setdefault("optimization", {})
@@ -926,6 +927,12 @@ def main(
             ckwargs["classifier_type"] = classifier_type
             ckwargs["classifier_type_sh"] = classifier_type_sh
 
+            # Filter by classifier type if specified
+            if classifier_types is not None and classifier_type not in classifier_types:
+                logger.info(f"Filtering out classifier type '{classifier_type}' (not in classifier_types)")
+                sd_idx += 1
+                continue
+
             classifier.load_state_dict(classifier_state_dicts[sd_idx], strict=True)
             sd_idx += 1
             classifier = classifier.to(device)
@@ -987,6 +994,7 @@ def main(
         "imagenet_c_severities": sorted(imagenet_c_severities),
         "imagenet_c_corruptions": sorted(imagenet_c_corruptions) if imagenet_c_corruptions else None,
         "best_head_only": best_head_only,
+        "classifier_types": sorted(classifier_types) if classifier_types else None,
         "classifier_codes": sorted(ck.get("classifier_code", "") for ck in classifiers_kwargs),
     }
 
