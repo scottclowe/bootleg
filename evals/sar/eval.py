@@ -969,7 +969,9 @@ def main(
                 sd_idx += 1
                 continue
 
-            classifier.load_state_dict(classifier_state_dicts[sd_idx], strict=True)
+            # Strip DDP "module." prefix if present
+            sd = {k.replace("module.", ""): v for k, v in classifier_state_dicts[sd_idx].items()}
+            classifier.load_state_dict(sd, strict=True)
             sd_idx += 1
             classifier = classifier.to(device)
             classifier.eval()
@@ -1340,6 +1342,8 @@ def main(
                         t_step = time.time() - t_start_step
                         if check_time_and_requeue(timeout, t_step, use_wandb, rank, logger):
                             return
+                    except torch.cuda.OutOfMemoryError:
+                        raise
                     except Exception as e:
                         logger.warning(f"Failed to evaluate ImageNet-C {corruption_type} sev={severity}: {e}")
             continue
@@ -1381,12 +1385,17 @@ def main(
             t_step = time.time() - t_start_step
             if check_time_and_requeue(timeout, t_step, use_wandb, rank, logger):
                 return
+        except torch.cuda.OutOfMemoryError:
+            raise
         except Exception as e:
             logger.warning(f"Failed to evaluate {eval_ds}: {e}")
 
     # ===================================================================== #
     # Output results
     # ===================================================================== #
+
+    if not sar_results:
+        raise RuntimeError("SAR evaluation produced no results. All datasets failed.")
 
     # Write CSV results
     if rank == 0:

@@ -747,7 +747,9 @@ def main(
             ckwargs["classifier_type"] = classifier_type
             ckwargs["classifier_type_sh"] = classifier_type_sh
 
-            classifier.load_state_dict(classifier_state_dicts[sd_idx], strict=True)
+            # Strip DDP "module." prefix if present
+            sd = {k.replace("module.", ""): v for k, v in classifier_state_dicts[sd_idx].items()}
+            classifier.load_state_dict(sd, strict=True)
             sd_idx += 1
             classifier = classifier.to(device)
             classifier.eval()

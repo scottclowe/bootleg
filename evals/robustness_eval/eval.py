@@ -646,8 +646,10 @@ def main(
             ckwargs["classifier_type"] = classifier_type
             ckwargs["classifier_type_sh"] = classifier_type_sh
 
-            # Load pretrained weights
-            classifier.load_state_dict(classifier_state_dicts[sd_idx], strict=True)
+            # Load pretrained weights (strip DDP "module." prefix if present)
+            sd = classifier_state_dicts[sd_idx]
+            sd = {k.replace("module.", ""): v for k, v in sd.items()}
+            classifier.load_state_dict(sd, strict=True)
             sd_idx += 1
             classifier = classifier.to(device)
             classifier.eval()
@@ -923,6 +925,8 @@ def main(
             t_step = time.time() - t_start_step
             if check_time_and_requeue(timeout, t_step, use_wandb, rank, logger):
                 return
+        except torch.cuda.OutOfMemoryError:
+            raise
         except Exception as e:
             logger.warning(f"Failed to evaluate {eval_ds}: {e}")
 
@@ -990,6 +994,8 @@ def main(
                     t_step = time.time() - t_start_step
                     if check_time_and_requeue(timeout, t_step, use_wandb, rank, logger):
                         return
+                except torch.cuda.OutOfMemoryError:
+                    raise
                 except Exception as e:
                     logger.warning(f"Failed to evaluate ImageNet-C {corruption_type} sev={severity}: {e}")
 
@@ -1050,6 +1056,9 @@ def main(
     # ===================================================================== #
     # Output results
     # ===================================================================== #
+
+    if not robustness_results and not corruption_errors:
+        raise RuntimeError("Robustness evaluation produced no results. All datasets failed.")
 
     # Print summary table
     if rank == 0:
