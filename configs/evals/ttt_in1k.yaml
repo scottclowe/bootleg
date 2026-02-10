@@ -34,5 +34,5 @@ ttt:
     - jpeg_compression
 
 optimization:
-  batch_size: 128          # outer batch for baseline eval
+  batch_size: 256          # outer batch for baseline eval
   use_bfloat16: bfloat16
