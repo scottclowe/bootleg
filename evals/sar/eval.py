@@ -60,6 +60,9 @@ logger = logging.getLogger()
 logger.setLevel(logging.INFO)
 
 
+REF_BSZ = REF_BATCH_SIZE = 64
+
+
 # =========================================================================== #
 # SAM Optimizer
 # =========================================================================== #
@@ -874,9 +877,12 @@ def main(
         reg_tokens = args_eval["pretrain"]["reg_tokens"] = config_meta.get("reg_tokens", 0)
 
     # Log SAR configuration
+    sar_lr_scaled = sar_lr * total_batch_size / REF_BATCH_SIZE
     enc = encoder.module if hasattr(encoder, "module") else encoder
     num_blocks = len(enc.blocks) if hasattr(enc, "blocks") else 0
-    logger.info(f"SAR config: lr={sar_lr}, rho={sar_rho}, margin={margin:.4f} (coeff={margin_coeff})")
+    logger.info("SAR config:")
+    logger.info(f"  lr={sar_lr_scaled} ({sar_lr} per {REF_BSZ}), rho={sar_rho},")
+    logger.info(f"  margin={margin:.4f} (coeff={margin_coeff})")
     logger.info(f"  reset_constant={reset_constant}, ema_decay={ema_decay}")
     logger.info(f"  skip_last_n_blocks={skip_last_n_blocks}/{num_blocks}, skip_final_norm={skip_final_norm}")
 
@@ -981,7 +987,7 @@ def main(
 
     # Config signature for invalidating cached results
     sar_config_signature = {
-        "lr": sar_lr,
+        "lr": sar_lr_scaled,
         "momentum": sar_momentum,
         "rho": sar_rho,
         "margin_coeff": margin_coeff,
@@ -1208,7 +1214,7 @@ def main(
                 [p for p, _name in sar_params],
                 base_optimizer=torch.optim.SGD,
                 rho=sar_rho,
-                lr=sar_lr,
+                lr=sar_lr_scaled,
                 momentum=sar_momentum,
             )
 
