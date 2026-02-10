@@ -496,8 +496,8 @@ def main(
 
         # Apply pretrain config from checkpoint
         args_eval.setdefault("pretrain", {})
+        args_eval["pretrain"]["folder"] = ckpt_pretrain.get("folder", "")
         if not is_finetuned:
-            args_eval["pretrain"]["folder"] = ckpt_pretrain.get("folder", "")
             args_eval["pretrain"]["checkpoint"] = ckpt_pretrain.get("checkpoint", "")
             encoder_path = f"{args_eval['pretrain']['folder']}/{args_eval['pretrain']['checkpoint']}"
             logger.info(f"Using encoder from checkpoint config: {encoder_path}")
