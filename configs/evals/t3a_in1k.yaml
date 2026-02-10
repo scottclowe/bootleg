@@ -14,6 +14,10 @@ data:
 
 t3a:
   filter_k: 100
+  # Minimum softmax probability to add a sample to the support set.
+  # Samples below this threshold are skipped (reduces prototype corruption
+  # from low-confidence misassignments). 0.0 = no filtering (original T3A).
+  confidence_threshold: 0.01
   best_head_only: true
   eval_datasets:
     - imagenet-v2

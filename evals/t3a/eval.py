@@ -110,9 +110,10 @@ class T3AClassifier(torch.nn.Module):
         Number of top-k confident support samples to keep per class.
     """
 
-    def __init__(self, classifier, filter_k=100):
+    def __init__(self, classifier, filter_k=100, confidence_threshold=0.0):
         super().__init__()
         self.filter_k = filter_k
+        self.confidence_threshold = confidence_threshold
 
         linear, feature_fn = self._split_classifier(classifier)
         if linear is None:
@@ -223,7 +224,7 @@ class T3AClassifier(torch.nn.Module):
         return logits
 
     @torch.no_grad()
-    def forward(self, encoder_features):
+    def forward(self, encoder_features, class_indices=None):
         """
         T3A forward pass: extract features, predict, and update prototypes.
 
@@ -231,6 +232,11 @@ class T3AClassifier(torch.nn.Module):
         ----------
         encoder_features : torch.Tensor
             Raw encoder output features of shape (B, seq_len, D) or (B, D).
+        class_indices : list or tensor, optional
+            Subset of class indices present in the dataset (e.g. 200 ImageNet-R
+            classes out of 1000). When provided, pseudo-labels are computed in
+            this restricted class space so prototypes for absent classes are not
+            corrupted by misassigned features.
 
         Returns
         -------
@@ -243,13 +249,26 @@ class T3AClassifier(torch.nn.Module):
         features = torch.nn.functional.normalize(features, dim=1)
         logits = self.predict(features)
 
-        # Update support set with high-confidence predictions
-        probs = torch.softmax(logits, dim=1)
-        max_probs, pseudo_labels = probs.max(dim=1)
+        # Compute pseudo-labels in the restricted class space when class_indices
+        # is provided, then map back to global indices for prototype updates.
+        if class_indices is not None:
+            restricted_logits = logits[:, class_indices]
+            probs = torch.softmax(restricted_logits, dim=1)
+            max_probs, local_labels = probs.max(dim=1)
+            pseudo_labels = torch.tensor(
+                [class_indices[li] for li in local_labels.tolist()],
+                device=logits.device,
+            )
+        else:
+            probs = torch.softmax(logits, dim=1)
+            max_probs, pseudo_labels = probs.max(dim=1)
 
+        # Update support set with high-confidence predictions
         for i in range(len(features)):
-            label = pseudo_labels[i].item()
             conf = max_probs[i].item()
+            if conf < self.confidence_threshold:
+                continue
+            label = pseudo_labels[i].item()
             self.support_features[label].append(features[i].cpu())
             self.support_confidences[label].append(conf)
 
@@ -294,6 +313,7 @@ def evaluate_with_t3a(
     normalization=None,
     filter_k=100,
     class_indices=None,
+    confidence_threshold=0.0,
 ):
     """
     Evaluate with T3A adjustment on a dataset, supporting multiple classifier heads.
@@ -352,7 +372,7 @@ def evaluate_with_t3a(
     t3a_wrappers = []  # parallel to classifiers: T3AClassifier or None
     for i, c in enumerate(classifiers):
         try:
-            t3a_wrappers.append(T3AClassifier(c, filter_k=filter_k))
+            t3a_wrappers.append(T3AClassifier(c, filter_k=filter_k, confidence_threshold=confidence_threshold))
         except ValueError:
             ctype = classifiers_kwargs[i].get("classifier_type", "unknown")
             logger.info(f"T3A not supported for classifier {ctype}, will report baseline only")
@@ -379,7 +399,9 @@ def evaluate_with_t3a(
                 baseline_outputs = [c(features) for c in classifiers]
 
                 # T3A predictions for supported classifiers
-                t3a_outputs = [t(features) if t is not None else None for t in t3a_wrappers]
+                t3a_outputs = [
+                    t(features, class_indices=class_indices) if t is not None else None for t in t3a_wrappers
+                ]
 
             for ci in range(n_classifiers):
                 b_out = baseline_outputs[ci]
@@ -544,6 +566,7 @@ def main(
     # -- T3A CONFIG
     args_t3a = args_eval.get("t3a", {})
     filter_k = args_t3a.get("filter_k", 100)
+    confidence_threshold = args_t3a.get("confidence_threshold", 0.0)
     eval_datasets = args_t3a.get(
         "eval_datasets",
         ["imagenet-v2", "imagenet-r", "imagenet-sketch"],
@@ -926,6 +949,7 @@ def main(
             amp_dtype=amp_dtype,
             normalization=normalization,
             filter_k=filter_k,
+            confidence_threshold=confidence_threshold,
         )
 
         # Extract baseline accs as ordered list (parallel to classifiers)
@@ -1025,6 +1049,7 @@ def main(
                             amp_dtype=amp_dtype,
                             normalization=normalization,
                             filter_k=filter_k,
+                            confidence_threshold=confidence_threshold,
                         )
                         result_key = f"imagenet_c_{corruption_type}_{severity}"
                         t3a_results[result_key] = c_results
@@ -1090,6 +1115,7 @@ def main(
                 normalization=normalization,
                 filter_k=filter_k,
                 class_indices=class_indices,
+                confidence_threshold=confidence_threshold,
             )
             t3a_results[eval_ds] = ds_results
 
