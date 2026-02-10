@@ -37,5 +37,5 @@ sar:
     - jpeg_compression
 
 optimization:
-  batch_size: 128
+  batch_size: 256
   use_bfloat16: bfloat16
