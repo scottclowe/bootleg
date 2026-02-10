@@ -607,13 +607,15 @@ def main(
         logger.info(f"Creating encoder {encoder_model_name} from fine-tuned checkpoint config")
         encoder = vit.__dict__[encoder_model_name](**encoder_args)
 
+        # Apply remove_final_norm BEFORE loading state dict so the model
+        # structure matches the checkpoint (which was saved without norm params).
+        if remove_final_norm:
+            encoder.norm = torch.nn.Identity()
+
         encoder_state_dict = ckpt["encoder"]
         encoder_state_dict = {k.replace("module.", ""): v for k, v in encoder_state_dict.items()}
         msg = encoder.load_state_dict(encoder_state_dict, strict=True)
         logger.info(f"Loaded encoder weights from fine-tuned checkpoint with msg: {msg}")
-
-        if remove_final_norm:
-            encoder.norm = torch.nn.Identity()
 
         encoder.to(device)
         pretraining_info = {
