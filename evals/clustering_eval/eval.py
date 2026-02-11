@@ -112,6 +112,21 @@ def _parse_imagenet_r_labels(dataset):
     }
 
 
+def _save_clustering_features(features_path, save_dict):
+    """Save extracted features and labels to disk."""
+    os.makedirs(os.path.dirname(features_path), exist_ok=True)
+    torch.save(save_dict, features_path)
+    logger.info(f"Features saved to {features_path}")
+
+
+def _load_clustering_features(features_path):
+    """Load pre-extracted features and labels from disk."""
+    logger.info(f"Loading features from {features_path}")
+    data = torch.load(features_path, map_location="cpu", weights_only=False)
+    logger.info(f"Features loaded from {features_path}")
+    return data
+
+
 def main(
     args_eval,
     resume_preempt=False,
@@ -167,6 +182,7 @@ def main(
     n_clusters = args_clustering.get("n_clusters", None)
     methods = args_clustering.get("methods", ["kmeans", "agglomerative"])
     multi_datasets = args_clustering.get("datasets", None)
+    extract_features_only = args_clustering.get("extract_features_only", False)
 
     # -- ENCODER OVERWRITE ARGS
     args_encoder = args_eval.get("encoder", {})
@@ -176,6 +192,8 @@ def main(
     args_logging = args_eval.get("logging", {})
     eval_tag = args_logging.get("tag", args_eval.get("tag", None))
     use_wandb = args_logging.get("use_wandb", False) or args_logging.get("wandb", False)
+    if extract_features_only:
+        use_wandb = False
 
     if eval_tag is None and args_eval.get("config_file") is not None:
         config_filename = os.path.splitext(os.path.basename(args_eval["config_file"]))[0]
@@ -218,8 +236,23 @@ def main(
 
     logger.info(f"Initialized (rank/world-size) {rank}/{world_size}")
 
+    # -- Compute features cache path
+    base_folder = os.path.join(pretrain_folder, "clustering_eval/") if pretrain_folder else "clustering_eval/"
+    if multi_datasets is not None:
+        ds_key = "multi_" + "_".join(sorted(multi_datasets))
+    else:
+        ds_key = dataset_name.lower().replace("-", "_").replace(" ", "_")
+    features_fname = f"features_{ds_key}.pt"
+    features_path = os.path.join(base_folder, features_fname)
+    logger.info(f"Features path: {features_path}")
+
+    skip_model_loading = os.path.exists(features_path) and not extract_features_only
+
     # -- Initialize encoder
-    if third_party_checkpoint is not None:
+    if skip_model_loading:
+        logger.info(f"Skipping model loading — will load features from {features_path}")
+        encoder = None
+    elif third_party_checkpoint is not None:
         encoder, pretraining_info = load_third_party_model(
             model_type=third_party_checkpoint,
             model_name=pretrained_checkpoint or ckp_fname,
@@ -241,9 +274,10 @@ def main(
             use_sdpa=use_sdpa,
         )
 
-    encoder.eval()
-    for p in encoder.parameters():
-        p.requires_grad = False
+    if encoder is not None:
+        encoder.eval()
+        for p in encoder.parameters():
+            p.requires_grad = False
 
     # -- Create eval transform
     transform = make_eval_transform(resolution, normalization)
@@ -302,13 +336,130 @@ def main(
     if multi_datasets is not None:
         # -- IN-9 multi-dataset mode: iterate over variants
         logger.info(f"Multi-dataset mode: {multi_datasets}")
-        for ds_name in multi_datasets:
-            logger.info(f"\n{'=' * 60}")
-            logger.info(f"Processing dataset: {ds_name}")
-            logger.info(f"{'=' * 60}")
 
+        if skip_model_loading:
+            # -- Load pre-extracted features from disk
+            cached = _load_clustering_features(features_path)
+            if cached.get("pretrained_path") and pretrained_path and cached["pretrained_path"] != pretrained_path:
+                logger.warning(
+                    f"Features were extracted from '{cached['pretrained_path']}',"
+                    f" current config specifies '{pretrained_path}'."
+                )
+            ds_data = cached["datasets"]
+            missing = [ds for ds in multi_datasets if ds not in ds_data]
+            if missing:
+                raise RuntimeError(f"Features file missing datasets: {missing}. Re-extract.")
+            for ds_name in multi_datasets:
+                if rank == 0:
+                    entry = ds_data[ds_name]
+                    f = entry["features"]
+                    features_np = f.numpy() if isinstance(f, torch.Tensor) else f
+                    labels_dict = entry["labels_dict"]
+                    results = cluster_and_evaluate(
+                        features=features_np,
+                        labels_dict=labels_dict,
+                        pca_dim=pca_dim,
+                        umap_dim=umap_dim,
+                        umap_n_neighbors=umap_n_neighbors,
+                        n_clusters=n_clusters,
+                        methods=methods,
+                    )
+                    all_results[ds_name] = results
+        else:
+            # -- Extract features (and optionally cluster)
+            all_ds_data = {}
+            for ds_name in multi_datasets:
+                logger.info(f"\n{'=' * 60}")
+                logger.info(f"Processing dataset: {ds_name}")
+                logger.info(f"{'=' * 60}")
+
+                _, data_loader, _ = make_image_dataloader(
+                    dataset_name=ds_name,
+                    transform=transform,
+                    batch_size=batch_size,
+                    num_workers=num_workers,
+                    world_size=world_size,
+                    rank=rank,
+                    root_path=root_path,
+                    image_folder=image_folder,
+                    training=False,
+                    drop_last=False,
+                    persistent_workers=False,
+                )
+
+                features, labels = extract_features_single_layer(
+                    encoder=encoder,
+                    dataloader=data_loader,
+                    device=device,
+                    amp_dtype=amp_dtype,
+                    world_size=world_size,
+                    rank=rank,
+                )
+
+                if rank == 0:
+                    labels_dict = {"class": labels.numpy()}
+                    all_ds_data[ds_name] = {"features": features, "labels_dict": labels_dict}
+                    if not extract_features_only:
+                        results = cluster_and_evaluate(
+                            features=features.numpy(),
+                            labels_dict=labels_dict,
+                            pca_dim=pca_dim,
+                            umap_dim=umap_dim,
+                            umap_n_neighbors=umap_n_neighbors,
+                            n_clusters=n_clusters,
+                            methods=methods,
+                        )
+                        all_results[ds_name] = results
+
+            if extract_features_only:
+                if rank == 0:
+                    _save_clustering_features(
+                        features_path,
+                        {
+                            "datasets": all_ds_data,
+                            "multi_datasets": multi_datasets,
+                            "pretrained_path": pretrained_path,
+                        },
+                    )
+                logger.info("Feature extraction complete (extract_only mode).")
+                return
+
+        # Compute background gap: mixed_same - mixed_rand
+        if rank == 0:
+            for method in methods:
+                mixed_same_ami = None
+                mixed_rand_ami = None
+                for ds_name, results in all_results.items():
+                    u_name = ds_name.lower().replace("-", "").replace("_", "")
+                    if "mixedsame" in u_name and method in results:
+                        mixed_same_ami = results[method].get("class_ami")
+                    elif "mixedrand" in u_name and method in results:
+                        mixed_rand_ami = results[method].get("class_ami")
+                if mixed_same_ami is not None and mixed_rand_ami is not None:
+                    gap = mixed_same_ami - mixed_rand_ami
+                    all_results.setdefault("_summary", {})[method] = {"background_gap": gap}
+                    logger.info(f"Background gap ({method}): {gap:.4f}")
+
+    else:
+        # -- Single dataset mode (e.g., ImageNet-R)
+        logger.info(f"Single dataset mode: {dataset_name}")
+
+        if skip_model_loading:
+            # -- Load pre-extracted features from disk
+            cached = _load_clustering_features(features_path)
+            if cached.get("pretrained_path") and pretrained_path and cached["pretrained_path"] != pretrained_path:
+                logger.warning(
+                    f"Features were extracted from '{cached['pretrained_path']}',"
+                    f" current config specifies '{pretrained_path}'."
+                )
+            if rank == 0:
+                f = cached["features"]
+                features_np = f.numpy() if isinstance(f, torch.Tensor) else f
+                labels_dict = cached["labels_dict"]
+        else:
+            # -- Extract features from encoder
             _, data_loader, _ = make_image_dataloader(
-                dataset_name=ds_name,
+                dataset_name=dataset_name,
                 transform=transform,
                 batch_size=batch_size,
                 num_workers=num_workers,
@@ -331,72 +482,34 @@ def main(
             )
 
             if rank == 0:
-                labels_dict = {"class": labels.numpy()}
-                results = cluster_and_evaluate(
-                    features=features.numpy(),
-                    labels_dict=labels_dict,
-                    pca_dim=pca_dim,
-                    umap_dim=umap_dim,
-                    umap_n_neighbors=umap_n_neighbors,
-                    n_clusters=n_clusters,
-                    methods=methods,
-                )
-                all_results[ds_name] = results
+                # Determine label types based on dataset
+                u_dataset_name = dataset_name.lower().replace("-", "")
+                if u_dataset_name in {"imagenetr", "imagenetrendition"}:
+                    # Parse multi-label from file paths
+                    labels_dict = _parse_imagenet_r_labels(data_loader.dataset)
+                else:
+                    labels_dict = {"class": labels.numpy()}
 
-        # Compute background gap: mixed_same - mixed_rand
-        if rank == 0:
-            for method in methods:
-                mixed_same_ami = None
-                mixed_rand_ami = None
-                for ds_name, results in all_results.items():
-                    u_name = ds_name.lower().replace("-", "").replace("_", "")
-                    if "mixedsame" in u_name and method in results:
-                        mixed_same_ami = results[method].get("class_ami")
-                    elif "mixedrand" in u_name and method in results:
-                        mixed_rand_ami = results[method].get("class_ami")
-                if mixed_same_ami is not None and mixed_rand_ami is not None:
-                    gap = mixed_same_ami - mixed_rand_ami
-                    all_results.setdefault("_summary", {})[method] = {"background_gap": gap}
-                    logger.info(f"Background gap ({method}): {gap:.4f}")
+            if extract_features_only:
+                if rank == 0:
+                    _save_clustering_features(
+                        features_path,
+                        {
+                            "features": features,
+                            "labels_dict": labels_dict,
+                            "dataset_name": dataset_name,
+                            "pretrained_path": pretrained_path,
+                        },
+                    )
+                logger.info("Feature extraction complete (extract_only mode).")
+                return
 
-    else:
-        # -- Single dataset mode (e.g., ImageNet-R)
-        logger.info(f"Single dataset mode: {dataset_name}")
-
-        _, data_loader, _ = make_image_dataloader(
-            dataset_name=dataset_name,
-            transform=transform,
-            batch_size=batch_size,
-            num_workers=num_workers,
-            world_size=world_size,
-            rank=rank,
-            root_path=root_path,
-            image_folder=image_folder,
-            training=False,
-            drop_last=False,
-            persistent_workers=False,
-        )
-
-        features, labels = extract_features_single_layer(
-            encoder=encoder,
-            dataloader=data_loader,
-            device=device,
-            amp_dtype=amp_dtype,
-            world_size=world_size,
-            rank=rank,
-        )
+            if rank == 0:
+                features_np = features.numpy()
 
         if rank == 0:
-            # Determine label types based on dataset
-            u_dataset_name = dataset_name.lower().replace("-", "")
-            if u_dataset_name in {"imagenetr", "imagenetrendition"}:
-                # Parse multi-label from file paths
-                labels_dict = _parse_imagenet_r_labels(data_loader.dataset)
-            else:
-                labels_dict = {"class": labels.numpy()}
-
             results = cluster_and_evaluate(
-                features=features.numpy(),
+                features=features_np,
                 labels_dict=labels_dict,
                 pca_dim=pca_dim,
                 umap_dim=umap_dim,

@@ -1,0 +1,20 @@
+# Clustering eval Phase 1: Feature extraction (GPU)
+# Extracts features and saves to disk, then exits.
+# Run clustering_in_r.yaml after this completes (CPU-only).
+eval_name: clustering_eval
+
+data:
+  root_path: ~/datasets/
+  dataset_name: ImageNet-R
+  resolution: 224
+  batch_size: 128
+  num_workers: 8
+
+clustering:
+  extract_features_only: true
+
+optimization:
+  use_bfloat16: true
+
+logging:
+  use_wandb: false
