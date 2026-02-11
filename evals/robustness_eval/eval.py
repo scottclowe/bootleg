@@ -724,6 +724,7 @@ def main(
 
     def save_progress_checkpoint(state):
         if rank == 0:
+            state = {**state, "run_id": wandb_run_id}
             torch.save(state, progress_pretrained_checkpoint)
             logger.info(f"Progress checkpoint saved to {progress_pretrained_checkpoint}")
 
@@ -745,9 +746,13 @@ def main(
             ckpt_folder_name = os.path.basename(ckpt_folder.rstrip("/"))
             pretrain_folder_name = os.path.basename(pretrain_folder.rstrip("/"))
             wandb_run_name = f"{eval_tag}__{ckpt_folder_name}__{pretrain_folder_name}"
-        wandb_run_id = os.environ.get("SLURM_JOB_ID", None)
-        if wandb_run_id is not None and os.environ.get("SLURM_CLUSTER_NAME", "") != "":
-            wandb_run_id = os.environ["SLURM_CLUSTER_NAME"] + "." + wandb_run_id
+        # Reuse wandb run ID from progress checkpoint if available (allows
+        # resuming the same wandb run across different SLURM job IDs).
+        wandb_run_id = saved_state.get("run_id", None) if saved_state else None
+        if wandb_run_id is None:
+            wandb_run_id = os.environ.get("SLURM_JOB_ID", None)
+            if wandb_run_id is not None and os.environ.get("SLURM_CLUSTER_NAME", "") != "":
+                wandb_run_id = os.environ["SLURM_CLUSTER_NAME"] + "." + wandb_run_id
         tags = ["eval", "robustness_eval", eval_tag]
         wandb_args = {
             "project": "bootleg",
