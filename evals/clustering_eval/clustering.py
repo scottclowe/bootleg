@@ -22,6 +22,8 @@ def reduce_features(
     pca_dim: int = 200,
     umap_dim: int = 50,
     umap_n_neighbors: int = 30,
+    do_zscore: bool = None,
+    seed: int = 0,
 ) -> np.ndarray:
     """
     Z-score normalize, then reduce dimensionality via PCA and optionally UMAP.
@@ -36,6 +38,8 @@ def reduce_features(
         Number of UMAP components. Set to 0 to skip UMAP.
     umap_n_neighbors : int, default=30
         Number of neighbors for UMAP.
+    seed : int, default=0
+        Random seed for reproducibility.
 
     Returns
     -------
@@ -45,13 +49,16 @@ def reduce_features(
     logger.info(f"Input features: {features.shape}")
 
     # Z-score normalization
-    scaler = StandardScaler()
-    features = scaler.fit_transform(features)
+    if do_zscore is None:
+        do_zscore = pca_dim > 0
+    if do_zscore:
+        scaler = StandardScaler()
+        features = scaler.fit_transform(features)
 
     # PCA
     if pca_dim > 0 and features.shape[1] > pca_dim:
         logger.info(f"Applying PCA: {features.shape[1]} -> {pca_dim}")
-        pca = PCA(n_components=pca_dim, random_state=0)
+        pca = PCA(n_components=pca_dim, random_state=seed)
         features = pca.fit_transform(features)
         explained_var = pca.explained_variance_ratio_.sum()
         logger.info(f"PCA explained variance: {explained_var:.4f}")
@@ -65,7 +72,8 @@ def reduce_features(
             reducer = umap.UMAP(
                 n_components=umap_dim,
                 n_neighbors=umap_n_neighbors,
-                random_state=0,
+                min_dist=0.0,
+                random_state=seed,
                 verbose=False,
             )
             features = reducer.fit_transform(features)
@@ -80,6 +88,8 @@ def run_clustering(
     features: np.ndarray,
     n_clusters: int,
     method: str = "kmeans",
+    seed: int = 0,
+    max_iter: int = 1000,
 ) -> np.ndarray:
     """
     Cluster features and return cluster assignments.
@@ -92,6 +102,10 @@ def run_clustering(
         Number of clusters.
     method : str, default="kmeans"
         Clustering method: "kmeans" or "agglomerative".
+    seed : int, default=0
+        Random seed for reproducibility (used for KMeans).
+    max_iter : int, default=1000
+        Maximum iterations for KMeans (ignored for Agglomerative).
 
     Returns
     -------
@@ -99,10 +113,20 @@ def run_clustering(
         Cluster assignments of shape (N,).
     """
     if method == "kmeans":
-        clusterer = KMeans(n_clusters=n_clusters, random_state=0, n_init=10)
+        clusterer = KMeans(
+            n_clusters=n_clusters,
+            random_state=seed,
+            max_iter=max_iter,
+            init="k-means++",
+            n_init=1,
+        )
         labels = clusterer.fit_predict(features)
     elif method == "agglomerative":
-        clusterer = AgglomerativeClustering(n_clusters=n_clusters)
+        clusterer = AgglomerativeClustering(
+            n_clusters=n_clusters,
+            metric="euclidean",
+            linkage="ward",
+        )
         labels = clusterer.fit_predict(features)
     else:
         raise ValueError(f"Unknown clustering method: {method}. Use 'kmeans' or 'agglomerative'.")
@@ -112,11 +136,12 @@ def run_clustering(
 def cluster_and_evaluate(
     features: np.ndarray,
     labels_dict: Dict[str, np.ndarray],
-    pca_dim: int = 200,
+    pca_dim: int = 0,
     umap_dim: int = 50,
     umap_n_neighbors: int = 30,
     n_clusters: Optional[int] = None,
     methods: Optional[List[str]] = None,
+    seed: int = 0,
 ) -> Dict[str, Dict[str, float]]:
     """
     Full pipeline: reduce features, cluster, compute AMI per label type per method.
@@ -128,7 +153,7 @@ def cluster_and_evaluate(
     labels_dict : dict
         Mapping from label type name to ground-truth label array of shape (N,).
         E.g. {"class": ..., "rendition": ..., "joint": ...}.
-    pca_dim : int, default=200
+    pca_dim : int, default=0
         Number of PCA components (0 to skip).
     umap_dim : int, default=50
         Number of UMAP components (0 to skip).
@@ -139,6 +164,8 @@ def cluster_and_evaluate(
         label type (ground-truth k).
     methods : list of str, optional
         Clustering methods to use. Defaults to ["kmeans", "agglomerative"].
+    seed : int, default=0
+        Random seed for reproducibility.
 
     Returns
     -------
@@ -149,7 +176,9 @@ def cluster_and_evaluate(
         methods = ["kmeans", "agglomerative"]
 
     # Dimensionality reduction (shared across all methods and label types)
-    reduced = reduce_features(features, pca_dim=pca_dim, umap_dim=umap_dim, umap_n_neighbors=umap_n_neighbors)
+    reduced = reduce_features(
+        features, pca_dim=pca_dim, umap_dim=umap_dim, umap_n_neighbors=umap_n_neighbors, seed=seed
+    )
 
     results = {}
     for method in methods:
@@ -158,7 +187,7 @@ def cluster_and_evaluate(
             k = n_clusters if n_clusters is not None else len(np.unique(gt_labels))
             logger.info(f"Clustering with {method}, k={k} for label type '{label_name}'")
 
-            pred_labels = run_clustering(reduced, n_clusters=k, method=method)
+            pred_labels = run_clustering(reduced, n_clusters=k, method=method, seed=seed)
             ami = adjusted_mutual_info_score(gt_labels, pred_labels)
             results[method][f"{label_name}_ami"] = float(ami)
             logger.info(f"  {method}/{label_name}: AMI={ami:.4f}")
