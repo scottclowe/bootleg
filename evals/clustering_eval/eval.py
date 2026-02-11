@@ -112,6 +112,15 @@ def _parse_imagenet_r_labels(dataset):
     }
 
 
+def _save_clustering_labels(folder, dataset_name, method, label_name, pred_labels):
+    """Save predicted cluster labels to a .npy file."""
+    ds_key = dataset_name.lower().replace("-", "_").replace(" ", "_")
+    fname = f"labels_{ds_key}_{method}_{label_name}.npy"
+    fpath = os.path.join(folder, fname)
+    np.save(fpath, pred_labels)
+    logger.info(f"Cluster labels saved to {fpath}")
+
+
 def _save_clustering_features(features_path, save_dict):
     """Save extracted features and labels to disk."""
     os.makedirs(os.path.dirname(features_path), exist_ok=True)
@@ -355,7 +364,7 @@ def main(
                     f = entry["features"]
                     features_np = f.numpy() if isinstance(f, torch.Tensor) else f
                     labels_dict = entry["labels_dict"]
-                    results = cluster_and_evaluate(
+                    results, pred_labels_dict = cluster_and_evaluate(
                         features=features_np,
                         labels_dict=labels_dict,
                         pca_dim=pca_dim,
@@ -365,6 +374,9 @@ def main(
                         methods=methods,
                     )
                     all_results[ds_name] = results
+                    for method, label_map in pred_labels_dict.items():
+                        for label_name, pred_labels in label_map.items():
+                            _save_clustering_labels(folder, ds_name, method, label_name, pred_labels)
         else:
             # -- Extract features (and optionally cluster)
             all_ds_data = {}
@@ -400,7 +412,7 @@ def main(
                     labels_dict = {"class": labels.numpy()}
                     all_ds_data[ds_name] = {"features": features, "labels_dict": labels_dict}
                     if not extract_features_only:
-                        results = cluster_and_evaluate(
+                        results, pred_labels_dict = cluster_and_evaluate(
                             features=features.numpy(),
                             labels_dict=labels_dict,
                             pca_dim=pca_dim,
@@ -410,6 +422,9 @@ def main(
                             methods=methods,
                         )
                         all_results[ds_name] = results
+                        for method, label_map in pred_labels_dict.items():
+                            for label_name, pred_labels in label_map.items():
+                                _save_clustering_labels(folder, ds_name, method, label_name, pred_labels)
 
             if extract_features_only:
                 if rank == 0:
@@ -508,7 +523,7 @@ def main(
                 features_np = features.numpy()
 
         if rank == 0:
-            results = cluster_and_evaluate(
+            results, pred_labels_dict = cluster_and_evaluate(
                 features=features_np,
                 labels_dict=labels_dict,
                 pca_dim=pca_dim,
@@ -518,6 +533,9 @@ def main(
                 methods=methods,
             )
             all_results[dataset_name] = results
+            for method, label_map in pred_labels_dict.items():
+                for label_name, pred_labels in label_map.items():
+                    _save_clustering_labels(folder, dataset_name, method, label_name, pred_labels)
 
     # ===================================================================== #
     # Output results

@@ -169,8 +169,12 @@ def cluster_and_evaluate(
 
     Returns
     -------
-    dict
+    results : dict
         Nested dict: {method: {label_type + "_ami": ami_score, ...}, ...}.
+    pred_labels_dict : dict
+        Nested dict: {method: {label_type: np.ndarray of shape (N,)}, ...}.
+        Cluster assignments for each method and label type (since k may
+        differ per label type when n_clusters is None).
     """
     if methods is None:
         methods = ["kmeans", "agglomerative"]
@@ -181,8 +185,10 @@ def cluster_and_evaluate(
     )
 
     results = {}
+    pred_labels_dict = {}
     for method in methods:
         results[method] = {}
+        pred_labels_dict[method] = {}
         for label_name, gt_labels in labels_dict.items():
             k = n_clusters if n_clusters is not None else len(np.unique(gt_labels))
             logger.info(f"Clustering with {method}, k={k} for label type '{label_name}'")
@@ -190,6 +196,7 @@ def cluster_and_evaluate(
             pred_labels = run_clustering(reduced, n_clusters=k, method=method, seed=seed)
             ami = adjusted_mutual_info_score(gt_labels, pred_labels)
             results[method][f"{label_name}_ami"] = float(ami)
+            pred_labels_dict[method][label_name] = pred_labels
             logger.info(f"  {method}/{label_name}: AMI={ami:.4f}")
 
-    return results
+    return results, pred_labels_dict
