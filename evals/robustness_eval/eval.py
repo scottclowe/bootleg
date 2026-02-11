@@ -385,6 +385,7 @@ def main(
         "imagenet_c_severities", [1, 2, 3, 4, 5]
     )
     best_head_only = args_robustness["best_head_only"] = args_robustness.get("best_head_only", True)
+    keep_checkpoint = args_robustness.get("keep_checkpoint", False)
 
     # -- OPTIMIZATION (only for AMP dtype and batch size)
     args_opt = args_eval.setdefault("optimization", {})
@@ -1178,7 +1179,10 @@ def main(
 
     # Clean up progress checkpoint on successful completion
     if rank == 0 and os.path.exists(progress_pretrained_checkpoint):
-        os.remove(progress_pretrained_checkpoint)
-        logger.info(f"Removed progress checkpoint: {progress_pretrained_checkpoint}")
+        if keep_checkpoint:
+            logger.info(f"Keeping progress checkpoint: {progress_pretrained_checkpoint}")
+        else:
+            os.remove(progress_pretrained_checkpoint)
+            logger.info(f"Removed progress checkpoint: {progress_pretrained_checkpoint}")
 
     logger.info("Robustness evaluation complete!")

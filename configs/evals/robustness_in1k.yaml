@@ -19,6 +19,8 @@ robustness:
     - imagenet-sketch
     - imagenet-a
     - imagenet-c
+  imagenet_c_severities: [5]
+  keep_checkpoint: true
 
 optimization:
   batch_size: 256
