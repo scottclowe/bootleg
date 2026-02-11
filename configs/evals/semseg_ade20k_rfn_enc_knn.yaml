@@ -3,6 +3,7 @@
 # Methodology based on: https://github.com/facebookresearch/capi
 
 eval_name: semantic_segmentation_capi
+resume_checkpoint: true
 
 pretrain:
   folder: /path/to/pretrained/model/

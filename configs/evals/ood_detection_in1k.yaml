@@ -1,4 +1,5 @@
 eval_name: ood_detection
+resume_checkpoint: true
 
 logging:
   use_wandb: true

@@ -1,4 +1,5 @@
 eval_name: embedding_correlation
+resume_checkpoint: true
 
 pretrain:
   # model_name: auto-detected from checkpoint if not specified
