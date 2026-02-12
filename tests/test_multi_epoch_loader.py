@@ -229,15 +229,15 @@ def _collect_aug_values(loader, num_epochs, start_epoch=0):
     return result
 
 
-def _make_aug_loader(dataset, epoch=0, num_workers=NUM_WORKERS):
-    sampler = _make_sampler(dataset)
+def _make_aug_loader(dataset, epoch=0, num_workers=NUM_WORKERS, seed=SEED, sampler_seed=None):
+    sampler = _make_sampler(dataset, seed=sampler_seed if sampler_seed is not None else seed)
     return MultiEpochsDataLoaderDDP(
         dataset,
         batch_size=BATCH_SIZE,
         sampler=sampler,
         num_workers=num_workers,
         persistent_workers=num_workers > 0,
-        seed=SEED,
+        seed=seed,
         epoch=epoch,
     )
 
@@ -479,3 +479,58 @@ def test_augmentation_determinism_persistent_workers_preemption():
         assert (
             reference[idx] == resumed_vals[idx]
         ), f"idx={idx}: resumed persistent-worker run differs from non-persistent reference at epoch {RESUME_EPOCH}"
+
+
+# ===================================================================
+# Test 9 – Different seeds → different augmentation values
+# ===================================================================
+def test_augmentation_determinism_different_seeds():
+    """Different global seeds must produce different augmentation values for the same idx."""
+    dataset_a = _AugRecordDataset(DATASET_SIZE)
+    loader_a = _make_aug_loader(dataset_a, num_workers=0, seed=SEED)
+    vals_a = _collect_aug_values(loader_a, num_epochs=1, start_epoch=0)
+    del loader_a
+
+    dataset_b = _AugRecordDataset(DATASET_SIZE)
+    loader_b = _make_aug_loader(dataset_b, num_workers=0, seed=SEED + 1)
+    vals_b = _collect_aug_values(loader_b, num_epochs=1, start_epoch=0)
+    del loader_b
+
+    # Both use the same sampler seed, so they iterate the same indices
+    common_indices = set(vals_a[0]) & set(vals_b[0])
+    assert len(common_indices) > 0, "No overlapping indices"
+    differ_count = sum(1 for idx in common_indices if vals_a[0][idx] != vals_b[0][idx])
+    assert differ_count == len(
+        common_indices
+    ), f"Expected all {len(common_indices)} samples to differ with different seeds, but only {differ_count} did"
+
+
+# ===================================================================
+# Test 10 – Different sampler seed, same augmentation seed
+# ===================================================================
+def test_augmentation_determinism_different_sampler_seed():
+    """
+    Different sampler seeds change iteration order but each idx must
+    still get the same augmentation values (since the augmentation seed
+    depends on idx, not on iteration order).
+    """
+    dataset_a = _AugRecordDataset(DATASET_SIZE)
+    loader_a = _make_aug_loader(dataset_a, num_workers=0, seed=SEED, sampler_seed=0)
+    vals_a = _collect_aug_values(loader_a, num_epochs=1, start_epoch=0)
+    del loader_a
+
+    dataset_b = _AugRecordDataset(DATASET_SIZE)
+    loader_b = _make_aug_loader(dataset_b, num_workers=0, seed=SEED, sampler_seed=999)
+    vals_b = _collect_aug_values(loader_b, num_epochs=1, start_epoch=0)
+    del loader_b
+
+    # Samplers should produce different orderings
+    indices_a = sorted(vals_a[0].keys())
+    indices_b = sorted(vals_b[0].keys())
+    assert indices_a == indices_b, "Both runs should cover the same indices"
+
+    # But every idx should get the same augmentation values
+    for idx in indices_a:
+        assert (
+            vals_a[0][idx] == vals_b[0][idx]
+        ), f"idx={idx}: augmentation differs despite same augmentation seed (different sampler seed)"
