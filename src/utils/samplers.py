@@ -195,6 +195,9 @@ class MultiEpochsDataLoaderDDP(torch.utils.data.DataLoader):
     def set_epoch(self, epoch):
         """Set starting epoch for resumption after pre-emption.
 
+        Note: this should only be called when resuming from a checkpoint after pre-emption,
+        and not during normal epoch-to-epoch training.
+
         Parameters
         ----------
         epoch : int
@@ -202,11 +205,12 @@ class MultiEpochsDataLoaderDDP(torch.utils.data.DataLoader):
         """
         self.epoch = epoch
         self._repeat_sampler.set_epoch(epoch)
-        # Update the dataset wrapper with new epoch for worker reseeding
         if hasattr(self.dataset, "set_epoch"):
             self.dataset.set_epoch(epoch)
-        # Recreate iterator to start from correct epoch
-        # This reinitializes workers with correct epoch-based seeds
+        # Recreate iterator to flush stale prefetched items and reset the
+        # _RepeatSamplerDDP epoch counter. Without this, items prefetched
+        # from the old epoch would be consumed, and the counter's += 1
+        # would overshoot the target epoch.
         self.iterator = super().__iter__()
 
     def __len__(self):
