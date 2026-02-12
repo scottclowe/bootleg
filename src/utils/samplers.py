@@ -130,8 +130,9 @@ class MultiEpochsDataLoaderDDP(torch.utils.data.DataLoader):
 
     Parameters
     ----------
-    seed : int, default=0
-        Global seed for worker reseeding.
+    seed : int or None, default=0
+        Global seed for per-sample deterministic augmentation seeding.
+        If None, the dataset is not wrapped and augmentations are not reseeded.
     epoch : int, default=0
         Initial epoch number for resumption.
     *args, **kwargs
@@ -168,8 +169,9 @@ class MultiEpochsDataLoaderDDP(torch.utils.data.DataLoader):
         super().__init__(*args, **kwargs)
         self._DataLoader__initialized = False
 
-        # Wrap the dataset to intercept __getitem__ for per-epoch seeding
-        self.dataset = _SeedableDatasetWrapper(self.dataset, self.global_seed)
+        # Optionally wrap the dataset for per-sample deterministic seeding
+        if seed is not None:
+            self.dataset = _SeedableDatasetWrapper(self.dataset, self.global_seed)
 
         # Wrap sampler with repeat functionality
         on_epoch_start = self.dataset.set_epoch if hasattr(self.dataset, "set_epoch") else None
