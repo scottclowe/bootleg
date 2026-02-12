@@ -204,7 +204,7 @@ def launch():
             jobs.append(job)
 
     for job in jobs:
-        print(job.job_id)
+        logger.info(f"Launched pretraining job with id {job.job_id}")
 
 
 if __name__ == "__main__":
