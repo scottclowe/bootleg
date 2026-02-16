@@ -20,9 +20,10 @@ class _RepeatSamplerDDP(object):
         The initial epoch number.
     """
 
-    def __init__(self, sampler, epoch=0):
+    def __init__(self, sampler, epoch=0, on_epoch_start=None):
         self.sampler = sampler
         self.epoch = epoch
+        self.on_epoch_start = on_epoch_start
 
     def _set_epoch_on_chain(self, epoch):
         """Walk the sampler chain to set epoch on all nested samplers.
@@ -45,65 +46,65 @@ class _RepeatSamplerDDP(object):
         """
         self.epoch = epoch
         self._set_epoch_on_chain(epoch)
+        if self.on_epoch_start is not None:
+            self.on_epoch_start(epoch)
 
     def __iter__(self):
         while True:
             self._set_epoch_on_chain(self.epoch)
-            yield from iter(self.sampler)
+            epoch = self.epoch
+            for item in self.sampler:
+                if isinstance(item, list):
+                    # Batch sampler: tag each index in the batch
+                    yield [(epoch, idx) for idx in item]
+                else:
+                    yield (epoch, item)
             self.epoch += 1
 
 
 class _SeedableDatasetWrapper(torch.utils.data.Dataset):
     """
-    Dataset wrapper that triggers worker reseeding at the start of each epoch.
+    Dataset wrapper that seeds worker RNGs per-sample for deterministic augmentations.
 
-    This wrapper intercepts the first :meth:`__getitem__` call each epoch to reseed
-    the worker's RNG, ensuring reproducible augmentations across pre-emptions.
+    Each :meth:`__getitem__` call seeds the RNG based on ``(global_seed, epoch, idx)``
+    so that augmentations are fully deterministic regardless of worker assignment,
+    batch order, rank/world_size, or preemption/resume boundaries.
+
+    The epoch is obtained from the index itself when the sampler yields
+    ``(epoch, idx)`` tuples (as :class:`_RepeatSamplerDDP` does), which avoids
+    race conditions with persistent workers that prefetch across epoch boundaries.
+    Falls back to a shared-memory tensor for plain integer indices.
     """
 
-    def __init__(self, dataset, global_seed, rank=None, world_size=None):
+    def __init__(self, dataset, global_seed):
         self.dataset = dataset
-        self.global_seed = global_seed * 1048576  # Scale to reduce collisions
-        if rank is None or world_size is None:
-            # Attempt to get rank/world_size from distributed if available
-            if torch.distributed.is_initialized():
-                rank = torch.distributed.get_rank()
-                world_size = torch.distributed.get_world_size()
-            else:
-                rank = 0
-                world_size = 1
-        self.rank = rank
-        self.world_size = world_size
-        # Track which epoch each worker was last seeded for
-        self.epoch = 0
-        self._worker_seeded_epoch = {}
+        self.global_seed = global_seed
+        self._shared_epoch = torch.zeros(1, dtype=torch.long).share_memory_()
 
     def set_epoch(self, epoch):
-        """Update epoch for reseeding in workers."""
-        self.epoch = epoch
+        """Update epoch for reseeding in workers (via shared memory)."""
+        self._shared_epoch[0] = epoch
+
+    @property
+    def epoch(self):
+        return self._shared_epoch[0].item()
 
     def __getitem__(self, idx):
-        # Get worker info
-        worker_info = torch.utils.data.get_worker_info()
-
-        if worker_info is not None:
-            worker_id = worker_info.id
-            num_workers = max(1, worker_info.num_workers)
+        # Extract epoch from tagged index (epoch, idx) if available,
+        # otherwise fall back to shared memory (for non-repeat samplers).
+        if isinstance(idx, tuple):
+            epoch, idx = idx
         else:
-            worker_id = 0
-            num_workers = 1
-
-        # Check if we need to reseed this worker for the current epoch
-        if self._worker_seeded_epoch.get(worker_id) != self.epoch:
-            # Reseed this worker for the new epoch
-            seed = self.epoch * self.world_size * num_workers + self.rank * num_workers + worker_id + self.global_seed
-            random.seed(seed)
-            np.random.seed(seed % 0x1_0000_0000)
-            torch.manual_seed(seed % 0x1_0000_0000_0000_0000)
-            # Mark this worker as seeded for this epoch
-            self._worker_seeded_epoch[worker_id] = self.epoch
-
-        # Call the underlying dataset
+            epoch = self._shared_epoch[0].item()
+        # Compute a per-sample deterministic seed from (global_seed, epoch, idx).
+        # The multipliers are large coprime constants (Knuth-style) to reduce collisions.
+        # Rank is intentionally excluded so that the same sample index gets the same
+        # augmentation regardless of how many GPUs / ranks are used.
+        seed = self.global_seed + epoch * 2246822519 + idx * 3266489917
+        seed = seed & 0xFFFF_FFFF_FFFF_FFFF
+        random.seed(seed)
+        np.random.seed(seed & 0xFFFF_FFFF)
+        torch.manual_seed(seed)
         return self.dataset[idx]
 
     def __len__(self):
@@ -129,8 +130,9 @@ class MultiEpochsDataLoaderDDP(torch.utils.data.DataLoader):
 
     Parameters
     ----------
-    seed : int, default=0
-        Global seed for worker reseeding.
+    seed : int or None, default=0
+        Global seed for per-sample deterministic augmentation seeding.
+        If None, the dataset is not wrapped and augmentations are not reseeded.
     epoch : int, default=0
         Initial epoch number for resumption.
     *args, **kwargs
@@ -160,21 +162,27 @@ class MultiEpochsDataLoaderDDP(torch.utils.data.DataLoader):
         save_checkpoint({'epoch': epoch, 'model': model.state_dict()})
     """
 
-    def __init__(self, *args, seed=0, epoch=0, rank=None, world_size=None, **kwargs):
+    def __init__(self, *args, seed=0, epoch=0, **kwargs):
         # Store base seed before calling super().__init__
         self.global_seed = seed
 
         super().__init__(*args, **kwargs)
         self._DataLoader__initialized = False
 
-        # Wrap the dataset to intercept __getitem__ for per-epoch seeding
-        self.dataset = _SeedableDatasetWrapper(self.dataset, self.global_seed, rank=rank, world_size=world_size)
+        # Optionally wrap the dataset for per-sample deterministic seeding
+        if seed is not None:
+            self.dataset = _SeedableDatasetWrapper(self.dataset, self.global_seed)
 
         # Wrap sampler with repeat functionality
+        on_epoch_start = self.dataset.set_epoch if hasattr(self.dataset, "set_epoch") else None
         if self.batch_sampler is None:
-            self._repeat_sampler = self.sampler = _RepeatSamplerDDP(self.sampler, epoch=epoch)
+            self._repeat_sampler = self.sampler = _RepeatSamplerDDP(
+                self.sampler, epoch=epoch, on_epoch_start=on_epoch_start
+            )
         else:
-            self._repeat_sampler = self.batch_sampler = _RepeatSamplerDDP(self.batch_sampler, epoch=epoch)
+            self._repeat_sampler = self.batch_sampler = _RepeatSamplerDDP(
+                self.batch_sampler, epoch=epoch, on_epoch_start=on_epoch_start
+            )
 
         self._DataLoader__initialized = True
 
@@ -189,6 +197,9 @@ class MultiEpochsDataLoaderDDP(torch.utils.data.DataLoader):
     def set_epoch(self, epoch):
         """Set starting epoch for resumption after pre-emption.
 
+        Note: this should only be called when resuming from a checkpoint after pre-emption,
+        and not during normal epoch-to-epoch training.
+
         Parameters
         ----------
         epoch : int
@@ -196,11 +207,12 @@ class MultiEpochsDataLoaderDDP(torch.utils.data.DataLoader):
         """
         self.epoch = epoch
         self._repeat_sampler.set_epoch(epoch)
-        # Update the dataset wrapper with new epoch for worker reseeding
         if hasattr(self.dataset, "set_epoch"):
             self.dataset.set_epoch(epoch)
-        # Recreate iterator to start from correct epoch
-        # This reinitializes workers with correct epoch-based seeds
+        # Recreate iterator to flush stale prefetched items and reset the
+        # _RepeatSamplerDDP epoch counter. Without this, items prefetched
+        # from the old epoch would be consumed, and the counter's += 1
+        # would overshoot the target epoch.
         self.iterator = super().__iter__()
 
     def __len__(self):

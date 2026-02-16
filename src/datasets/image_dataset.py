@@ -297,8 +297,6 @@ def make_image_dataloader(
         loader_kwargs.update(
             seed=seed,
             epoch=epoch if epoch is not None else 0,
-            rank=seed_offset,
-            world_size=world_size,
         )
     else:
         loader_class = MultiEpochsDataLoader

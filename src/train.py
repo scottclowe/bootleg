@@ -903,6 +903,8 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
 
         # -- update distributed-data-loader epoch
         unsupervised_sampler.set_epoch(epoch)
+        if hasattr(unsupervised_loader.dataset, "set_epoch"):
+            unsupervised_loader.dataset.set_epoch(epoch)
         # -- seed each GPU worker's RNG with a seed based on the epoch number
         #    to ensure stability in augmentations even in the event of preemption
         random.seed(global_seed + seed_offset + epoch * world_size)
