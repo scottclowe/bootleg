@@ -39,9 +39,9 @@ class NodeFailureTracker:
         history_window_days: float = 30.0,
         max_exclude_nodes: int = 32,
         min_failure_count: int = 1,
-        backoff_base_hours: float = 12.0,
+        backoff_base_hours: float = 3.0,
         backoff_multiplier: float = 2.0,
-        backoff_max_hours: float = 336.0,  # 2 weeks
+        backoff_max_hours: float = 168.0,  # 1 week
         clear_failures_on_success: bool = False,
         exclude_mode: str = "since_success",
         auto_cleanup: bool = True,
@@ -59,11 +59,11 @@ class NodeFailureTracker:
             Maximum number of nodes to exclude at once.
         min_failure_count : int, default=1
             Minimum failures needed before excluding a node.
-        backoff_base_hours : float, default=12.0
+        backoff_base_hours : float, default=3.0
             Base exclusion duration for first failure.
         backoff_multiplier : float, default=2.0
             Multiplier for exponential backoff (e.g., 2.0 = double each time).
-        backoff_max_hours : float, default=336.0
+        backoff_max_hours : float, default=168.0
             Maximum exclusion duration (cap for exponential growth).
         clear_failures_on_success : bool, default=False
             Whether to clear failures for successful nodes.
@@ -93,13 +93,14 @@ class NodeFailureTracker:
 
         Uses exponential backoff: base * (multiplier ^ (count - 1))
 
-        Examples (with base=12h, multiplier=2.0):
-        - 1 failure: 12 hours
-        - 2 failures: 24 hours
-        - 3 failures: 48 hours
-        - 4 failures: 96 hours
-        - 5 failures: 192 hours (8 days)
-        - 6+ failures: 336 hours (2 weeks, capped)
+        Examples (with base=3h, multiplier=2.0):
+        - 1 failure: 3 hours
+        - 2 failures: 6 hours
+        - 3 failures: 12 hours
+        - 4 failures: 24 hours
+        - 5 failures: 48 hours
+        - 6 failures: 96 hours (4 days)
+        - 7+ failures: 168 hours (1 week, capped)
 
         Parameters
         ----------
