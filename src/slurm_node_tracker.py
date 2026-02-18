@@ -501,16 +501,16 @@ def is_recoverable_error(exception: Exception) -> bool:
     """
     Determine if an exception is recoverable (should trigger requeue).
 
+    Walks the exception chain (``__cause__`` / ``__context__``) so that
+    wrapped errors are detected too.
+
     Args:
         exception: The exception to check
 
     Returns:
         True if the error is recoverable, False otherwise
     """
-    error_str = str(exception).lower()
-    error_type = type(exception).__name__
-
-    # Recoverable error patterns
+    # Recoverable error patterns (must be specified in lowercase for case-insensitive matching)
     recoverable_patterns = [
         "nccl",
         "cuda error: uncorrectable ecc error",
@@ -527,7 +527,7 @@ def is_recoverable_error(exception: Exception) -> bool:
         "could not connect",
         "error communicating",
         "wandb sync failed",
-        "Run initialization has timed out",
+        "run initialization has timed out",
     ]
 
     # Recoverable error types
@@ -538,13 +538,20 @@ def is_recoverable_error(exception: Exception) -> bool:
         "wandb.errors.CommError",
     ]
 
-    # Check patterns
-    if any(pattern in error_str for pattern in recoverable_patterns):
-        return True
+    # Walk the exception chain
+    seen = set()
+    exc = exception
+    while exc is not None and id(exc) not in seen:
+        seen.add(id(exc))
+        error_str = str(exc).lower()
+        error_type = type(exc).__name__
 
-    # Check types
-    if error_type in recoverable_types:
-        return True
+        if any(pattern in error_str for pattern in recoverable_patterns):
+            return True
+        if error_type in recoverable_types:
+            return True
+
+        exc = exc.__cause__ if exc.__cause__ else exc.__context__
 
     return False
 
