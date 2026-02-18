@@ -302,42 +302,7 @@ class NodeFailureTracker:
         rows = self._load_rows()
         current_time = datetime.now()
         grouped = self._group_failures_by_node(rows)
-        node_scores = []
-
-        node_cutoff = self._get_node_failure_cutoff(current_time)
-
-        for node_name, failures in grouped.items():
-            # Filter failures to cutoff
-            historical_failures = [f for f in failures if f[0] > node_cutoff]
-
-            if not historical_failures or len(historical_failures) < self.min_failure_count:
-                continue
-
-            # Calculate exclusion period based on failure count
-            failure_count = len(historical_failures)
-            exclusion_hours = self._calculate_exclusion_duration(failure_count)
-            most_recent_failure = max(f[0] for f in historical_failures)
-            time_since_failure = (current_time - most_recent_failure).total_seconds() / 3600
-
-            # Only exclude if still within backoff period
-            if time_since_failure < exclusion_hours:
-                remaining_hours = exclusion_hours - time_since_failure
-                node_scores.append(
-                    {
-                        "node": node_name,
-                        "failure_count": failure_count,
-                        "exclusion_hours": exclusion_hours,
-                        "time_since_failure": time_since_failure,
-                        "remaining_hours": remaining_hours,
-                        "most_recent": most_recent_failure,
-                    }
-                )
-
-        # Sort by failure count (descending), then by recency (ascending)
-        node_scores.sort(key=lambda x: (-x["failure_count"], x["time_since_failure"]))
-
-        # Limit to max_exclude_nodes
-        excluded = [item["node"] for item in node_scores[: self.max_exclude_nodes]]
+        excluded, node_scores = self._get_excluded_nodes_from_grouped(grouped, current_time)
 
         # Log exclusion info
         for item in node_scores[: self.max_exclude_nodes]:
@@ -423,7 +388,7 @@ class NodeFailureTracker:
             "exclude_mode": self.exclude_mode,
             "backoff_base_hours": self.backoff_base_hours,
             "backoff_multiplier": self.backoff_multiplier,
-            "excluded_nodes": self.get_excluded_nodes(),
+            "excluded_nodes": self._get_excluded_nodes_from_grouped(grouped, current_time)[0],
             "backoff_details": backoff_details[:5],  # Show top 5
         }
 
@@ -587,6 +552,56 @@ class NodeFailureTracker:
                 continue
         return dict(grouped)
 
+    def _get_excluded_nodes_from_grouped(
+        self, grouped: Dict[str, List[Tuple[datetime, str, str]]], current_time: datetime
+    ) -> Tuple[List[str], List[Dict]]:
+        """
+        Compute excluded nodes from pre-grouped failure data.
+
+        Parameters
+        ----------
+        grouped : dict of {str: list of tuple}
+            Grouped failures from ``_group_failures_by_node()``.
+        current_time : datetime
+            Current time.
+
+        Returns
+        -------
+        excluded : list of str
+            Node names to exclude.
+        node_scores : list of dict
+            Scored node details (for logging).
+        """
+        node_scores = []
+        node_cutoff = self._get_node_failure_cutoff(current_time)
+
+        for node_name, failures in grouped.items():
+            historical_failures = [f for f in failures if f[0] > node_cutoff]
+            if not historical_failures or len(historical_failures) < self.min_failure_count:
+                continue
+
+            failure_count = len(historical_failures)
+            exclusion_hours = self._calculate_exclusion_duration(failure_count)
+            most_recent_failure = max(f[0] for f in historical_failures)
+            time_since_failure = (current_time - most_recent_failure).total_seconds() / 3600
+
+            if time_since_failure < exclusion_hours:
+                remaining_hours = exclusion_hours - time_since_failure
+                node_scores.append(
+                    {
+                        "node": node_name,
+                        "failure_count": failure_count,
+                        "exclusion_hours": exclusion_hours,
+                        "time_since_failure": time_since_failure,
+                        "remaining_hours": remaining_hours,
+                        "most_recent": most_recent_failure,
+                    }
+                )
+
+        node_scores.sort(key=lambda x: (-x["failure_count"], x["time_since_failure"]))
+        excluded = [item["node"] for item in node_scores[: self.max_exclude_nodes]]
+        return excluded, node_scores
+
 
 def is_recoverable_error(exception: Exception) -> bool:
     """
@@ -684,10 +699,38 @@ def once_lock(lock_fname):
             try:
                 os.unlink(lock_fname)
             except Exception as e:
-                print(f"Warning: Could not delete lock file {lock_fname}: {e}")
+                logger.warning(f"Could not delete lock file {lock_fname}: {e}")
 
 
-def _is_job_requeueable(job_id: str) -> Optional[bool]:
+def _query_scontrol_job(job_id: str) -> Optional[str]:
+    """
+    Query scontrol for job information.
+
+    Parameters
+    ----------
+    job_id : str
+        SLURM job ID to query.
+
+    Returns
+    -------
+    str or None
+        The scontrol output, or None if the query failed.
+    """
+    try:
+        result = subprocess.run(
+            ["scontrol", "show", "job", str(job_id)],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        if result.returncode == 0:
+            return result.stdout
+    except Exception:
+        pass
+    return None
+
+
+def _is_job_requeueable(job_id: str, scontrol_output: Optional[str] = None) -> Optional[bool]:
     """
     Check whether a SLURM job is requeueable.
 
@@ -699,29 +742,24 @@ def _is_job_requeueable(job_id: str) -> Optional[bool]:
     ----------
     job_id : str
         SLURM job ID to query.
+    scontrol_output : str, optional
+        Pre-fetched ``scontrol show job`` output. If None, queries scontrol.
 
     Returns
     -------
     bool or None
         True if requeueable, False if not, None if unable to determine.
     """
-    try:
-        result = subprocess.run(
-            ["scontrol", "show", "job", str(job_id)],
-            capture_output=True,
-            text=True,
-            timeout=10,
-        )
-        if result.returncode == 0:
-            match = re.search(r"Requeue=([01])", result.stdout)
-            if match:
-                return match.group(1) == "1"
-    except Exception:
-        pass
+    if scontrol_output is None:
+        scontrol_output = _query_scontrol_job(job_id)
+    if scontrol_output is not None:
+        match = re.search(r"Requeue=([01])", scontrol_output)
+        if match:
+            return match.group(1) == "1"
     return None
 
 
-def _resolve_email_address(job_id: str) -> Optional[str]:
+def _resolve_email_address(job_id: str, scontrol_output: Optional[str] = None) -> Optional[str]:
     """
     Resolve the email address for error notifications.
 
@@ -731,6 +769,8 @@ def _resolve_email_address(job_id: str) -> Optional[str]:
     ----------
     job_id : str
         SLURM job ID to query.
+    scontrol_output : str, optional
+        Pre-fetched ``scontrol show job`` output. If None, queries scontrol.
 
     Returns
     -------
@@ -738,21 +778,14 @@ def _resolve_email_address(job_id: str) -> Optional[str]:
         Email address, or None if no address found.
     """
     # Method 1: Query SLURM job config
-    try:
-        result = subprocess.run(
-            ["scontrol", "show", "job", str(job_id)],
-            capture_output=True,
-            text=True,
-            timeout=10,
-        )
-        if result.returncode == 0:
-            match = re.search(r"MailUser=(\S+)", result.stdout)
-            if match:
-                addr = match.group(1)
-                if addr != "(null)" and "@" in addr:
-                    return addr
-    except Exception:
-        pass
+    if scontrol_output is None:
+        scontrol_output = _query_scontrol_job(job_id)
+    if scontrol_output is not None:
+        match = re.search(r"MailUser=(\S+)", scontrol_output)
+        if match:
+            addr = match.group(1)
+            if addr != "(null)" and "@" in addr:
+                return addr
 
     # Method 2: Environment variable fallback
     addr = os.environ.get("SLURM_ERROR_EMAIL", "")
@@ -828,8 +861,7 @@ def _send_error_email(to_address: str, subject: str, body: str, logger_instance=
 @contextmanager
 def slurm_error_handler(logger=None, node_tracker=None):
     """Context manager for handling SLURM job errors with automatic requeue on hardware errors."""
-    if logger is None:
-        logger = logging.getLogger(__name__)
+    _log = logger if logger is not None else logging.getLogger(__name__)
 
     if node_tracker is None:
         node_tracker = NodeFailureTracker()
@@ -841,22 +873,22 @@ def slurm_error_handler(logger=None, node_tracker=None):
 
     except Exception as e:
         error_type = type(e).__name__
-        logger.setLevel(logging.DEBUG)
+        _log.setLevel(logging.DEBUG)
 
         SLURM_JOB_ID = os.environ.get("SLURM_JOB_ID", "unknown")
         node = os.environ.get("SLURMD_NODENAME", "unknown")
         cluster = os.environ.get("SLURM_CLUSTER_NAME", "unknown")
 
         if SLURM_JOB_ID == "unknown" or node == "unknown":
-            logger.warning(
+            _log.warning(
                 f"SLURM env vars missing (SLURM_JOB_ID={SLURM_JOB_ID}, SLURMD_NODENAME={node});"
                 " skipping requeue/scancel"
             )
             raise
 
         if is_recoverable_error(e):
-            logger.error(f"Recoverable error detected for job={SLURM_JOB_ID} node={node} error={error_type}")
-            logger.error(f"({error_type}): {e}")
+            _log.error(f"Recoverable error detected for job={SLURM_JOB_ID} node={node} error={error_type}")
+            _log.error(f"({error_type}): {e}")
 
             local_rank = int(os.environ["SLURM_LOCALID"])
             world_size = int(os.environ["SLURM_NTASKS"])
@@ -867,21 +899,25 @@ def slurm_error_handler(logger=None, node_tracker=None):
             time.sleep(t_sleep)
 
             lock_fname = f".{SLURM_JOB_ID}.{node}.lock"
+            requeue_succeeded = False
 
             with once_lock(lock_fname) as created_lock:
                 if not created_lock:
-                    logger.info(f"Another worker is reporting the failure on {node}")
+                    _log.info(f"Another worker is reporting the failure on {node}")
                 else:
-                    logger.info(f"Recording failure on node {node}")
+                    _log.info(f"Recording failure on node {node}")
                     node_tracker.record_failure([node], job_id=SLURM_JOB_ID, error_type=error_type)
                     stats = node_tracker.get_statistics()
-                    logger.info(f"Updated failure statistics: {stats}")
+                    _log.info(f"Updated failure statistics: {stats}")
+
+                    # Query scontrol once for both requeueability check and email resolution
+                    scontrol_output = _query_scontrol_job(SLURM_JOB_ID)
 
                     # Check if the job is requeueable
-                    requeueable = _is_job_requeueable(SLURM_JOB_ID)
+                    requeueable = _is_job_requeueable(SLURM_JOB_ID, scontrol_output=scontrol_output)
 
                     if requeueable is False:
-                        logger.warning(
+                        _log.warning(
                             f"Job {SLURM_JOB_ID} is not requeueable (Requeue=0)."
                             " Submit with 'sbatch --requeue' to enable automatic requeuing."
                         )
@@ -891,7 +927,7 @@ def slurm_error_handler(logger=None, node_tracker=None):
                             "To enable automatic requeuing on node failures, resubmit with: sbatch --requeue"
                         )
                     else:
-                        logger.info(f"Requeuing job {SLURM_JOB_ID}...")
+                        _log.info(f"Requeuing job {SLURM_JOB_ID}...")
                         exclude_param = node_tracker.get_exclude_param()
                         if exclude_param:
                             subprocess.run(
@@ -904,15 +940,16 @@ def slurm_error_handler(logger=None, node_tracker=None):
                             )
                         result = subprocess.run(["scontrol", "requeue", SLURM_JOB_ID], capture_output=True, text=True)
                         if result.returncode != 0:
-                            logger.error(f"Failed to requeue job {SLURM_JOB_ID} (rc={result.returncode})")
+                            _log.error(f"Failed to requeue job {SLURM_JOB_ID} (rc={result.returncode})")
                             status = "failed (requeue failed)"
                             requeue_str = f"but could not be requeued.\nRequeue error: {result.stderr.strip()}"
                         else:
+                            requeue_succeeded = True
                             status = "failed and requeued"
                             requeue_str = "and was successfully requeued."
 
                     # Send email notification
-                    email_addr = _resolve_email_address(SLURM_JOB_ID)
+                    email_addr = _resolve_email_address(SLURM_JOB_ID, scontrol_output=scontrol_output)
                     if email_addr:
                         _send_error_email(
                             email_addr,
@@ -927,27 +964,29 @@ def slurm_error_handler(logger=None, node_tracker=None):
                             f"\n"
                             f"Excluded nodes: {stats.get('excluded_nodes', [])}\n"
                             f"Statistics: {stats}\n",
-                            logger_instance=logger,
+                            logger_instance=_log,
                         )
 
                     # Wait before deleting the lock file, to block other workers on the node from reporting the error
                     time.sleep(t_sleep_max - t_sleep + 5)
 
-            logger.info("Waiting for job to be requeued.")
-            time.sleep(300)
+            if requeue_succeeded or not created_lock:
+                _log.info("Waiting for job to be requeued.")
+                time.sleep(300)
             raise
 
         else:
-            logger.error(f"Unrecoverable error detected for job={SLURM_JOB_ID} node={node} error={error_type}")
-            logger.error(f"({error_type}): {e}")
-            logger.info("Job will not be requeued")
+            _log.error(f"Unrecoverable error detected for job={SLURM_JOB_ID} node={node} error={error_type}")
+            _log.error(f"({error_type}): {e}")
+            _log.info("Job will not be requeued")
 
             # Send email notification before cancelling
-            email_addr = _resolve_email_address(SLURM_JOB_ID)
+            scontrol_output = _query_scontrol_job(SLURM_JOB_ID)
+            email_addr = _resolve_email_address(SLURM_JOB_ID, scontrol_output=scontrol_output)
             if email_addr:
                 _send_error_email(
                     email_addr,
-                    f"[{cluster}] Job {SLURM_JOB_ID} KILLED: {error_type} on {node}",
+                    f"[{cluster}] Job {SLURM_JOB_ID} CRASHED: {error_type} on {node}",
                     f"Cluster: {cluster}\n"
                     f"Job ID: {SLURM_JOB_ID}\n"
                     f"Node: {node}\n"
@@ -955,7 +994,7 @@ def slurm_error_handler(logger=None, node_tracker=None):
                     f"Error message: {e}\n"
                     f"\n"
                     f"This error type appears to be unrecoverable and requires manual investigation.\n",
-                    logger_instance=logger,
+                    logger_instance=_log,
                 )
 
             subprocess.run(["scancel", SLURM_JOB_ID], check=True)
