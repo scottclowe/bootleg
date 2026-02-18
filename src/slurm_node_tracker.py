@@ -561,6 +561,9 @@ def once_lock(lock_fname):
     """
     Context manager for creating and cleaning up a lock file.
 
+    Uses atomic ``os.open(O_CREAT | O_EXCL)`` to avoid the TOCTOU race
+    between ``os.path.exists()`` and ``open()``.
+
     Parameters
     ----------
     lock_fname : str
@@ -572,10 +575,12 @@ def once_lock(lock_fname):
         Whether this process created the lock, False if it already existed.
     """
     created_lock = False
-    if not os.path.exists(lock_fname):
-        with open(lock_fname, "w"):
-            pass
+    try:
+        fd = os.open(lock_fname, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        os.close(fd)
         created_lock = True
+    except FileExistsError:
+        pass
 
     try:
         yield created_lock
@@ -584,7 +589,6 @@ def once_lock(lock_fname):
             try:
                 os.unlink(lock_fname)
             except Exception as e:
-                # Log but don't fail if we can't delete the lock file
                 print(f"Warning: Could not delete lock file {lock_fname}: {e}")
 
 
