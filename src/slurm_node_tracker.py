@@ -759,11 +759,21 @@ def _is_job_requeueable(job_id: str, scontrol_output: Optional[str] = None) -> O
     return None
 
 
+_DEFAULT_EMAIL_FILE = Path.home() / ".slurm_error_email"
+
+
 def _resolve_email_address(job_id: str, scontrol_output: Optional[str] = None) -> Optional[str]:
     """
     Resolve the email address for error notifications.
 
-    Tries SLURM job config first (MailUser field), then SLURM_ERROR_EMAIL env var.
+    Tries sources in order:
+
+    1. SLURM job config (``MailUser`` field from ``scontrol show job``)
+    2. ``SLURM_ERROR_EMAIL`` environment variable
+    3. ``~/.slurm_error_email`` config file (first non-empty, non-comment line)
+
+    The config file is useful for enabling email on already-running jobs,
+    since it is read at error time rather than at job submission.
 
     Parameters
     ----------
@@ -791,6 +801,16 @@ def _resolve_email_address(job_id: str, scontrol_output: Optional[str] = None) -
     addr = os.environ.get("SLURM_ERROR_EMAIL", "")
     if addr and "@" in addr:
         return addr
+
+    # Method 3: Config file fallback (~/.slurm_error_email)
+    try:
+        if _DEFAULT_EMAIL_FILE.exists():
+            for line in _DEFAULT_EMAIL_FILE.read_text().splitlines():
+                line = line.strip()
+                if line and not line.startswith("#") and "@" in line:
+                    return line
+    except Exception:
+        pass
 
     return None
 
