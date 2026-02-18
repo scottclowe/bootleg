@@ -1234,6 +1234,8 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
                         log_dict["Pretraining/stepwise/weight_stats/last_layer"] = weight_stats.last_layer
                         log_dict["Pretraining/stepwise/weight_stats/min"] = weight_stats.min
                         log_dict["Pretraining/stepwise/weight_stats/max"] = weight_stats.max
+                        log_dict["Pretraining/stepwise/weight_stats/avg"] = weight_stats.avg
+                        log_dict["Pretraining/stepwise/weight_stats/std"] = weight_stats.std
                     if weight_stats_teacher is not None:
                         log_dict["Pretraining/stepwise/weight_stats_teacher/first_layer"] = (
                             weight_stats_teacher.first_layer
@@ -1243,11 +1245,15 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
                         )
                         log_dict["Pretraining/stepwise/weight_stats_teacher/min"] = weight_stats_teacher.min
                         log_dict["Pretraining/stepwise/weight_stats_teacher/max"] = weight_stats_teacher.max
+                        log_dict["Pretraining/stepwise/weight_stats_teacher/avg"] = weight_stats_teacher.avg
+                        log_dict["Pretraining/stepwise/weight_stats_teacher/std"] = weight_stats_teacher.std
                     if grad_stats is not None:
                         log_dict["Pretraining/stepwise/grad_stats/first_layer"] = grad_stats.first_layer
                         log_dict["Pretraining/stepwise/grad_stats/last_layer"] = grad_stats.last_layer
                         log_dict["Pretraining/stepwise/grad_stats/min"] = grad_stats.min
                         log_dict["Pretraining/stepwise/grad_stats/max"] = grad_stats.max
+                        log_dict["Pretraining/stepwise/grad_stats/avg"] = grad_stats.avg
+                        log_dict["Pretraining/stepwise/grad_stats/std"] = grad_stats.std
                     if grad_norm is not None:
                         log_dict["Pretraining/stepwise/grad_norm"] = (
                             grad_norm.item() if torch.is_tensor(grad_norm) else grad_norm
@@ -1310,6 +1316,16 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
             }
             for k in u_target_names:
                 log_dict[f"Pretraining/epochwise/{loss_name_sh}/{k}"] = loss_component_meters[k].avg
+            # Per-block per-component weight norms (epochwise only)
+            if log_weights:
+                _ws = weight_logger(encoder.named_parameters())
+                for _blk_idx, _components in _ws.per_block.items():
+                    for _comp_name, _norm_val in _components.items():
+                        log_dict[f"Pretraining/epochwise/weight_stats/block{_blk_idx}/{_comp_name}"] = _norm_val
+                _ws_t = weight_logger(target_encoder.named_parameters())
+                for _blk_idx, _components in _ws_t.per_block.items():
+                    for _comp_name, _norm_val in _components.items():
+                        log_dict[f"Pretraining/epochwise/weight_stats_teacher/block{_blk_idx}/{_comp_name}"] = _norm_val
             # Send to wandb
             wandb.log(log_dict, step=total_batches)
 

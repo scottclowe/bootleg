@@ -7,7 +7,9 @@
 
 import functools
 import logging
+import math
 import sys
+from collections import defaultdict
 
 import torch
 
@@ -82,11 +84,31 @@ class AverageMeter(object):
         self.avg = self.sum / self.count
 
 
+def _classify_block_component(param_name):
+    """Classify a block parameter into its component category.
+
+    Returns a short name like "qkv", "attn_proj", "fc1", "fc2",
+    or falls back to the sub-path after "blocks.{N}.".
+    """
+    if "attn.qkv" in param_name:
+        return "qkv"
+    if "attn.proj" in param_name:
+        return "attn_proj"
+    if "mlp.fc1" in param_name:
+        return "fc1"
+    if "mlp.fc2" in param_name:
+        return "fc2"
+    # Fallback: use the part after "blocks.{N}."
+    parts = param_name.split(".", 2)
+    return parts[2].replace(".weight", "") if len(parts) > 2 else param_name
+
+
 def weight_logger(named_params, measure_grad=False, verbose=False):
     stats = AverageMeter()
     stats.first_layer = None
     stats.last_layer = None
-    msgs = []
+    per_block = defaultdict(dict)  # block_idx -> {component_name: norm}
+    all_norms = []  # (name, norm) pairs for verbose output and std
     for n, p in named_params:
         if n.endswith(".bias") or len(p.shape) == 1:
             continue
@@ -95,19 +117,36 @@ def weight_logger(named_params, measure_grad=False, verbose=False):
         _data = p.grad.data if measure_grad else p.data
         norm = float(torch.norm(_data))
         stats.update(norm)
-        if verbose:
-            msgs.append(f"{n:32s} : " + (f"{norm:.5E}" if measure_grad else f"{norm:7.3f}"))
+        all_norms.append((n, norm))
         if "qkv" in n:
             stats.last_layer = norm
             if stats.first_layer is None:
                 stats.first_layer = norm
+        # Per-block per-component tracking
+        parts = n.split(".")
+        if parts[0] == "blocks" and len(parts) >= 3:
+            block_idx = int(parts[1])
+            component = _classify_block_component(n)
+            per_block[block_idx][component] = norm
+    stats.per_block = dict(per_block)
+    # Compute std across all parameter norms
+    if len(all_norms) > 1:
+        mean = stats.avg
+        variance = sum((x - mean) ** 2 for _, x in all_norms) / len(all_norms)
+        stats.std = math.sqrt(variance)
+    else:
+        stats.std = 0.0
     if stats.first_layer is None or stats.last_layer is None:
         stats.first_layer = stats.last_layer = 0.0
     if verbose:
-        msg = ("Gradient" if measure_grad else "Weight") + " statistics"
-        msg += "\n  " + "\n  ".join(msgs)
+        kind = "Gradient" if measure_grad else "Weight"
+        fmt = (lambda v: f"{v:.5E}") if measure_grad else (lambda v: f"{v:7.3f}")
+        lines = [f"{n:32s} : {fmt(norm)}" for n, norm in all_norms]
+        msg = f"{kind} statistics"
+        msg += "\n  " + "\n  ".join(lines)
         msg += "\n  ------------------------------------------"
         msg += f"\n  Average: {stats.avg}"
+        msg += f"\n  Std    : {stats.std}"
         msg += f"\n  Min    : {stats.min}"
         msg += f"\n  Max    : {stats.max}"
         logger.info(msg)
