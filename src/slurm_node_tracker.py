@@ -686,6 +686,40 @@ def once_lock(lock_fname):
                 print(f"Warning: Could not delete lock file {lock_fname}: {e}")
 
 
+def _is_job_requeueable(job_id: str) -> Optional[bool]:
+    """
+    Check whether a SLURM job is requeueable.
+
+    Queries ``scontrol show job`` for the ``Requeue`` field.
+    ``Requeue=1`` means requeueable (``sbatch --requeue``),
+    ``Requeue=0`` means not (``sbatch --no-requeue`` or cluster default).
+
+    Parameters
+    ----------
+    job_id : str
+        SLURM job ID to query.
+
+    Returns
+    -------
+    bool or None
+        True if requeueable, False if not, None if unable to determine.
+    """
+    try:
+        result = subprocess.run(
+            ["scontrol", "show", "job", str(job_id)],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        if result.returncode == 0:
+            match = re.search(r"Requeue=([01])", result.stdout)
+            if match:
+                return match.group(1) == "1"
+    except Exception:
+        pass
+    return None
+
+
 def _resolve_email_address(job_id: str) -> Optional[str]:
     """
     Resolve the email address for error notifications.
@@ -842,27 +876,39 @@ def slurm_error_handler(logger=None, node_tracker=None):
                     stats = node_tracker.get_statistics()
                     logger.info(f"Updated failure statistics: {stats}")
 
-                    logger.info(f"Requeuing job {SLURM_JOB_ID}...")
-                    exclude_param = node_tracker.get_exclude_param()
-                    if exclude_param:
-                        subprocess.run(
-                            [
-                                "scontrol",
-                                "update",
-                                f"jobid={SLURM_JOB_ID}",
-                                f"ExcNodeList={exclude_param}",
-                            ]
+                    # Check if the job is requeueable
+                    requeueable = _is_job_requeueable(SLURM_JOB_ID)
+
+                    if requeueable is False:
+                        logger.warning(
+                            f"Job {SLURM_JOB_ID} is not requeueable (Requeue=0)."
+                            " Submit with 'sbatch --requeue' to enable automatic requeuing."
                         )
-                    result = subprocess.run(["scontrol", "requeue", SLURM_JOB_ID])
-                    if result.returncode != 0:
-                        logger.error(f"Failed to requeue job {SLURM_JOB_ID} (rc={result.returncode})")
-                        status = "failed (requeue failed)"
-                        requeue_status = result.stderr.strip()
-                        requeue_str = "but could not be requeued."
+                        status = "failed (not requeueable)"
+                        requeue_str = (
+                            "but could not be requeued because the job was not marked as requeueable.\n"
+                            "To enable automatic requeuing on node failures, resubmit with: sbatch --requeue"
+                        )
                     else:
-                        status = "failed and requeued"
-                        requeue_status = "requeue successful"
-                        requeue_str = "and was successfully requeued."
+                        logger.info(f"Requeuing job {SLURM_JOB_ID}...")
+                        exclude_param = node_tracker.get_exclude_param()
+                        if exclude_param:
+                            subprocess.run(
+                                [
+                                    "scontrol",
+                                    "update",
+                                    f"jobid={SLURM_JOB_ID}",
+                                    f"ExcNodeList={exclude_param}",
+                                ]
+                            )
+                        result = subprocess.run(["scontrol", "requeue", SLURM_JOB_ID], capture_output=True, text=True)
+                        if result.returncode != 0:
+                            logger.error(f"Failed to requeue job {SLURM_JOB_ID} (rc={result.returncode})")
+                            status = "failed (requeue failed)"
+                            requeue_str = f"but could not be requeued.\nRequeue error: {result.stderr.strip()}"
+                        else:
+                            status = "failed and requeued"
+                            requeue_str = "and was successfully requeued."
 
                     # Send email notification
                     email_addr = _resolve_email_address(SLURM_JOB_ID)
@@ -877,7 +923,6 @@ def slurm_error_handler(logger=None, node_tracker=None):
                             f"Error message: {e}\n"
                             f"\n"
                             f"The job failed on {node} {requeue_str}\n"
-                            f"Requeue status: {requeue_status}\n"
                             f"\n"
                             f"Excluded nodes: {stats.get('excluded_nodes', [])}\n"
                             f"Statistics: {stats}\n",
