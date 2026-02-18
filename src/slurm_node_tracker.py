@@ -49,18 +49,29 @@ class NodeFailureTracker:
         """
         Initialize the node failure tracker.
 
-        Args:
-            state_file: Path to TSV file for persisting failure data
-            history_window_days: Historical window for tracking total failures (for backoff)
-            max_exclude_nodes: Maximum number of nodes to exclude at once
-            min_failure_count: Minimum failures needed before excluding a node
-            backoff_base_hours: Base exclusion duration for first failure
-            backoff_multiplier: Multiplier for exponential backoff (e.g., 2.0 = double each time)
-            backoff_max_hours: Maximum exclusion duration (cap for exponential growth)
-            clear_failures_on_success: Whether to clear failures for successful nodes
-            exclude_mode: Either "time_window" (fixed time period) or "since_success"
-                (since last success within max period)
-            auto_cleanup: Whether to auto-purge old entries on record_failure()
+        Parameters
+        ----------
+        state_file : Path
+            Path to TSV file for persisting failure data.
+        history_window_days : float
+            Historical window for tracking total failures (for backoff).
+        max_exclude_nodes : int
+            Maximum number of nodes to exclude at once.
+        min_failure_count : int
+            Minimum failures needed before excluding a node.
+        backoff_base_hours : float
+            Base exclusion duration for first failure.
+        backoff_multiplier : float
+            Multiplier for exponential backoff (e.g., 2.0 = double each time).
+        backoff_max_hours : float
+            Maximum exclusion duration (cap for exponential growth).
+        clear_failures_on_success : bool
+            Whether to clear failures for successful nodes.
+        exclude_mode : str
+            Either "time_window" (fixed time period) or "since_success"
+            (since last success within max period).
+        auto_cleanup : bool
+            Whether to auto-purge old entries on record_failure().
         """
         self.state_file = Path(state_file)
         self.history_window_days = history_window_days
@@ -90,11 +101,15 @@ class NodeFailureTracker:
         - 5 failures: 192 hours (8 days)
         - 6+ failures: 336 hours (2 weeks, capped)
 
-        Args:
-            failure_count: Number of failures in history window
+        Parameters
+        ----------
+        failure_count : int
+            Number of failures in history window.
 
-        Returns:
-            Exclusion duration in hours
+        Returns
+        -------
+        float
+            Exclusion duration in hours.
         """
         if failure_count < 1:
             return 0.0
@@ -106,8 +121,10 @@ class NodeFailureTracker:
         """
         Get list of nodes currently allocated to this job.
 
-        Returns:
-            List of node names (e.g., ['kn084', 'kn101'])
+        Returns
+        -------
+        list of str
+            Node names (e.g., ``['kn084', 'kn101']``).
         """
         nodes = []
 
@@ -144,11 +161,15 @@ class NodeFailureTracker:
         - "kn084,kn101" -> ["kn084", "kn101"]
         - "kn[084-086],gn[001-003]" -> ["kn084", "kn085", "kn086", "gn001", "gn002", "gn003"]
 
-        Args:
-            nodelist: SLURM nodelist string
+        Parameters
+        ----------
+        nodelist : str
+            SLURM nodelist string.
 
-        Returns:
-            List of individual node names
+        Returns
+        -------
+        list of str
+            Individual node names.
         """
         if not nodelist:
             return []
@@ -194,10 +215,14 @@ class NodeFailureTracker:
         """
         Record a failure for the given nodes (or current nodes if none specified).
 
-        Args:
-            nodes: List of node names that failed. If None, uses current job nodes.
-            job_id: SLURM job ID. If None, auto-detects from SLURM_JOB_ID env var.
-            error_type: Type of error (e.g., "RuntimeError"). If None, defaults to "unknown".
+        Parameters
+        ----------
+        nodes : list of str, optional
+            Node names that failed. If None, uses current job nodes.
+        job_id : str, optional
+            SLURM job ID. If None, auto-detects from SLURM_JOB_ID env var.
+        error_type : str, optional
+            Type of error (e.g., "RuntimeError"). If None, defaults to "unknown".
         """
         if nodes is None:
             nodes = self.get_current_nodes()
@@ -248,11 +273,15 @@ class NodeFailureTracker:
         """
         Get the cutoff time for counting failures for a node.
 
-        Args:
-            current_time: Current time
+        Parameters
+        ----------
+        current_time : datetime
+            Current time.
 
-        Returns:
-            datetime of the cutoff point
+        Returns
+        -------
+        datetime
+            The cutoff point.
         """
         return current_time - timedelta(days=self.history_window_days)
 
@@ -264,8 +293,10 @@ class NodeFailureTracker:
         - More failures = longer exclusion period
         - Recent failures within the exponentially-calculated period trigger exclusion
 
-        Returns:
-            List of node names to exclude
+        Returns
+        -------
+        list of str
+            Node names to exclude.
         """
         rows = self._load_rows()
         current_time = datetime.now()
@@ -325,8 +356,10 @@ class NodeFailureTracker:
         """
         Get comma-separated exclude parameter for SLURM.
 
-        Returns:
-            Comma-separated node list for --exclude parameter, or None if no exclusions
+        Returns
+        -------
+        str or None
+            Comma-separated node list for --exclude parameter, or None if no exclusions.
         """
         excluded = self.get_excluded_nodes()
         if excluded:
@@ -337,8 +370,10 @@ class NodeFailureTracker:
         """
         Get statistics about tracked nodes.
 
-        Returns:
-            Dictionary with statistics
+        Returns
+        -------
+        dict
+            Statistics including total nodes tracked, backoff details, and excluded nodes.
         """
         rows = self._load_rows()
         current_time = datetime.now()
@@ -409,8 +444,10 @@ class NodeFailureTracker:
         """
         Load failure data from TSV state file.
 
-        Returns:
-            List of row dicts with keys from _TSV_COLUMNS.
+        Returns
+        -------
+        list of dict
+            Row dicts with keys from ``_TSV_COLUMNS``.
         """
         if not self.state_file.exists():
             return []
@@ -436,8 +473,10 @@ class NodeFailureTracker:
         """
         Atomically rewrite the TSV state file with the given rows.
 
-        Args:
-            rows: List of row dicts to write.
+        Parameters
+        ----------
+        rows : list of dict
+            Row dicts to write.
         """
         self.state_file.parent.mkdir(parents=True, exist_ok=True)
 
@@ -467,10 +506,12 @@ class NodeFailureTracker:
         Append rows to the TSV state file. If the file doesn't exist, write header first.
 
         There is a TOCTOU race on the existence check, but worst case is a duplicate
-        header line which _load_rows() silently skips.
+        header line which ``_load_rows()`` silently skips.
 
-        Args:
-            rows: List of row dicts to append.
+        Parameters
+        ----------
+        rows : list of dict
+            Row dicts to append.
         """
         self.state_file.parent.mkdir(parents=True, exist_ok=True)
 
@@ -488,12 +529,17 @@ class NodeFailureTracker:
         """
         Filter out rows older than history_window_days.
 
-        Args:
-            rows: List of row dicts.
-            current_time: Current time. If None, uses datetime.now().
+        Parameters
+        ----------
+        rows : list of dict
+            Row dicts.
+        current_time : datetime, optional
+            Current time. If None, uses ``datetime.now()``.
 
-        Returns:
-            Filtered list of rows.
+        Returns
+        -------
+        list of dict
+            Filtered rows.
         """
         if current_time is None:
             current_time = datetime.now()
@@ -515,11 +561,15 @@ class NodeFailureTracker:
 
         Only rows with status "failure" (or missing status) are included.
 
-        Args:
-            rows: List of row dicts from _load_rows().
+        Parameters
+        ----------
+        rows : list of dict
+            Row dicts from ``_load_rows()``.
 
-        Returns:
-            Dict mapping node name to list of (datetime, job_id, error_type) tuples.
+        Returns
+        -------
+        dict of {str: list of tuple}
+            Maps node name to list of ``(datetime, job_id, error_type)`` tuples.
         """
         grouped = collections.defaultdict(list)
         for row in rows:
@@ -544,11 +594,15 @@ def is_recoverable_error(exception: Exception) -> bool:
     Walks the exception chain (``__cause__`` / ``__context__``) so that
     wrapped errors are detected too.
 
-    Args:
-        exception: The exception to check
+    Parameters
+    ----------
+    exception : Exception
+        The exception to check.
 
-    Returns:
-        True if the error is recoverable, False otherwise
+    Returns
+    -------
+    bool
+        True if the error is recoverable, False otherwise.
     """
     # Recoverable error patterns (must be specified in lowercase for case-insensitive matching)
     recoverable_patterns = [
@@ -638,11 +692,15 @@ def _resolve_email_address(job_id: str) -> Optional[str]:
 
     Tries SLURM job config first (MailUser field), then SLURM_ERROR_EMAIL env var.
 
-    Args:
-        job_id: SLURM job ID to query.
+    Parameters
+    ----------
+    job_id : str
+        SLURM job ID to query.
 
-    Returns:
-        Email address string, or None if no address found.
+    Returns
+    -------
+    str or None
+        Email address, or None if no address found.
     """
     # Method 1: Query SLURM job config
     try:
@@ -675,13 +733,20 @@ def _send_error_email(to_address: str, subject: str, body: str, logger_instance=
 
     Tries ``mail`` command first, falls back to ``sendmail``.
 
-    Args:
-        to_address: Recipient email address.
-        subject: Email subject line.
-        body: Email body text.
-        logger_instance: Optional logger for warnings.
+    Parameters
+    ----------
+    to_address : str
+        Recipient email address.
+    subject : str
+        Email subject line.
+    body : str
+        Email body text.
+    logger_instance : logging.Logger, optional
+        Logger for warnings.
 
-    Returns:
+    Returns
+    -------
+    bool
         True if email was sent successfully, False otherwise.
     """
     _log = logger_instance or logging.getLogger(__name__)
