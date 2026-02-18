@@ -48,7 +48,13 @@ from src.masks.random import MaskCollator as RandomMaskCollator
 from src.masks.utils import apply_masks
 from src.transforms import make_galileo_transforms, make_transforms
 from src.utils.distributed import AllReduce, init_distributed
-from src.utils.logging import AverageMeter, CSVLogger, grad_logger, weight_logger
+from src.utils.logging import (
+    AverageMeter,
+    CSVLogger,
+    compute_activation_stats,
+    grad_logger,
+    weight_logger,
+)
 from src.utils.loss_functions import MSELossNoForward
 from src.utils.optim import adaptive_clip_grad, autoclip_grad
 from src.utils.schedulers import update_ema_decoupled
@@ -1261,6 +1267,25 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
                     with torch.no_grad():
                         log_dict["Pretraining/stepwise/target/min"] = targets.min()
                         log_dict["Pretraining/stepwise/target/max"] = targets.max()
+                        # Activation sparsity statistics on standardized targets
+                        _target_stats = compute_activation_stats(targets)
+                        for _sn, _sv in _target_stats.items():
+                            log_dict[f"Pretraining/stepwise/target/{_sn}"] = _sv
+                        # Per-block stats on standardized targets (split combined dim)
+                        if num_target_groups == 1 and target_combine_method != "average":
+                            _embed_dim = target_encoder.embed_dim
+                            _block_names = target_names[0]
+                            _chunks = targets.split(_embed_dim, dim=-1)
+                            for _bn, _chunk in zip(_block_names, _chunks):
+                                _bstats = compute_activation_stats(_chunk)
+                                for _sn, _sv in _bstats.items():
+                                    log_dict[f"Pretraining/stepwise/target/{_sn}/{_bn}"] = _sv
+                        # Per-block stats on raw teacher activations (before standardization)
+                        for _bn in u_target_names:
+                            if _bn in hs and hs[_bn].numel() > 0:
+                                _raw_stats = compute_activation_stats(hs[_bn])
+                                for _sn, _sv in _raw_stats.items():
+                                    log_dict[f"Pretraining/stepwise/activation/{_sn}/{_bn}"] = _sv
                     if error_bounds is not None:
                         log_dict["Pretraining/stepwise/error/min"] = error_bounds[0]
                         log_dict["Pretraining/stepwise/error/max"] = error_bounds[1]

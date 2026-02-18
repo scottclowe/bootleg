@@ -154,3 +154,52 @@ def weight_logger(named_params, measure_grad=False, verbose=False):
 
 
 grad_logger = functools.partial(weight_logger, measure_grad=True)
+
+
+@torch.no_grad()
+def compute_activation_stats(x):
+    """Compute sparsity/kurtosis statistics for activation vectors.
+
+    Measures how "one-hot-like" the feature vectors are. After LayerNorm,
+    one-hot-like vectors have high kurtosis and large max absolute values.
+
+    Parameters
+    ----------
+    x : torch.Tensor
+        Tensor with feature dimension last (..., D).
+
+    Returns
+    -------
+    dict
+        kurtosis : float
+            Excess kurtosis per vector, averaged across all vectors.
+            For LN'd vectors (mean=0, var=1): kurtosis = mean(x^4) - 3.
+            Gaussian=0, one-hot of dim D = D-3.
+        mean_max_abs : float
+            Mean of per-vector max absolute value.
+            Gaussian(0,1) of dim D: expected ~sqrt(2 ln D).
+            One-hot of dim D after LN: sqrt(D).
+        top1_frac : float
+            Top-1 concentration: mean fraction of squared L2 norm in the
+            single largest-magnitude element.
+            Uniform: 1/D.  One-hot: ~1.0.
+    """
+    x_flat = x.reshape(-1, x.shape[-1])
+    x_sq = x_flat * x_flat
+
+    # Excess kurtosis per vector, averaged across all vectors.
+    kurtosis = x_sq.square().mean(dim=-1).mean() - 3.0
+
+    # Mean of per-vector max absolute value.
+    mean_max_abs = x_flat.abs().max(dim=-1).values.mean()
+
+    # Top-1 concentration: mean fraction of squared L2 norm in the
+    # single largest-magnitude element.
+    l2_sq = x_sq.sum(dim=-1).clamp(min=1e-8)
+    top1_frac = (x_sq.max(dim=-1).values / l2_sq).mean()
+
+    return {
+        "kurtosis": float(kurtosis),
+        "mean_max_abs": float(mean_max_abs),
+        "top1_frac": float(top1_frac),
+    }
