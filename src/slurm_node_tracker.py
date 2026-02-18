@@ -51,26 +51,26 @@ class NodeFailureTracker:
 
         Parameters
         ----------
-        state_file : Path
+        state_file : Path, default="~/.slurm_node_failures.tsv"
             Path to TSV file for persisting failure data.
-        history_window_days : float
+        history_window_days : float, default=30.0
             Historical window for tracking total failures (for backoff).
-        max_exclude_nodes : int
+        max_exclude_nodes : int, default=32
             Maximum number of nodes to exclude at once.
-        min_failure_count : int
+        min_failure_count : int, default=1
             Minimum failures needed before excluding a node.
-        backoff_base_hours : float
+        backoff_base_hours : float, default=12.0
             Base exclusion duration for first failure.
-        backoff_multiplier : float
+        backoff_multiplier : float, default=2.0
             Multiplier for exponential backoff (e.g., 2.0 = double each time).
-        backoff_max_hours : float
+        backoff_max_hours : float, default=336.0
             Maximum exclusion duration (cap for exponential growth).
-        clear_failures_on_success : bool
+        clear_failures_on_success : bool, default=False
             Whether to clear failures for successful nodes.
-        exclude_mode : str
+        exclude_mode : str, default="since_success"
             Either "time_window" (fixed time period) or "since_success"
             (since last success within max period).
-        auto_cleanup : bool
+        auto_cleanup : bool, default=True
             Whether to auto-purge old entries on record_failure().
         """
         self.state_file = Path(state_file)
@@ -211,17 +211,17 @@ class NodeFailureTracker:
 
         return nodes
 
-    def record_failure(self, nodes: Optional[List[str]] = None, job_id=None, error_type=None) -> None:
+    def record_failure(self, nodes: Optional[List[str]] = None, job_id=None, error_type="unknown") -> None:
         """
         Record a failure for the given nodes (or current nodes if none specified).
 
         Parameters
         ----------
         nodes : list of str, optional
-            Node names that failed. If None, uses current job nodes.
+            Node names that failed. Default: uses current job nodes.
         job_id : str, optional
-            SLURM job ID. If None, auto-detects from SLURM_JOB_ID env var.
-        error_type : str, optional
+            SLURM job ID. Default: auto-detects from SLURM_JOB_ID env var.
+        error_type : str, default="unknown"
             Type of error (e.g., "RuntimeError"). If None, defaults to "unknown".
         """
         if nodes is None:
@@ -776,7 +776,7 @@ def _send_error_email(to_address: str, subject: str, body: str, logger_instance=
     body : str
         Email body text.
     logger_instance : logging.Logger, optional
-        Logger for warnings.
+        Logger for warnings. If None, uses the module logger.
 
     Returns
     -------
