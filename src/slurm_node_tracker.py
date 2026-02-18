@@ -608,19 +608,21 @@ def slurm_error_handler(logger=None, node_tracker=None):
 
     except Exception as e:
         error_type = type(e).__name__
-        if logger:
-            logger.setLevel(logging.DEBUG)
+        logger.setLevel(logging.DEBUG)
 
-        SLURM_JOB_ID = os.environ["SLURM_JOB_ID"]
-        node = os.environ["SLURMD_NODENAME"]
+        SLURM_JOB_ID = os.environ.get("SLURM_JOB_ID", "unknown")
+        node = os.environ.get("SLURMD_NODENAME", "unknown")
+
+        if SLURM_JOB_ID == "unknown" or node == "unknown":
+            logger.warning(
+                f"SLURM env vars missing (SLURM_JOB_ID={SLURM_JOB_ID}, SLURMD_NODENAME={node});"
+                " skipping requeue/scancel"
+            )
+            raise
 
         if is_recoverable_error(e):
-            if logger:
-                logger.error(f"Recoverable error detected for job={SLURM_JOB_ID} node={node} error={error_type}")
-                logger.error(f"({error_type}): {e}")
-            else:
-                print(f"Recoverable error detected for job={SLURM_JOB_ID} node={node} error={error_type}")
-                print(f"({error_type}): {e}")
+            logger.error(f"Recoverable error detected for job={SLURM_JOB_ID} node={node} error={error_type}")
+            logger.error(f"({error_type}): {e}")
 
             local_rank = int(os.environ["SLURM_LOCALID"])
             world_size = int(os.environ["SLURM_NTASKS"])
@@ -634,54 +636,38 @@ def slurm_error_handler(logger=None, node_tracker=None):
 
             with once_lock(lock_fname) as created_lock:
                 if not created_lock:
-                    if logger:
-                        logger.info(f"Another worker is reporting the failure on {node}")
-                    else:
-                        print(f"Another worker is reporting the failure on {node}")
+                    logger.info(f"Another worker is reporting the failure on {node}")
                 else:
-                    if logger:
-                        logger.info(f"Recording failure on node {node}")
-                    else:
-                        print(f"Recording failure on node {node}")
+                    logger.info(f"Recording failure on node {node}")
                     node_tracker.record_failure([node])
                     stats = node_tracker.get_statistics()
-                    if logger:
-                        logger.info(f"Updated failure statistics: {stats}")
-                    else:
-                        print(f"Updated failure statistics: {stats}")
+                    logger.info(f"Updated failure statistics: {stats}")
 
-                    if logger:
-                        logger.info(f"Requeuing job {SLURM_JOB_ID}...")
-                    else:
-                        print(f"Requeuing job {SLURM_JOB_ID}...")
-                    subprocess.run(
-                        [
-                            "scontrol",
-                            "update",
-                            f"jobid={SLURM_JOB_ID}",
-                            f"ExcNodeList={node_tracker.get_exclude_param()}",
-                        ]
-                    )
-                    subprocess.run(["scontrol", "requeue", SLURM_JOB_ID], check=True)
+                    logger.info(f"Requeuing job {SLURM_JOB_ID}...")
+                    exclude_param = node_tracker.get_exclude_param()
+                    if exclude_param:
+                        subprocess.run(
+                            [
+                                "scontrol",
+                                "update",
+                                f"jobid={SLURM_JOB_ID}",
+                                f"ExcNodeList={exclude_param}",
+                            ]
+                        )
+                    result = subprocess.run(["scontrol", "requeue", SLURM_JOB_ID])
+                    if result.returncode != 0:
+                        logger.error(f"Failed to requeue job {SLURM_JOB_ID} (rc={result.returncode})")
                     # Wait before deleting the lock file, to block other workers on the node from reporting the error
                     time.sleep(t_sleep_max - t_sleep + 5)
 
-            if logger:
-                logger.info("Waiting for job to be requeued.")
-            else:
-                print("Waiting for job to be requeued.")
+            logger.info("Waiting for job to be requeued.")
             time.sleep(300)
             raise
 
         else:
-            if logger:
-                logger.error(f"Unrecoverable error detected for job={SLURM_JOB_ID} node={node} error={error_type}")
-                logger.error(f"({error_type}): {e}")
-                logger.info("Job will not be requeued")
-            else:
-                print(f"Unrecoverable error detected for job={SLURM_JOB_ID} node={node} error={error_type}")
-                print(f"({error_type}): {e}")
-                print("Job will not be requeued")
+            logger.error(f"Unrecoverable error detected for job={SLURM_JOB_ID} node={node} error={error_type}")
+            logger.error(f"({error_type}): {e}")
+            logger.info("Job will not be requeued")
             subprocess.run(["scancel", SLURM_JOB_ID], check=True)
             raise
 
