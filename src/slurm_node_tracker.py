@@ -632,6 +632,99 @@ def once_lock(lock_fname):
                 print(f"Warning: Could not delete lock file {lock_fname}: {e}")
 
 
+def _resolve_email_address(job_id: str) -> Optional[str]:
+    """
+    Resolve the email address for error notifications.
+
+    Tries SLURM job config first (MailUser field), then SLURM_ERROR_EMAIL env var.
+
+    Args:
+        job_id: SLURM job ID to query.
+
+    Returns:
+        Email address string, or None if no address found.
+    """
+    # Method 1: Query SLURM job config
+    try:
+        result = subprocess.run(
+            ["scontrol", "show", "job", str(job_id)],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        if result.returncode == 0:
+            match = re.search(r"MailUser=(\S+)", result.stdout)
+            if match:
+                addr = match.group(1)
+                if addr != "(null)" and "@" in addr:
+                    return addr
+    except Exception:
+        pass
+
+    # Method 2: Environment variable fallback
+    addr = os.environ.get("SLURM_ERROR_EMAIL", "")
+    if addr and "@" in addr:
+        return addr
+
+    return None
+
+
+def _send_error_email(to_address: str, subject: str, body: str, logger_instance=None) -> bool:
+    """
+    Send an error notification email.
+
+    Tries ``mail`` command first, falls back to ``sendmail``.
+
+    Args:
+        to_address: Recipient email address.
+        subject: Email subject line.
+        body: Email body text.
+        logger_instance: Optional logger for warnings.
+
+    Returns:
+        True if email was sent successfully, False otherwise.
+    """
+    _log = logger_instance or logging.getLogger(__name__)
+
+    # Method 1: mail command
+    try:
+        result = subprocess.run(
+            ["mail", "-s", subject, to_address],
+            input=body,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        if result.returncode == 0:
+            _log.info(f"Error notification email sent to {to_address}")
+            return True
+    except FileNotFoundError:
+        pass
+    except Exception as exc:
+        _log.warning(f"mail command failed: {exc}")
+
+    # Method 2: sendmail fallback
+    try:
+        full_message = f"To: {to_address}\nSubject: {subject}\n\n{body}"
+        result = subprocess.run(
+            ["sendmail", to_address],
+            input=full_message,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        if result.returncode == 0:
+            _log.info(f"Error notification email sent via sendmail to {to_address}")
+            return True
+    except FileNotFoundError:
+        pass
+    except Exception as exc:
+        _log.warning(f"sendmail command failed: {exc}")
+
+    _log.warning(f"Could not send error notification email to {to_address} (no mail command available)")
+    return False
+
+
 @contextmanager
 def slurm_error_handler(logger=None, node_tracker=None):
     """Context manager for handling SLURM job errors with automatic requeue on hardware errors."""
@@ -652,6 +745,7 @@ def slurm_error_handler(logger=None, node_tracker=None):
 
         SLURM_JOB_ID = os.environ.get("SLURM_JOB_ID", "unknown")
         node = os.environ.get("SLURMD_NODENAME", "unknown")
+        cluster = os.environ.get("SLURM_CLUSTER_NAME", "unknown")
 
         if SLURM_JOB_ID == "unknown" or node == "unknown":
             logger.warning(
@@ -697,6 +791,34 @@ def slurm_error_handler(logger=None, node_tracker=None):
                     result = subprocess.run(["scontrol", "requeue", SLURM_JOB_ID])
                     if result.returncode != 0:
                         logger.error(f"Failed to requeue job {SLURM_JOB_ID} (rc={result.returncode})")
+                        status = "failed (requeue failed)"
+                        requeue_status = result.stderr.strip()
+                        requeue_str = "but could not be requeued."
+                    else:
+                        status = "failed and requeued"
+                        requeue_status = "requeue successful"
+                        requeue_str = "and was successfully requeued."
+
+                    # Send email notification
+                    email_addr = _resolve_email_address(SLURM_JOB_ID)
+                    if email_addr:
+                        _send_error_email(
+                            email_addr,
+                            f"[{cluster}] Job {SLURM_JOB_ID} {status}: {error_type} on {node}",
+                            f"Cluster: {cluster}\n"
+                            f"Job ID: {SLURM_JOB_ID}\n"
+                            f"Node: {node}\n"
+                            f"Error type: {error_type}\n"
+                            f"Error message: {e}\n"
+                            f"\n"
+                            f"The job failed on {node} {requeue_str}\n"
+                            f"Requeue status: {requeue_status}\n"
+                            f"\n"
+                            f"Excluded nodes: {stats.get('excluded_nodes', [])}\n"
+                            f"Statistics: {stats}\n",
+                            logger_instance=logger,
+                        )
+
                     # Wait before deleting the lock file, to block other workers on the node from reporting the error
                     time.sleep(t_sleep_max - t_sleep + 5)
 
@@ -708,6 +830,23 @@ def slurm_error_handler(logger=None, node_tracker=None):
             logger.error(f"Unrecoverable error detected for job={SLURM_JOB_ID} node={node} error={error_type}")
             logger.error(f"({error_type}): {e}")
             logger.info("Job will not be requeued")
+
+            # Send email notification before cancelling
+            email_addr = _resolve_email_address(SLURM_JOB_ID)
+            if email_addr:
+                _send_error_email(
+                    email_addr,
+                    f"[{cluster}] Job {SLURM_JOB_ID} KILLED: {error_type} on {node}",
+                    f"Cluster: {cluster}\n"
+                    f"Job ID: {SLURM_JOB_ID}\n"
+                    f"Node: {node}\n"
+                    f"Error type: {error_type}\n"
+                    f"Error message: {e}\n"
+                    f"\n"
+                    f"This error type appears to be unrecoverable and requires manual investigation.\n",
+                    logger_instance=logger,
+                )
+
             subprocess.run(["scancel", SLURM_JOB_ID], check=True)
             raise
 
