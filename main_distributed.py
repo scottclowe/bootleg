@@ -149,9 +149,9 @@ def launch():
     node_tracker = NodeFailureTracker()
     exclude_param = node_tracker.get_exclude_param()
     logger.info(f"Excluding nodes from previous failures: {exclude_param}")
-    if args.exclude:
+    if args.exclude and exclude_param:
         args.exclude = f"{args.exclude},{exclude_param}"
-    else:
+    elif exclude_param:
         args.exclude = exclude_param
 
     executor = submitit.AutoExecutor(

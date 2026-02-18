@@ -134,6 +134,7 @@ class Trainer:
         fb_trainer = Trainer(
             self.args_eval,
             True,
+            cpus_per_task=self.cpus_per_task,
             timeout=self.timeout,
             pretrained_checkpoint=self.pretrained_checkpoint,
             third_party_checkpoint=self.third_party_checkpoint,
@@ -199,9 +200,9 @@ def launch_evals():
     node_tracker = NodeFailureTracker()
     exclude_param = node_tracker.get_exclude_param()
     logger.info(f"Excluding nodes from previous failures: {exclude_param}")
-    if args.exclude:
+    if args.exclude and exclude_param:
         args.exclude = f"{args.exclude},{exclude_param}"
-    else:
+    elif exclude_param:
         args.exclude = exclude_param
 
     # ---------------------------------------------------------------------- #
