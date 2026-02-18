@@ -135,6 +135,8 @@ class NodeFailureTracker:
         - "kn[084,101]" -> ["kn084", "kn101"]
         - "kn[084-086]" -> ["kn084", "kn085", "kn086"]
         - "kn[084-086,101]" -> ["kn084", "kn085", "kn086", "kn101"]
+        - "kn084,kn101" -> ["kn084", "kn101"]
+        - "kn[084-086],gn[001-003]" -> ["kn084", "kn085", "kn086", "gn001", "gn002", "gn003"]
 
         Args:
             nodelist: SLURM nodelist string
@@ -142,32 +144,43 @@ class NodeFailureTracker:
         Returns:
             List of individual node names
         """
-        nodes = []
-
         if not nodelist:
-            return nodes
+            return []
 
-        # Handle bracket notation
-        if "[" in nodelist:
-            match = re.match(r"(\w+)\[([^\]]+)\]", nodelist)
-            if match:
-                prefix = match.group(1)
-                node_spec = match.group(2)
+        # Split on commas that are outside brackets
+        groups = []
+        depth = 0
+        current = []
+        for ch in nodelist:
+            if ch == "[":
+                depth += 1
+            elif ch == "]":
+                depth -= 1
+            elif ch == "," and depth == 0:
+                groups.append("".join(current))
+                current = []
+                continue
+            current.append(ch)
+        groups.append("".join(current))
 
-                for part in node_spec.split(","):
-                    if "-" in part:
-                        # Range: 084-086
-                        start, end = part.split("-")
-                        # Preserve leading zeros
-                        width = len(start)
-                        for i in range(int(start), int(end) + 1):
-                            nodes.append(f"{prefix}{i:0{width}d}")
-                    else:
-                        # Single node: 084
-                        nodes.append(f"{prefix}{part}")
-        else:
-            # Single node without brackets
-            nodes.append(nodelist)
+        nodes = []
+        for group in groups:
+            if "[" in group:
+                match = re.match(r"(\w+)\[([^\]]+)\]", group)
+                if match:
+                    prefix = match.group(1)
+                    node_spec = match.group(2)
+
+                    for part in node_spec.split(","):
+                        if "-" in part:
+                            start, end = part.split("-")
+                            width = len(start)
+                            for i in range(int(start), int(end) + 1):
+                                nodes.append(f"{prefix}{i:0{width}d}")
+                        else:
+                            nodes.append(f"{prefix}{part}")
+            else:
+                nodes.append(group)
 
         return nodes
 
@@ -209,45 +222,8 @@ class NodeFailureTracker:
         self._save_data(data)
 
     def record_success(self) -> None:
-        """
-        Record a successful run for the current node(s), clearing failures if configured.
-        """
-        # Don't do anything on a  success
+        """Record a successful run. Intentionally a no-op (success tracking is disabled)."""
         return
-        current_nodes = self.get_current_nodes()
-        if not current_nodes:
-            logger.warning("No current nodes to record success for")
-            return
-
-        logger.info(f"Recording successful run for nodes: {current_nodes}")
-
-        data = self._load_data()
-
-        current_time = datetime.now()
-
-        # Record success for the current nodes
-        for node in current_nodes:
-            if node not in data["nodes"]:
-                data["nodes"][node] = {
-                    "node": node,
-                    "failures": [],
-                    "successes": [],
-                }
-
-            # Record the success timestamp
-            if "successes" not in data["nodes"][node]:
-                data["nodes"][node]["successes"] = []
-            data["nodes"][node]["successes"].append(current_time.isoformat())
-
-            # Optionally clear failures
-            if self.clear_failures_on_success:
-                data["nodes"][node]["failures"] = []
-                logger.info(f"Cleared failures for node {node}")
-            else:
-                logger.info(f"Recorded success for node {node}")
-
-        data["last_updated"] = current_time.isoformat()
-        self._save_data(data)
 
     def _get_node_failure_cutoff(self, node_data: Dict, current_time: datetime) -> datetime:
         """
