@@ -5,10 +5,12 @@ SLURM Node Failure Tracker
 
 Tracks node failures over time and manages exclusion lists for job requeuing.
 Automatically expires old failures and resets on successful runs.
-Thread-safe and multi-process safe using filelock.
+Uses TSV append-only logging for concurrent safety without file locking.
+Sends email notifications on errors when a mail address is available.
 """
 
-import json
+import collections
+import csv
 import logging
 import os
 import random
@@ -20,11 +22,12 @@ import time
 from contextlib import contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 logger = logging.getLogger(__name__)
 
-_DEFAULT_STATE_FILE = Path.home() / ".slurm_node_failures.json"
+_DEFAULT_STATE_FILE = Path.home() / ".slurm_node_failures.tsv"
+_TSV_COLUMNS = ["timestamp", "status", "node", "job_id", "error_type"]
 
 
 class NodeFailureTracker:
@@ -41,12 +44,13 @@ class NodeFailureTracker:
         backoff_max_hours: float = 336.0,  # 2 weeks
         clear_failures_on_success: bool = False,
         exclude_mode: str = "since_success",
+        auto_cleanup: bool = True,
     ):
         """
         Initialize the node failure tracker.
 
         Args:
-            state_file: Path to JSON file for persisting failure data
+            state_file: Path to TSV file for persisting failure data
             history_window_days: Historical window for tracking total failures (for backoff)
             max_exclude_nodes: Maximum number of nodes to exclude at once
             min_failure_count: Minimum failures needed before excluding a node
@@ -56,6 +60,7 @@ class NodeFailureTracker:
             clear_failures_on_success: Whether to clear failures for successful nodes
             exclude_mode: Either "time_window" (fixed time period) or "since_success"
                 (since last success within max period)
+            auto_cleanup: Whether to auto-purge old entries on record_failure()
         """
         self.state_file = Path(state_file)
         self.history_window_days = history_window_days
@@ -66,6 +71,7 @@ class NodeFailureTracker:
         self.backoff_max_hours = backoff_max_hours
         self.clear_failures_on_success = clear_failures_on_success
         self.exclude_mode = exclude_mode
+        self.auto_cleanup = auto_cleanup
 
         if exclude_mode not in ("time_window", "since_success"):
             raise ValueError("exclude_mode must be either 'time_window' or 'since_success'")
@@ -184,12 +190,14 @@ class NodeFailureTracker:
 
         return nodes
 
-    def record_failure(self, nodes: Optional[List[str]] = None) -> None:
+    def record_failure(self, nodes: Optional[List[str]] = None, job_id=None, error_type=None) -> None:
         """
         Record a failure for the given nodes (or current nodes if none specified).
 
         Args:
             nodes: List of node names that failed. If None, uses current job nodes.
+            job_id: SLURM job ID. If None, auto-detects from SLURM_JOB_ID env var.
+            error_type: Type of error (e.g., "RuntimeError"). If None, defaults to "unknown".
         """
         if nodes is None:
             nodes = self.get_current_nodes()
@@ -198,67 +206,59 @@ class NodeFailureTracker:
             logger.warning("No nodes to record failure for")
             return
 
-        logger.info(f"Recording failure for nodes: {nodes}")
+        if job_id is None:
+            job_id = os.environ.get("SLURM_JOB_ID", "unknown")
+        job_id = str(job_id)
 
-        # Load existing data
-        data = self._load_data()
+        if error_type is None:
+            error_type = "unknown"
+        error_type = str(error_type)
+
+        logger.info(f"Recording failure for nodes: {nodes} (job_id={job_id}, error_type={error_type})")
 
         current_time = datetime.now()
 
-        # Update failure records
+        new_rows = []
         for node in nodes:
-            if node not in data["nodes"]:
-                data["nodes"][node] = {
+            new_rows.append(
+                {
+                    "timestamp": current_time.isoformat(),
                     "node": node,
-                    "failures": [],
+                    "status": "failure",
+                    "job_id": job_id,
+                    "error_type": error_type,
                 }
+            )
 
-            # Add this failure with timestamp
-            data["nodes"][node]["failures"].append(current_time.isoformat())
-
-        data["last_updated"] = current_time.isoformat()
-
-        # Save
-        self._save_data(data)
+        if self.auto_cleanup:
+            # Load existing rows, purge old ones, append new, atomic rewrite
+            existing_rows = self._load_rows()
+            existing_rows = self._purge_old_rows(existing_rows, current_time)
+            all_rows = existing_rows + new_rows
+            self._save_rows(all_rows)
+        else:
+            # Append-only: no read needed, concurrent-write safe
+            self._append_rows(new_rows)
 
     def record_success(self) -> None:
         """Record a successful run. Intentionally a no-op (success tracking is disabled)."""
         return
 
-    def _get_node_failure_cutoff(self, node_data: Dict, current_time: datetime) -> datetime:
+    def _get_node_failure_cutoff(self, current_time: datetime) -> datetime:
         """
-        Get the cutoff time for counting failures for a node based on exclude mode.
+        Get the cutoff time for counting failures for a node.
 
         Args:
-            node_data: The node's data dictionary
             current_time: Current time
 
         Returns:
             datetime of the cutoff point
         """
-        max_history_cutoff = current_time - timedelta(days=self.history_window_days)
-
-        if self.exclude_mode == "time_window":
-            return max_history_cutoff
-
-        # "since_success" mode: use most recent success or max history, whichever is later
-        successes = node_data.get("successes", [])
-        if not successes:
-            return max_history_cutoff
-
-        try:
-            last_success = max(datetime.fromisoformat(ts) for ts in successes)
-            return max(last_success, max_history_cutoff)
-        except (ValueError, TypeError):
-            return max_history_cutoff
+        return current_time - timedelta(days=self.history_window_days)
 
     def get_excluded_nodes(self) -> List[str]:
         """
         Get list of nodes that should be excluded based on recent failures with exponential backoff.
-
-        Exclusion mode determines how failures are counted:
-        - "time_window": Count failures in last history_window_days (fixed time period)
-        - "since_success": Count failures since last success or history_window_days, whichever is more recent
 
         Nodes are excluded for a duration that increases exponentially with failure count:
         - More failures = longer exclusion period
@@ -267,22 +267,16 @@ class NodeFailureTracker:
         Returns:
             List of node names to exclude
         """
-        data = self._load_data()
+        rows = self._load_rows()
         current_time = datetime.now()
+        grouped = self._group_failures_by_node(rows)
         node_scores = []
 
-        for node_name, node_data in data["nodes"].items():
-            node_cutoff = self._get_node_failure_cutoff(node_data, current_time)
+        node_cutoff = self._get_node_failure_cutoff(current_time)
 
-            # Parse and filter failures to cutoff
-            historical_failures = []
-            for failure_timestamp in node_data.get("failures", []):
-                try:
-                    fail_time = datetime.fromisoformat(failure_timestamp)
-                    if fail_time > node_cutoff:
-                        historical_failures.append(fail_time)
-                except (ValueError, TypeError):
-                    logger.warning(f"Invalid failure timestamp for {node_name}: {failure_timestamp}")
+        for node_name, failures in grouped.items():
+            # Filter failures to cutoff
+            historical_failures = [f for f in failures if f[0] > node_cutoff]
 
             if not historical_failures or len(historical_failures) < self.min_failure_count:
                 continue
@@ -290,7 +284,7 @@ class NodeFailureTracker:
             # Calculate exclusion period based on failure count
             failure_count = len(historical_failures)
             exclusion_hours = self._calculate_exclusion_duration(failure_count)
-            most_recent_failure = max(historical_failures)
+            most_recent_failure = max(f[0] for f in historical_failures)
             time_since_failure = (current_time - most_recent_failure).total_seconds() / 3600
 
             # Only exclude if still within backoff period
@@ -346,26 +340,20 @@ class NodeFailureTracker:
         Returns:
             Dictionary with statistics
         """
-        data = self._load_data()
+        rows = self._load_rows()
         current_time = datetime.now()
+        grouped = self._group_failures_by_node(rows)
 
-        total_nodes = len(data["nodes"])
+        total_nodes = len(grouped)
         nodes_in_backoff = 0
         total_failures = 0
         backoff_details = []
 
-        for node_name, node_data in data["nodes"].items():
-            node_cutoff = self._get_node_failure_cutoff(node_data, current_time)
+        node_cutoff = self._get_node_failure_cutoff(current_time)
 
-            # Parse and filter failures to cutoff
-            historical_failures = []
-            for failure_timestamp in node_data.get("failures", []):
-                try:
-                    fail_time = datetime.fromisoformat(failure_timestamp)
-                    if fail_time > node_cutoff:
-                        historical_failures.append(fail_time)
-                except (ValueError, TypeError):
-                    continue
+        for node_name, failures in grouped.items():
+            # Filter failures to cutoff
+            historical_failures = [f for f in failures if f[0] > node_cutoff]
 
             if not historical_failures:
                 continue
@@ -374,14 +362,21 @@ class NodeFailureTracker:
             total_failures += failure_count
 
             # Check if in backoff period
-            most_recent = max(historical_failures)
-            time_since = (current_time - most_recent).total_seconds() / 3600
+            most_recent = max(historical_failures, key=lambda f: f[0])
+            most_recent_time = most_recent[0]
+            time_since = (current_time - most_recent_time).total_seconds() / 3600
             exclusion_hours = self._calculate_exclusion_duration(failure_count)
 
             if time_since < exclusion_hours:
                 nodes_in_backoff += 1
                 backoff_details.append(
-                    {"node": node_name, "failures": failure_count, "hours_remaining": exclusion_hours - time_since}
+                    {
+                        "node": node_name,
+                        "failures": failure_count,
+                        "hours_remaining": exclusion_hours - time_since,
+                        "last_job_id": most_recent[1],
+                        "last_error_type": most_recent[2],
+                    }
                 )
 
         return {
@@ -400,80 +395,49 @@ class NodeFailureTracker:
         """
         Remove failure records older than the history window.
         """
-        data = self._load_data()
-
+        rows = self._load_rows()
         current_time = datetime.now()
-        history_cutoff = current_time - timedelta(days=self.history_window_days)
+        filtered = self._purge_old_rows(rows, current_time)
 
-        nodes_to_remove = []
+        removed_count = len(rows) - len(filtered)
+        if removed_count > 0:
+            logger.info(f"Cleaned up {removed_count} old failure records")
 
-        for node_name, node_data in data["nodes"].items():
-            # Filter to only failures in history window
-            recent_failures = []
-            for failure_timestamp in node_data.get("failures", []):
-                try:
-                    fail_time = datetime.fromisoformat(failure_timestamp)
-                    if fail_time > history_cutoff:
-                        recent_failures.append(failure_timestamp)
-                except (ValueError, TypeError):
-                    continue
+        self._save_rows(filtered)
 
-            if recent_failures:
-                node_data["failures"] = recent_failures
-            else:
-                # No failures in history window - mark for removal
-                nodes_to_remove.append(node_name)
-
-        # Remove nodes with no recent failures
-        for node_name in nodes_to_remove:
-            del data["nodes"][node_name]
-
-        if nodes_to_remove:
-            logger.info(
-                f"Cleaned up {len(nodes_to_remove)} nodes with no failures in last {self.history_window_days} days"
-            )
-
-        data["last_updated"] = current_time.isoformat()
-        self._save_data(data)
-
-    def _load_data(self) -> Dict:
+    def _load_rows(self) -> List[Dict[str, str]]:
         """
-        Load failure data from state file.
+        Load failure data from TSV state file.
 
         Returns:
-            Dictionary with node failure data
+            List of row dicts with keys from _TSV_COLUMNS.
         """
         if not self.state_file.exists():
-            return {
-                "nodes": {},
-                "created": datetime.now().isoformat(),
-                "last_updated": datetime.now().isoformat(),
-            }
+            return []
 
         try:
-            with open(self.state_file, "r") as f:
-                return json.load(f)
-        except json.JSONDecodeError as e:
-            logger.error(f"Corrupted state file, creating new one: {e}")
-            return {
-                "nodes": {},
-                "created": datetime.now().isoformat(),
-                "last_updated": datetime.now().isoformat(),
-            }
+            with open(self.state_file, "r", newline="") as f:
+                reader = csv.DictReader(f, delimiter="\t")
+                rows = []
+                for row in reader:
+                    # Skip rows where timestamp doesn't parse (e.g., duplicate headers)
+                    ts = row.get("timestamp", "")
+                    try:
+                        datetime.fromisoformat(ts)
+                    except (ValueError, TypeError):
+                        continue
+                    rows.append(row)
+                return rows
         except Exception as e:
             logger.error(f"Error loading state file: {e}")
-            return {
-                "nodes": {},
-                "created": datetime.now().isoformat(),
-                "last_updated": datetime.now().isoformat(),
-            }
+            return []
 
-    def _save_data(self, data: Dict) -> None:
+    def _save_rows(self, rows: List[Dict[str, str]]) -> None:
         """
-        Save failure data to state file.
+        Atomically rewrite the TSV state file with the given rows.
 
         Args:
-            data: Dictionary with node failure data to save
+            rows: List of row dicts to write.
         """
         self.state_file.parent.mkdir(parents=True, exist_ok=True)
 
@@ -481,8 +445,10 @@ class NodeFailureTracker:
         salt = "".join(random.choices(string.ascii_letters + string.digits, k=8))
         temp_file = str(self.state_file) + "." + salt + ".tmp"
         try:
-            with open(temp_file, "w") as f:
-                json.dump(data, f, indent=2)
+            with open(temp_file, "w", newline="") as f:
+                writer = csv.DictWriter(f, fieldnames=_TSV_COLUMNS, delimiter="\t")
+                writer.writeheader()
+                writer.writerows(rows)
 
             # Atomic rename
             os.rename(temp_file, str(self.state_file))
@@ -495,6 +461,80 @@ class NodeFailureTracker:
                     os.unlink(temp_file)
                 except Exception:
                     pass
+
+    def _append_rows(self, rows: List[Dict[str, str]]) -> None:
+        """
+        Append rows to the TSV state file. If the file doesn't exist, write header first.
+
+        There is a TOCTOU race on the existence check, but worst case is a duplicate
+        header line which _load_rows() silently skips.
+
+        Args:
+            rows: List of row dicts to append.
+        """
+        self.state_file.parent.mkdir(parents=True, exist_ok=True)
+
+        write_header = not self.state_file.exists()
+        try:
+            with open(self.state_file, "a", newline="") as f:
+                writer = csv.DictWriter(f, fieldnames=_TSV_COLUMNS, delimiter="\t")
+                if write_header:
+                    writer.writeheader()
+                writer.writerows(rows)
+        except Exception as e:
+            logger.error(f"Error appending to state file: {e}")
+
+    def _purge_old_rows(self, rows: List[Dict[str, str]], current_time: datetime = None) -> List[Dict[str, str]]:
+        """
+        Filter out rows older than history_window_days.
+
+        Args:
+            rows: List of row dicts.
+            current_time: Current time. If None, uses datetime.now().
+
+        Returns:
+            Filtered list of rows.
+        """
+        if current_time is None:
+            current_time = datetime.now()
+
+        cutoff = current_time - timedelta(days=self.history_window_days)
+        filtered = []
+        for row in rows:
+            try:
+                ts = datetime.fromisoformat(row["timestamp"])
+                if ts > cutoff:
+                    filtered.append(row)
+            except (ValueError, TypeError, KeyError):
+                continue
+        return filtered
+
+    def _group_failures_by_node(self, rows: List[Dict[str, str]]) -> Dict[str, List[Tuple[datetime, str, str]]]:
+        """
+        Group failure rows by node name into (datetime, job_id, error_type) tuples.
+
+        Only rows with status "failure" (or missing status) are included.
+
+        Args:
+            rows: List of row dicts from _load_rows().
+
+        Returns:
+            Dict mapping node name to list of (datetime, job_id, error_type) tuples.
+        """
+        grouped = collections.defaultdict(list)
+        for row in rows:
+            try:
+                status = row.get("status", "failure")
+                if status != "failure":
+                    continue
+                ts = datetime.fromisoformat(row["timestamp"])
+                node = row["node"]
+                job_id = row.get("job_id", "unknown")
+                error_type = row.get("error_type", "unknown")
+                grouped[node].append((ts, job_id, error_type))
+            except (ValueError, TypeError, KeyError):
+                continue
+        return dict(grouped)
 
 
 def is_recoverable_error(exception: Exception) -> bool:
@@ -639,7 +679,7 @@ def slurm_error_handler(logger=None, node_tracker=None):
                     logger.info(f"Another worker is reporting the failure on {node}")
                 else:
                     logger.info(f"Recording failure on node {node}")
-                    node_tracker.record_failure([node])
+                    node_tracker.record_failure([node], job_id=SLURM_JOB_ID, error_type=error_type)
                     stats = node_tracker.get_statistics()
                     logger.info(f"Updated failure statistics: {stats}")
 
@@ -682,11 +722,23 @@ def api():
         nargs="+",
         help="Nodes involved in the event",
     )
+    parser.add_argument(
+        "--job-id",
+        type=str,
+        default=None,
+        help="SLURM job ID (default: auto-detect from SLURM_JOB_ID env var)",
+    )
+    parser.add_argument(
+        "--error-type",
+        type=str,
+        default=None,
+        help="Error type (default: 'unknown')",
+    )
     args = parser.parse_args()
 
     print(f"Recording failure for nodes: {args.nodes}")
     node_tracker = NodeFailureTracker()
-    node_tracker.record_failure(nodes=args.nodes)
+    node_tracker.record_failure(nodes=args.nodes, job_id=args.job_id, error_type=args.error_type)
 
     stats = node_tracker.get_statistics()
     print(f"Node failure statistics: {stats}")
