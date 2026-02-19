@@ -19,6 +19,7 @@ import socket
 import string
 import subprocess
 import time
+import traceback
 from contextlib import contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -893,6 +894,7 @@ def slurm_error_handler(logger=None, node_tracker=None):
 
     except Exception as e:
         error_type = type(e).__name__
+        tb_str = traceback.format_exc()
         _log.setLevel(logging.DEBUG)
 
         SLURM_JOB_ID = os.environ.get("SLURM_JOB_ID", "unknown")
@@ -983,7 +985,8 @@ def slurm_error_handler(logger=None, node_tracker=None):
                             f"The job failed on {node} {requeue_str}\n"
                             f"\n"
                             f"Excluded nodes: {stats.get('excluded_nodes', [])}\n"
-                            f"Statistics: {stats}\n",
+                            f"Statistics: {stats}\n"
+                            f"\nTraceback:\n{tb_str}",
                             logger_instance=_log,
                         )
 
@@ -1013,7 +1016,8 @@ def slurm_error_handler(logger=None, node_tracker=None):
                     f"Error type: {error_type}\n"
                     f"Error message: {e}\n"
                     f"\n"
-                    f"This error type appears to be unrecoverable and requires manual investigation.\n",
+                    f"This error type appears to be unrecoverable and requires manual investigation.\n"
+                    f"\nTraceback:\n{tb_str}",
                     logger_instance=_log,
                 )
 
