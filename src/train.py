@@ -1205,6 +1205,34 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
                         )
                     )
 
+                # Compute activation/target stats on all ranks for epoch-wise averaging
+                with torch.no_grad():
+                    _target_stats = compute_activation_stats(targets)
+                    for _sn, _sv in _target_stats.items():
+                        _key = f"target/{_sn}"
+                        if _key not in activation_stat_meters:
+                            activation_stat_meters[_key] = AverageMeter()
+                        activation_stat_meters[_key].update(_sv)
+                    if num_target_groups == 1 and target_combine_method != "average":
+                        _embed_dim = target_encoder.embed_dim
+                        _block_names = target_names[0]
+                        _chunks = targets.split(_embed_dim, dim=-1)
+                        for _bn, _chunk in zip(_block_names, _chunks):
+                            _bstats = compute_activation_stats(_chunk)
+                            for _sn, _sv in _bstats.items():
+                                _key = f"target/{_sn}/{_bn}"
+                                if _key not in activation_stat_meters:
+                                    activation_stat_meters[_key] = AverageMeter()
+                                activation_stat_meters[_key].update(_sv)
+                    for _bn in u_target_names:
+                        if _bn in hs and hs[_bn].numel() > 0:
+                            _raw_stats = compute_activation_stats(hs[_bn])
+                            for _sn, _sv in _raw_stats.items():
+                                _key = f"activation/{_sn}/{_bn}"
+                                if _key not in activation_stat_meters:
+                                    activation_stat_meters[_key] = AverageMeter()
+                                activation_stat_meters[_key].update(_sv)
+
                 if use_wandb:
                     # Epoch progress interpolates smoothly between epochs
                     epoch_progress = epoch + (itr + 1) / ipe
@@ -1272,33 +1300,6 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
                     with torch.no_grad():
                         log_dict["Pretraining/stepwise/target/min"] = targets.min()
                         log_dict["Pretraining/stepwise/target/max"] = targets.max()
-                        # Compute activation/target stats and accumulate for epoch-wise averaging
-                        _target_stats = compute_activation_stats(targets)
-                        for _sn, _sv in _target_stats.items():
-                            _key = f"target/{_sn}"
-                            if _key not in activation_stat_meters:
-                                activation_stat_meters[_key] = AverageMeter()
-                            activation_stat_meters[_key].update(_sv)
-                        if num_target_groups == 1 and target_combine_method != "average":
-                            _embed_dim = target_encoder.embed_dim
-                            _block_names = target_names[0]
-                            _chunks = targets.split(_embed_dim, dim=-1)
-                            for _bn, _chunk in zip(_block_names, _chunks):
-                                _bstats = compute_activation_stats(_chunk)
-                                for _sn, _sv in _bstats.items():
-                                    _key = f"target/{_sn}/{_bn}"
-                                    if _key not in activation_stat_meters:
-                                        activation_stat_meters[_key] = AverageMeter()
-                                    activation_stat_meters[_key].update(_sv)
-                        for _bn in u_target_names:
-                            if _bn in hs and hs[_bn].numel() > 0:
-                                _raw_stats = compute_activation_stats(hs[_bn])
-                                for _sn, _sv in _raw_stats.items():
-                                    _key = f"activation/{_sn}/{_bn}"
-                                    if _key not in activation_stat_meters:
-                                        activation_stat_meters[_key] = AverageMeter()
-                                    activation_stat_meters[_key].update(_sv)
-                        # Log stepwise values from meters
                         for _key, _meter in activation_stat_meters.items():
                             log_dict[f"Pretraining/stepwise/{_key}"] = _meter.val
                     if error_bounds is not None:
@@ -1326,6 +1327,22 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
         # -- Save Checkpoint after every epoch
         logger.info("avg. loss %.3f" % loss_meter.avg)
         save_checkpoint(epoch + 1)
+
+        # Reduce per-rank meters across workers for epoch-wise averaging
+        if dist.is_initialized() and world_size > 1:
+            _epoch_meters = [maskA_meter, maskB_meter]
+            _act_keys = sorted(activation_stat_meters.keys()) if activation_stat_meters else []
+            _epoch_meters += [activation_stat_meters[k] for k in _act_keys]
+            _n = len(_epoch_meters)
+            _reduce_vals = torch.tensor(
+                [m.sum for m in _epoch_meters] + [m.count for m in _epoch_meters],
+                device=device,
+            )
+            dist.all_reduce(_reduce_vals)
+            for i, m in enumerate(_epoch_meters):
+                m.sum = _reduce_vals[i].item()
+                m.count = _reduce_vals[_n + i].item()
+                m.avg = m.sum / m.count
 
         if use_wandb:
             # Throughput is the number of samples processed per second
