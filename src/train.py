@@ -1093,11 +1093,13 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
             weight_stats = None
             weight_stats_teacher = None
             grad_stats = None
+            t_start_log_stats = time.time()
             if log_this_step and log_weights:
                 weight_stats = weight_logger(encoder.named_parameters(), verbose=itr == 0)
                 weight_stats_teacher = weight_logger(target_encoder.named_parameters(), verbose=itr == 0)
             if log_this_step and log_gradients:
                 grad_stats = grad_logger(encoder.named_parameters(), verbose=itr == 0)
+            etime_log_stats = time.time() - t_start_log_stats
             # -- Step 2.5 Clear gradients
             optimizer.zero_grad()
 
@@ -1306,13 +1308,13 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
                         log_dict[f"Pretraining/stepwise/{loss_name_sh}/{k}"] = loss_component_meters[k].val
                     if itr <= log_freq and in_chans <= 3:
                         log_dict["Pretraining/stepwise/stimuli"] = wandb.Image(imgs_cpu[:8])
-                    etime_logging = time.time() - t_start_logging
+                    etime_logging = time.time() - t_start_logging + etime_log_stats
                     time_logging_meter.update(etime_logging)
                     log_dict["Pretraining/stepwise/duration/logging"] = etime_logging
                     # Send to wandb
                     wandb.log(log_dict, step=total_batches)
                 else:
-                    etime_logging = time.time() - t_start_logging
+                    etime_logging = time.time() - t_start_logging + etime_log_stats
                     time_logging_meter.update(etime_logging)
 
             if loss is not None:
