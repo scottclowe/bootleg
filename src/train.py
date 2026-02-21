@@ -1161,34 +1161,6 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
                 for group_target_names, group_losses in zip(target_names, loss_components):
                     for k, v in zip(group_target_names, group_losses):
                         loss_component_meters[k].update(v)
-            # Accumulate activation/target stats for epoch-wise averaging
-            if use_wandb:
-                with torch.no_grad():
-                    _target_stats = compute_activation_stats(targets)
-                    for _sn, _sv in _target_stats.items():
-                        _key = f"target/{_sn}"
-                        if _key not in activation_stat_meters:
-                            activation_stat_meters[_key] = AverageMeter()
-                        activation_stat_meters[_key].update(_sv)
-                    if num_target_groups == 1 and target_combine_method != "average":
-                        _embed_dim = target_encoder.embed_dim
-                        _block_names = target_names[0]
-                        _chunks = targets.split(_embed_dim, dim=-1)
-                        for _bn, _chunk in zip(_block_names, _chunks):
-                            _bstats = compute_activation_stats(_chunk)
-                            for _sn, _sv in _bstats.items():
-                                _key = f"target/{_sn}/{_bn}"
-                                if _key not in activation_stat_meters:
-                                    activation_stat_meters[_key] = AverageMeter()
-                                activation_stat_meters[_key].update(_sv)
-                    for _bn in u_target_names:
-                        if _bn in hs and hs[_bn].numel() > 0:
-                            _raw_stats = compute_activation_stats(hs[_bn])
-                            for _sn, _sv in _raw_stats.items():
-                                _key = f"activation/{_sn}/{_bn}"
-                                if _key not in activation_stat_meters:
-                                    activation_stat_meters[_key] = AverageMeter()
-                                activation_stat_meters[_key].update(_sv)
 
             # -- Logging
             if log_this_step or (loss is not None and (np.isnan(loss) or np.isinf(loss))):
@@ -1296,7 +1268,33 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
                     with torch.no_grad():
                         log_dict["Pretraining/stepwise/target/min"] = targets.min()
                         log_dict["Pretraining/stepwise/target/max"] = targets.max()
-                        # Activation/target stats (use latest values from meters)
+                        # Compute activation/target stats and accumulate for epoch-wise averaging
+                        _target_stats = compute_activation_stats(targets)
+                        for _sn, _sv in _target_stats.items():
+                            _key = f"target/{_sn}"
+                            if _key not in activation_stat_meters:
+                                activation_stat_meters[_key] = AverageMeter()
+                            activation_stat_meters[_key].update(_sv)
+                        if num_target_groups == 1 and target_combine_method != "average":
+                            _embed_dim = target_encoder.embed_dim
+                            _block_names = target_names[0]
+                            _chunks = targets.split(_embed_dim, dim=-1)
+                            for _bn, _chunk in zip(_block_names, _chunks):
+                                _bstats = compute_activation_stats(_chunk)
+                                for _sn, _sv in _bstats.items():
+                                    _key = f"target/{_sn}/{_bn}"
+                                    if _key not in activation_stat_meters:
+                                        activation_stat_meters[_key] = AverageMeter()
+                                    activation_stat_meters[_key].update(_sv)
+                        for _bn in u_target_names:
+                            if _bn in hs and hs[_bn].numel() > 0:
+                                _raw_stats = compute_activation_stats(hs[_bn])
+                                for _sn, _sv in _raw_stats.items():
+                                    _key = f"activation/{_sn}/{_bn}"
+                                    if _key not in activation_stat_meters:
+                                        activation_stat_meters[_key] = AverageMeter()
+                                    activation_stat_meters[_key].update(_sv)
+                        # Log stepwise values from meters
                         for _key, _meter in activation_stat_meters.items():
                             log_dict[f"Pretraining/stepwise/{_key}"] = _meter.val
                     if error_bounds is not None:
