@@ -920,6 +920,7 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
         loss_meter = AverageMeter()
         loss_component_meters = {k: AverageMeter() for k in u_target_names}
         activation_stat_meters = {}
+        time_logging_meter = AverageMeter()
         maskA_meter = AverageMeter()
         maskB_meter = AverageMeter()
         time_data_meter = AverageMeter()
@@ -1164,6 +1165,7 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
 
             # -- Logging
             if log_this_step or (loss is not None and (np.isnan(loss) or np.isinf(loss))):
+                t_start_logging = time.time()
                 csv_logger.log(epoch + 1, itr, loss, maskA_meter.val, maskB_meter.val, etime_model)
                 logger.info(
                     "[%d/%d, %5d/%5d] loss: %.3f "
@@ -1304,8 +1306,14 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
                         log_dict[f"Pretraining/stepwise/{loss_name_sh}/{k}"] = loss_component_meters[k].val
                     if itr <= log_freq and in_chans <= 3:
                         log_dict["Pretraining/stepwise/stimuli"] = wandb.Image(imgs_cpu[:8])
+                    etime_logging = time.time() - t_start_logging
+                    time_logging_meter.update(etime_logging)
+                    log_dict["Pretraining/stepwise/duration/logging"] = etime_logging
                     # Send to wandb
                     wandb.log(log_dict, step=total_batches)
+                else:
+                    etime_logging = time.time() - t_start_logging
+                    time_logging_meter.update(etime_logging)
 
             if loss is not None:
                 assert not np.isnan(loss), "loss is nan"
@@ -1348,6 +1356,7 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
                 "Pretraining/epochwise/duration/optimizer": time_optimizer_meter.sum / 1000,
                 "Pretraining/epochwise/duration/backward": (time_backward_meter.sum + time_optimizer_meter.sum) / 1000,
                 "Pretraining/epochwise/duration/teacher_ema": time_teacher_ema_meter.sum / 1000,
+                "Pretraining/epochwise/duration/logging": time_logging_meter.sum,
                 "Pretraining/epochwise/duration/overall": time.time() - t_start_epoch,
             }
             for k in u_target_names:
