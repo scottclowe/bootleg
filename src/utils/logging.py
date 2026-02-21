@@ -183,6 +183,10 @@ def compute_activation_stats(x):
             Top-1 concentration: mean fraction of squared L2 norm in the
             single largest-magnitude element.
             Uniform: 1/D.  One-hot: ~1.0.
+        norm_mean : float
+            Mean L2 norm across all vectors.
+        norm_std : float
+            Standard deviation of L2 norms across all vectors.
     """
     x_flat = x.reshape(-1, x.shape[-1])
     x_sq = x_flat * x_flat
@@ -198,8 +202,15 @@ def compute_activation_stats(x):
     l2_sq = x_sq.sum(dim=-1).clamp(min=1e-8)
     top1_frac = (x_sq.max(dim=-1).values / l2_sq).mean()
 
+    # L2 vector norms.
+    norms = l2_sq.sqrt()
+    norm_mean = norms.mean()
+    norm_std = norms.std()
+
     return {
         "kurtosis": float(kurtosis),
         "mean_max_abs": float(mean_max_abs),
         "top1_frac": float(top1_frac),
+        "norm_mean": float(norm_mean),
+        "norm_std": float(norm_std),
     }
