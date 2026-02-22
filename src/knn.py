@@ -87,77 +87,131 @@ def create_stratified_split(dataset, train_per_class, test_per_class, seed=0):
     return train_indices, test_indices
 
 
-@torch.inference_mode()
-def extract_features(model, dataset, indices, batch_size, device, num_workers=4):
-    """Extract CLS token features from the encoder for a subset of the dataset.
+def _get_num_prefix_tokens(model):
+    """Get number of prefix tokens (CLS + register) from a model."""
+    num_prefix = getattr(model, "num_prefix_tokens", None)
+    if num_prefix is not None:
+        return num_prefix
+    num_cls = getattr(model, "num_cls_tokens", 0)
+    num_reg = getattr(model, "num_reg_tokens", 0)
+    return num_cls + num_reg
+
+
+def _pool_features(out, model):
+    """Pool 3D encoder output into dict of {pool_name: (B, D) tensor}.
+
+    Auto-detects CLS token presence and computes both CLS and patch_avg
+    when CLS exists, otherwise just patch_avg.
+
+    Parameters
+    ----------
+    out : torch.Tensor
+        Encoder output of shape (B, num_prefix + num_patches, D).
+    model : nn.Module
+        Encoder model (used to read num_cls_tokens, num_prefix_tokens).
+
+    Returns
+    -------
+    pooled : dict[str, torch.Tensor]
+        {pool_name: features} where features are (B, D).
+    """
+    num_cls = getattr(model, "num_cls_tokens", 0)
+    num_prefix = _get_num_prefix_tokens(model)
+    pooled = {}
+    # Patch average (excluding CLS and register tokens)
+    pooled["patch_avg"] = out[:, num_prefix:, :].mean(dim=1)
+    # CLS token if present
+    if num_cls > 0:
+        pooled["cls"] = out[:, 0, :]
+    return pooled
+
+
+def _forward_pre_norm(model, imgs):
+    """Extract pre-LayerNorm features from the encoder.
+
+    For native VisionTransformer and timm/torchvision wrappers (which have a
+    ``blocks`` attribute), uses ``forward_layers()`` to get the output of the
+    last block *before* the final LayerNorm.
+
+    For models without ``blocks`` (DINOv2, CaPI, Franca wrappers), falls back
+    to ``model(imgs)`` which returns post-norm features.
 
     Parameters
     ----------
     model : nn.Module
         Encoder model in eval mode.
-    dataset : torch.utils.data.Dataset
-        Full dataset (eval transforms already applied).
-    indices : list[int]
-        Subset indices to extract features from.
-    batch_size : int
-        Batch size for feature extraction.
-    device : torch.device
-        Device to run inference on.
-    num_workers : int
-        Number of data loading workers.
+    imgs : torch.Tensor
+        Input images of shape (B, C, H, W).
 
     Returns
     -------
-    features : torch.Tensor
-        L2-normalized CLS token features, shape (len(indices), D). On CPU.
-    labels : torch.Tensor
-        Corresponding labels, shape (len(indices),). On CPU.
+    out : torch.Tensor
+        Features of shape (B, L, D) or (B, D).
     """
-    subset = torch.utils.data.Subset(dataset, indices)
+    if hasattr(model, "blocks"):
+        last_block_key = f"block{len(model.blocks) - 1}.out"
+        reps = model.forward_layers(imgs, layers=[last_block_key])
+        return reps[last_block_key]
+    return model(imgs)
 
-    world_size = dist.get_world_size() if dist.is_available() and dist.is_initialized() else 1
-    rank = dist.get_rank() if dist.is_available() and dist.is_initialized() else 0
 
-    sampler = torch.utils.data.distributed.DistributedSampler(
-        subset,
-        num_replicas=world_size,
-        rank=rank,
-        shuffle=False,
-        drop_last=False,
-    )
+@torch.inference_mode()
+def extract_features(model, data_loader, device, total_size=None):
+    """Extract pre-norm features with auto-detected pooling types.
 
-    loader = torch.utils.data.DataLoader(
-        subset,
-        sampler=sampler,
-        batch_size=batch_size,
-        num_workers=num_workers,
-        pin_memory=True,
-        drop_last=False,
-    )
+    Parameters
+    ----------
+    model : nn.Module
+        Encoder model in eval mode.
+    data_loader : DataLoader
+        DataLoader yielding (images, labels) batches.
+    device : torch.device
+        Device for inference.
+    total_size : int, optional
+        Original dataset size before DistributedSampler padding.
+        If provided and running distributed, gathers across ranks and
+        deduplicates.
 
-    all_features = []
+    Returns
+    -------
+    features_dict : dict[str, tuple[Tensor, Tensor]]
+        {pool_name: (features, labels)} where features are L2-normalized,
+        on CPU.
+    """
+    all_pooled = {}  # pool_name -> list of (B, D) tensors
     all_labels = []
-    for imgs, labs in loader:
+
+    for imgs, labs in data_loader:
         imgs = imgs.to(device, non_blocking=True)
-        # Forward through encoder: returns (B, num_prefix_tokens + num_patches, D)
-        # Default args: no masks, no target_names, remove_cls_tokens=False
-        out = model(imgs)
-        # Take CLS token (position 0)
-        cls_features = out[:, 0, :]
-        # L2 normalize
-        cls_features = torch.nn.functional.normalize(cls_features, dim=-1, p=2)
-        all_features.append(cls_features.cpu())
+        out = _forward_pre_norm(model, imgs)
+
+        if out.ndim == 2:
+            # Model returns (B, D) — already pooled (e.g. third-party with global_pool=True)
+            pooled = {"pooled": out}
+        else:
+            pooled = _pool_features(out, model)
+
+        for name, feats in pooled.items():
+            normed = torch.nn.functional.normalize(feats, dim=-1, p=2)
+            all_pooled.setdefault(name, []).append(normed.cpu())
         all_labels.append(labs)
 
-    all_features = torch.cat(all_features, dim=0)
-    all_labels = torch.cat(all_labels, dim=0)
+    # Concatenate
+    labels = torch.cat(all_labels, dim=0)
+    features_dict = {}
+    world_size = dist.get_world_size() if dist.is_available() and dist.is_initialized() else 1
 
-    if world_size > 1:
-        # Gather features from all ranks and deduplicate DistributedSampler padding
-        all_features = _gather_with_dedup(all_features, len(indices), device)
-        all_labels = _gather_with_dedup(all_labels, len(indices), device)
+    for name, feat_list in all_pooled.items():
+        feats = torch.cat(feat_list, dim=0)
+        if world_size > 1 and total_size is not None:
+            feats = _gather_with_dedup(feats, total_size, device)
+        features_dict[name] = feats
 
-    return all_features, all_labels
+    if world_size > 1 and total_size is not None:
+        labels = _gather_with_dedup(labels, total_size, device)
+
+    # Pair each pool's features with the (shared) labels
+    return {name: (feats, labels) for name, feats in features_dict.items()}
 
 
 def _gather_with_dedup(tensor, total_size, device):
@@ -169,6 +223,64 @@ def _gather_with_dedup(tensor, total_size, device):
     # DistributedSampler pads by wrapping around; truncate to original size.
     gathered = gathered[:total_size]
     return gathered.cpu()
+
+
+def make_knn_dataloaders(dataset, train_per_class, test_per_class, batch_size, seed=0, num_workers=4):
+    """Create persistent kNN train/test dataloaders from stratified subsets.
+
+    Parameters
+    ----------
+    dataset : torch.utils.data.Dataset
+        Full dataset with .targets attribute and eval transforms applied.
+    train_per_class : int
+        Number of kNN training samples per class.
+    test_per_class : int
+        Number of kNN test (query) samples per class.
+    batch_size : int
+        Batch size for feature extraction.
+    seed : int
+        Random seed for stratified sampling.
+    num_workers : int
+        Number of data loading workers.
+
+    Returns
+    -------
+    train_loader : DataLoader
+        Persistent DataLoader for kNN training subset.
+    test_loader : DataLoader
+        Persistent DataLoader for kNN test subset.
+    train_size : int
+        Number of training samples (before DistributedSampler padding).
+    test_size : int
+        Number of test samples (before DistributedSampler padding).
+    """
+    train_indices, test_indices = create_stratified_split(dataset, train_per_class, test_per_class, seed=seed)
+
+    world_size = dist.get_world_size() if dist.is_available() and dist.is_initialized() else 1
+    rank = dist.get_rank() if dist.is_available() and dist.is_initialized() else 0
+
+    loaders = []
+    for indices in (train_indices, test_indices):
+        subset = torch.utils.data.Subset(dataset, indices)
+        sampler = torch.utils.data.distributed.DistributedSampler(
+            subset,
+            num_replicas=world_size,
+            rank=rank,
+            shuffle=False,
+            drop_last=False,
+        )
+        loader = torch.utils.data.DataLoader(
+            subset,
+            sampler=sampler,
+            batch_size=batch_size,
+            num_workers=num_workers,
+            pin_memory=True,
+            drop_last=False,
+            persistent_workers=num_workers > 0,
+        )
+        loaders.append(loader)
+
+    return loaders[0], loaders[1], len(train_indices), len(test_indices)
 
 
 class KnnModule(torch.nn.Module):
@@ -344,92 +456,84 @@ def knn_classify(train_features, train_labels, test_features, test_labels, nb_kn
 
 def run_knn_probe(
     target_encoder,
-    dataset,
+    train_loader,
+    test_loader,
+    train_size,
+    test_size,
     device,
-    train_per_class=100,
-    test_per_class=20,
     nb_knn=None,
     temperature=0.07,
-    batch_size=256,
-    seed=0,
-    num_workers=4,
     use_bfloat16=True,
 ):
-    """Run kNN probe on stratified subsets of the training set.
+    """Run kNN probe using pre-built dataloaders.
+
+    Extracts pre-norm features with multiple pooling types (CLS and/or
+    patch_avg), then runs kNN classification for each pool independently.
 
     Parameters
     ----------
     target_encoder : nn.Module
-        EMA target encoder (will be used in eval mode).
-    dataset : torch.utils.data.Dataset
-        Training dataset with eval transforms applied.
+        Encoder model (will be set to eval mode during probing).
+    train_loader : DataLoader
+        DataLoader for kNN training (gallery) samples.
+    test_loader : DataLoader
+        DataLoader for kNN test (query) samples.
+    train_size : int
+        Original training subset size (before DistributedSampler padding).
+    test_size : int
+        Original test subset size (before DistributedSampler padding).
     device : torch.device
         Device for inference.
-    train_per_class : int
-        Number of kNN training samples per class.
-    test_per_class : int
-        Number of kNN test (query) samples per class.
     nb_knn : list[int], optional
         List of k values. Default: [10, 20, 100, 200].
     temperature : float
         Temperature for kNN softmax voting.
-    batch_size : int
-        Batch size for feature extraction.
-    seed : int
-        Random seed for stratified sampling.
-    num_workers : int
-        Number of data loading workers.
     use_bfloat16 : bool
         Whether to use bfloat16 autocast for feature extraction.
 
     Returns
     -------
-    results : dict[int, dict[str, float]] or None
-        {k: {"top1": float, "top5": float}} on all ranks.
-        None if the dataset doesn't support kNN probing (no .targets attribute).
+    results : dict[str, dict[int, dict[str, float]]]
+        {pool_name: {k: {"top1": float, "top5": float}}} on all ranks.
     """
     if nb_knn is None:
         nb_knn = [10, 20, 100, 200]
 
-    if not hasattr(dataset, "targets"):
-        logger.warning("Dataset has no .targets attribute; skipping kNN probe.")
-        return None
-
-    # Create stratified, disjoint train and test subsets
-    train_indices, test_indices = create_stratified_split(dataset, train_per_class, test_per_class, seed=seed)
-
     rank = dist.get_rank() if dist.is_available() and dist.is_initialized() else 0
-
-    logger.info(f"kNN probe: extracting features for {len(train_indices)} train samples...")
 
     was_training = target_encoder.training
     target_encoder.eval()
 
+    logger.info(f"kNN probe: extracting train features ({train_size} samples)...")
     with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bfloat16):
-        train_features, train_labels = extract_features(
-            target_encoder, dataset, train_indices, batch_size, device, num_workers=num_workers
+        train_features_dict = extract_features(target_encoder, train_loader, device, total_size=train_size)
+        logger.info(f"kNN probe: extracting test features ({test_size} samples)...")
+        test_features_dict = extract_features(target_encoder, test_loader, device, total_size=test_size)
+
+    # Run kNN classification for each pool type
+    pool_names = sorted(train_features_dict.keys())
+    logger.info(f"kNN probe: pool types = {pool_names}")
+
+    results = {}
+    for pool_name in pool_names:
+        train_features, train_labels = train_features_dict[pool_name]
+        test_features, test_labels = test_features_dict[pool_name]
+        logger.info(f"kNN probe [{pool_name}]: train {train_features.shape}, test {test_features.shape}")
+
+        pool_results = knn_classify(
+            train_features=train_features,
+            train_labels=train_labels,
+            test_features=test_features,
+            test_labels=test_labels,
+            nb_knn=nb_knn,
+            T=temperature,
+            device=device,
         )
-        logger.info(f"kNN probe: extracting features for {len(test_indices)} test samples...")
-        test_features, test_labels = extract_features(
-            target_encoder, dataset, test_indices, batch_size, device, num_workers=num_workers
-        )
+        results[pool_name] = pool_results
 
-    logger.info(f"kNN probe: train features {train_features.shape}, test features {test_features.shape}")
-
-    # Run kNN classification
-    results = knn_classify(
-        train_features=train_features,
-        train_labels=train_labels,
-        test_features=test_features,
-        test_labels=test_labels,
-        nb_knn=nb_knn,
-        T=temperature,
-        device=device,
-    )
-
-    if rank == 0:
-        for k, metrics in sorted(results.items()):
-            logger.info(f"kNN probe: k={k}, top1={metrics['top1']:.2f}%, top5={metrics['top5']:.2f}%")
+        if rank == 0:
+            for k, metrics in sorted(pool_results.items()):
+                logger.info(f"kNN probe [{pool_name}]: k={k}, top1={metrics['top1']:.2f}%, top5={metrics['top5']:.2f}%")
 
     if was_training:
         target_encoder.train()

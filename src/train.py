@@ -281,12 +281,14 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
     knn_cfg = args.get("knn_probe", {})
     knn_enabled = knn_cfg.get("enabled", False)
     knn_every_n_epochs = knn_cfg.get("every_n_epochs", 10)
+    knn_epochs = set(knn_cfg.get("epochs", []))
     knn_nb_knn = knn_cfg.get("nb_knn", [10, 20, 100, 200])
     knn_temperature = knn_cfg.get("temperature", 0.07)
     knn_train_per_class = knn_cfg.get("train_per_class", 100)
     knn_test_per_class = knn_cfg.get("test_per_class", 20)
     knn_batch_size = knn_cfg.get("batch_size", 256)
     knn_seed = knn_cfg.get("seed", 0)
+    knn_num_workers = knn_cfg.get("num_workers", 4)
 
     # -- if folder has no subdir, use the config file name to add one
     if folder and (os.path.sep not in folder.strip(os.path.sep)) and args.get("config_file", False):
@@ -557,11 +559,12 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
     )
     ipe = len(unsupervised_loader)
 
-    # -- init kNN eval dataset (separate dataset with eval transforms, same data root)
-    knn_eval_dataset = None
+    # -- init kNN eval dataloaders (persistent loaders reused across epochs)
+    knn_train_loader = None
+    knn_test_loader = None
     if knn_enabled:
         from src.datasets.image_dataset import make_image_dataset
-        from src.knn import make_knn_eval_transform, run_knn_probe
+        from src.knn import make_knn_dataloaders, make_knn_eval_transform, run_knn_probe
 
         knn_eval_transform = make_knn_eval_transform(resolution=crop_size)
         knn_eval_dataset = make_image_dataset(
@@ -571,7 +574,15 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
             image_folder=image_folder,
             training=True,
         )
-        logger.info(f"kNN eval dataset created ({len(knn_eval_dataset)} samples)")
+        knn_train_loader, knn_test_loader, knn_train_size, knn_test_size = make_knn_dataloaders(
+            knn_eval_dataset,
+            knn_train_per_class,
+            knn_test_per_class,
+            knn_batch_size,
+            seed=knn_seed,
+            num_workers=knn_num_workers,
+        )
+        logger.info(f"kNN eval: {knn_train_size} train, {knn_test_size} test samples, persistent loaders created")
 
     # -- init optimizer and scheduler
     optimizer, scaler, scheduler, wd_scheduler, momentum_scheduler = init_opt(
@@ -1424,28 +1435,30 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
             wandb.log(log_dict, step=total_batches)
 
         # -- kNN probe
-        if knn_enabled and ((epoch + 1) % knn_every_n_epochs == 0 or epoch + 1 == num_epochs):
+        if knn_enabled and (
+            (epoch + 1) % knn_every_n_epochs == 0 or epoch + 1 == num_epochs or epoch + 1 in knn_epochs
+        ):
             t_knn_start = time.time()
             logger.info(f"Running kNN probe at epoch {epoch + 1}...")
             knn_results = run_knn_probe(
                 target_encoder=target_encoder,
-                dataset=knn_eval_dataset,
+                train_loader=knn_train_loader,
+                test_loader=knn_test_loader,
+                train_size=knn_train_size,
+                test_size=knn_test_size,
                 device=device,
-                train_per_class=knn_train_per_class,
-                test_per_class=knn_test_per_class,
                 nb_knn=knn_nb_knn,
                 temperature=knn_temperature,
-                batch_size=knn_batch_size,
-                seed=knn_seed,
                 use_bfloat16=use_bfloat16,
             )
             knn_duration = time.time() - t_knn_start
             logger.info(f"kNN probe took {knn_duration:.1f}s")
             if use_wandb and knn_results is not None:
                 knn_log = {"Pretraining/epochwise/duration/knn": knn_duration}
-                for k_val, metrics in knn_results.items():
-                    knn_log[f"Pretraining/epochwise/knn/top1_k{k_val}"] = metrics["top1"]
-                    knn_log[f"Pretraining/epochwise/knn/top5_k{k_val}"] = metrics["top5"]
+                for pool_name, pool_results in knn_results.items():
+                    for k_val, metrics in pool_results.items():
+                        knn_log[f"Pretraining/epochwise/knn/{pool_name}/top1_k{k_val}"] = metrics["top1"]
+                        knn_log[f"Pretraining/epochwise/knn/{pool_name}/top5_k{k_val}"] = metrics["top5"]
                 wandb.log(knn_log, step=total_batches)
 
         if epoch + 1 < num_epochs and timeout is not None:
