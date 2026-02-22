@@ -1219,7 +1219,7 @@ def slurm_error_handler(logger=None, node_tracker=None, merge_exc_node_list="dyn
                         )
                         if result.returncode != 0:
                             _log.error(f"Failed to requeue job {SLURM_JOB_ID} (rc={result.returncode})")
-                            status = "failed (requeue failed)"
+                            status = "FAILED (requeue failed)"
                             requeue_str = f"but could not be requeued.\nRequeue error: {result.stderr.strip()}"
                         else:
                             requeue_succeeded = True
