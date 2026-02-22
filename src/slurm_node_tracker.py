@@ -393,6 +393,31 @@ class NodeFailureTracker:
             "backoff_details": backoff_details[:5],  # Show top 5
         }
 
+    def get_all_tracked_nodes(self) -> set:
+        """
+        Get the set of all node names with any failure record within the history window.
+
+        This identifies nodes whose presence in an ExcNodeList can be attributed to
+        auto-exclusion by this tracker, as opposed to manual additions.
+
+        Returns
+        -------
+        set of str
+            Node names that have at least one failure record within the history window.
+        """
+        rows = self._load_rows()
+        current_time = datetime.now()
+        cutoff = self._get_node_failure_cutoff(current_time)
+        tracked = set()
+        for row in rows:
+            try:
+                ts = datetime.fromisoformat(row["timestamp"])
+                if ts > cutoff and row.get("status", "failure") == "failure":
+                    tracked.add(row["node"])
+            except (ValueError, TypeError, KeyError):
+                continue
+        return tracked
+
     def cleanup_old_data(self) -> None:
         """
         Remove failure records older than the history window.
@@ -784,6 +809,59 @@ def _merge_exclude_params(*params: Optional[str]) -> Optional[str]:
     return ",".join(sorted(nodes))
 
 
+def _dynamic_merge_exclude_params(new_exclude, existing_exclude, tracked_nodes):
+    """
+    Merge exclude lists using tracker knowledge to drop expired auto-exclusions.
+
+    For each node in ``existing_exclude``:
+
+    - **Not in tracked_nodes** → manually added → always keep
+    - **In tracked_nodes and in new_exclude** → still in backoff → keep
+    - **In tracked_nodes but not in new_exclude** → backoff expired → drop
+
+    Parameters
+    ----------
+    new_exclude : str or None
+        Comma-separated node list from the tracker (currently in backoff).
+    existing_exclude : str or None
+        Comma-separated node list currently set on the job.
+    tracked_nodes : set of str
+        All node names the tracker has ever recorded failures for
+        (within the history window).
+
+    Returns
+    -------
+    str or None
+        Merged comma-separated node list, or None if the result is empty.
+    """
+    new_nodes = set()
+    if new_exclude:
+        for node in new_exclude.split(","):
+            node = node.strip()
+            if node:
+                new_nodes.add(node)
+
+    existing_nodes = set()
+    if existing_exclude:
+        for node in existing_exclude.split(","):
+            node = node.strip()
+            if node:
+                existing_nodes.add(node)
+
+    # Start with all new exclusions
+    result = set(new_nodes)
+
+    # Add existing nodes that are manually added (not tracked by us)
+    for node in existing_nodes:
+        if node not in tracked_nodes:
+            result.add(node)
+        # If in tracked_nodes but not in new_nodes → backoff expired → drop
+
+    if not result:
+        return None
+    return ",".join(sorted(result))
+
+
 def _is_job_requeueable(job_id: str, scontrol_output: Optional[str] = None) -> Optional[bool]:
     """
     Check whether a SLURM job is requeueable.
@@ -932,7 +1010,9 @@ def _send_error_email(to_address: str, subject: str, body: str, logger_instance=
     return False
 
 
-def update_pending_jobs_exclude_list(exclude_param, current_job_id=None, merge=False, logger=None):
+def update_pending_jobs_exclude_list(
+    exclude_param, current_job_id=None, merge="dynamic", tracked_nodes=None, logger=None
+):
     """
     Update ExcNodeList on all of the user's other pending SLURM jobs.
 
@@ -946,9 +1026,17 @@ def update_pending_jobs_exclude_list(exclude_param, current_job_id=None, merge=F
     current_job_id : str, optional
         Job ID to skip (e.g. the caller's own job). If None, all pending
         jobs are updated.
-    merge : bool, default=False
-        If True, union ``exclude_param`` with each job's existing ExcNodeList
-        instead of overwriting it.
+    merge : str, default="dynamic"
+        Merge strategy for combining with each job's existing ExcNodeList:
+
+        - ``"dynamic"`` — use tracker history to drop expired auto-exclusions
+          while preserving manually-added nodes. Falls back to ``"union"``
+          if ``tracked_nodes`` is None.
+        - ``"union"`` — simple union of new and existing lists.
+        - ``"overwrite"`` — replace existing list entirely.
+    tracked_nodes : set of str, optional
+        All node names the tracker has recorded failures for (within the
+        history window). Required for ``merge="dynamic"``.
     logger : logging.Logger, optional
         Logger instance. If None, uses the module logger.
 
@@ -983,11 +1071,17 @@ def update_pending_jobs_exclude_list(exclude_param, current_job_id=None, merge=F
     for jid in pending_ids:
         try:
             effective_param = exclude_param
-            if merge:
+            if merge == "dynamic" and tracked_nodes is not None:
+                existing = _get_job_exc_node_list(jid)
+                if existing:
+                    effective_param = _dynamic_merge_exclude_params(exclude_param, existing, tracked_nodes)
+                    _log.info(f"Dynamic-merged ExcNodeList for job {jid}: existing={existing} -> {effective_param}")
+            elif merge in ("dynamic", "union"):
                 existing = _get_job_exc_node_list(jid)
                 if existing:
                     effective_param = _merge_exclude_params(exclude_param, existing)
                     _log.info(f"Merged ExcNodeList for job {jid}: existing={existing} -> {effective_param}")
+            # merge == "overwrite": use exclude_param as-is
             upd = subprocess.run(
                 ["scontrol", "update", f"jobid={jid}", f"ExcNodeList={effective_param}"],
                 capture_output=True,
@@ -1018,7 +1112,7 @@ def update_pending_jobs_exclude_list(exclude_param, current_job_id=None, merge=F
 
 
 @contextmanager
-def slurm_error_handler(logger=None, node_tracker=None, merge_exc_node_list=False):
+def slurm_error_handler(logger=None, node_tracker=None, merge_exc_node_list="dynamic"):
     """
     Context manager for handling SLURM job errors with automatic requeue on hardware errors.
 
@@ -1028,9 +1122,14 @@ def slurm_error_handler(logger=None, node_tracker=None, merge_exc_node_list=Fals
         Logger instance. If None, uses the module logger.
     node_tracker : NodeFailureTracker, optional
         Tracker instance. If None, creates a default one.
-    merge_exc_node_list : bool, default=False
-        If True, union the tracker's exclude list with each job's existing
-        ExcNodeList instead of overwriting it.
+    merge_exc_node_list : str, default="dynamic"
+        Merge strategy for combining the tracker's exclude list with each
+        job's existing ExcNodeList:
+
+        - ``"dynamic"`` — use tracker history to drop expired auto-exclusions
+          while preserving manually-added nodes.
+        - ``"union"`` — simple union of new and existing lists.
+        - ``"overwrite"`` — replace existing list entirely.
     """
     _log = logger if logger is not None else logging.getLogger(__name__)
 
@@ -1104,6 +1203,11 @@ def slurm_error_handler(logger=None, node_tracker=None, merge_exc_node_list=Fals
                         _log.info(f"Requeuing job {SLURM_JOB_ID}...")
                         exclude_param = node_tracker.get_exclude_param()
 
+                        # Compute tracked nodes once for dynamic merge (used for both current and pending jobs)
+                        tracked_nodes = None
+                        if merge_exc_node_list == "dynamic":
+                            tracked_nodes = node_tracker.get_all_tracked_nodes()
+
                         # Requeue first, then update ExcNodeList.
                         # scontrol update ExcNodeList only works on PENDING jobs (not RUNNING), so we must requeue to
                         # transition the job to PENDING first. SLURM adds a delay before the requeued job is eligible
@@ -1127,7 +1231,17 @@ def slurm_error_handler(logger=None, node_tracker=None, merge_exc_node_list=Fals
                             if exclude_param:
                                 # Compute effective ExcNodeList for this job
                                 effective_param = exclude_param
-                                if merge_exc_node_list:
+                                if merge_exc_node_list == "dynamic" and tracked_nodes is not None:
+                                    existing = _get_job_exc_node_list(SLURM_JOB_ID, scontrol_output=scontrol_output)
+                                    if existing:
+                                        effective_param = _dynamic_merge_exclude_params(
+                                            exclude_param, existing, tracked_nodes
+                                        )
+                                        _log.info(
+                                            f"Dynamic-merged ExcNodeList for job {SLURM_JOB_ID}:"
+                                            f" existing={existing} -> {effective_param}"
+                                        )
+                                elif merge_exc_node_list in ("dynamic", "union"):
                                     existing = _get_job_exc_node_list(SLURM_JOB_ID, scontrol_output=scontrol_output)
                                     if existing:
                                         effective_param = _merge_exclude_params(exclude_param, existing)
@@ -1135,6 +1249,7 @@ def slurm_error_handler(logger=None, node_tracker=None, merge_exc_node_list=Fals
                                             f"Merged ExcNodeList for job {SLURM_JOB_ID}:"
                                             f" existing={existing} -> {effective_param}"
                                         )
+                                # merge_exc_node_list == "overwrite": use exclude_param as-is
 
                                 n_exc_tries = 4
                                 for attempt in range(n_exc_tries):
@@ -1188,7 +1303,11 @@ def slurm_error_handler(logger=None, node_tracker=None, merge_exc_node_list=Fals
                     if exclude_param:
                         try:
                             pending_summary = update_pending_jobs_exclude_list(
-                                exclude_param, SLURM_JOB_ID, merge=merge_exc_node_list, logger=_log
+                                exclude_param,
+                                SLURM_JOB_ID,
+                                merge=merge_exc_node_list,
+                                tracked_nodes=tracked_nodes,
+                                logger=_log,
                             )
                         except Exception as exc:
                             pending_summary = f"Error updating ExcNodeList for pending jobs: {exc}"
