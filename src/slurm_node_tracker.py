@@ -1144,7 +1144,6 @@ def slurm_error_handler(logger=None, node_tracker=None, merge_exc_node_list="dyn
     except Exception as e:
         error_type = type(e).__name__
         tb_str = traceback.format_exc()
-        _log.setLevel(logging.DEBUG)
 
         SLURM_JOB_ID = os.environ.get("SLURM_JOB_ID", "unknown")
         node = os.environ.get("SLURMD_NODENAME", "unknown")
@@ -1391,12 +1390,14 @@ def api():
     )
     args = parser.parse_args()
 
-    print(f"Recording failure for nodes: {args.nodes}")
+    logging.basicConfig(level=logging.INFO)
+
+    logger.info(f"Recording failure for nodes: {args.nodes}")
     node_tracker = NodeFailureTracker()
     node_tracker.record_failure(nodes=args.nodes, job_id=args.job_id, error_type=args.error_type)
 
     stats = node_tracker.get_statistics()
-    print(f"Node failure statistics: {stats}")
+    logger.info(f"Node failure statistics: {stats}")
 
 
 if __name__ == "__main__":

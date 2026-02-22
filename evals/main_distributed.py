@@ -22,7 +22,11 @@ sys.path.insert(0, DIRNAME)
 from evals.scaffold import main as eval_main
 from src.slurm_node_tracker import NodeFailureTracker, slurm_error_handler
 
-logging.basicConfig(stream=sys.stdout, level=logging.INFO)
+_stdout_handler = logging.StreamHandler(sys.stdout)
+_stdout_handler.setLevel(logging.DEBUG)
+_stderr_handler = logging.StreamHandler(sys.stderr)
+_stderr_handler.setLevel(logging.WARNING)
+logging.basicConfig(level=logging.INFO, handlers=[_stdout_handler, _stderr_handler])
 logger = logging.getLogger()
 
 parser = argparse.ArgumentParser()
