@@ -7,97 +7,168 @@
 # https://raw.githubusercontent.com/facebookresearch/dinov2/592541c/LICENSE
 
 
-import argparse
-from functools import partial
-import json
 import logging
-import os
-import sys
-from typing import List, Optional
 
+import numpy as np
 import torch
+import torch.distributed as dist
 from torch.nn.functional import one_hot, softmax
+from torchvision import transforms
 
-import dinov2.distributed as distributed
-from dinov2.data import SamplerType, make_data_loader, make_dataset
-from dinov2.data.transforms import make_classification_eval_transform
-from dinov2.eval.metrics import AccuracyAveraging, build_topk_accuracy_metric
-from dinov2.eval.setup import get_args_parser as get_setup_args_parser
-from dinov2.eval.setup import setup_and_build_model
-from dinov2.eval.utils import ModelWithNormalize, evaluate, extract_features
+logger = logging.getLogger(__name__)
 
 
-logger = logging.getLogger("dinov2")
+def make_knn_eval_transform(resolution=224, normalization=None):
+    """Create evaluation transform (resize + center crop + normalize)."""
+    if normalization is None:
+        normalization = ((0.485, 0.456, 0.406), (0.229, 0.224, 0.225))
+    return transforms.Compose(
+        [
+            transforms.Resize(size=int(np.round(resolution * 256 / 224))),
+            transforms.CenterCrop(size=resolution),
+            transforms.ToTensor(),
+            transforms.Normalize(normalization[0], normalization[1]),
+        ]
+    )
 
 
-def get_args_parser(
-    description: Optional[str] = None,
-    parents: Optional[List[argparse.ArgumentParser]] = None,
-    add_help: bool = True,
-):
-    parents = parents or []
-    setup_args_parser = get_setup_args_parser(parents=parents, add_help=False)
-    parents = [setup_args_parser]
-    parser = argparse.ArgumentParser(
-        description=description,
-        parents=parents,
-        add_help=add_help,
+def filter_train(mapping, n_per_class, seed):
+    torch.manual_seed(seed)
+    final_indices = []
+    for k in mapping.keys():
+        index = torch.randperm(len(mapping[k]))[:n_per_class]
+        final_indices.append(mapping[k][index])
+    return torch.cat(final_indices).squeeze()
+
+
+def create_class_indices_mapping(labels):
+    unique_labels, inverse = torch.unique(labels, return_inverse=True)
+    mapping = {unique_labels[i]: (inverse == i).nonzero() for i in range(len(unique_labels))}
+    return mapping
+
+
+def create_stratified_split(dataset, train_per_class, test_per_class, seed=0):
+    """Select stratified, disjoint train and test subsets from a dataset.
+
+    Parameters
+    ----------
+    dataset : torch.utils.data.Dataset
+        Dataset with .targets attribute (list of integer labels).
+    train_per_class : int
+        Number of kNN training samples per class.
+    test_per_class : int
+        Number of kNN test (query) samples per class.
+    seed : int
+        Random seed for reproducibility.
+
+    Returns
+    -------
+    train_indices : list[int]
+        Selected kNN training dataset indices.
+    test_indices : list[int]
+        Selected kNN test dataset indices.
+    """
+    targets = torch.tensor(dataset.targets)
+    mapping = create_class_indices_mapping(targets)
+    total_per_class = train_per_class + test_per_class
+
+    all_indices = filter_train(mapping, total_per_class, seed=seed)
+
+    # Split the flat list into per-class chunks, then train/test
+    train_indices = []
+    test_indices = []
+    offset = 0
+    for label in mapping.keys():
+        n = min(total_per_class, len(mapping[label]))
+        train_indices.extend(all_indices[offset : offset + train_per_class].tolist())
+        test_indices.extend(all_indices[offset + train_per_class : offset + n].tolist())
+        offset += n
+
+    return train_indices, test_indices
+
+
+@torch.inference_mode()
+def extract_features(model, dataset, indices, batch_size, device, num_workers=4):
+    """Extract CLS token features from the encoder for a subset of the dataset.
+
+    Parameters
+    ----------
+    model : nn.Module
+        Encoder model in eval mode.
+    dataset : torch.utils.data.Dataset
+        Full dataset (eval transforms already applied).
+    indices : list[int]
+        Subset indices to extract features from.
+    batch_size : int
+        Batch size for feature extraction.
+    device : torch.device
+        Device to run inference on.
+    num_workers : int
+        Number of data loading workers.
+
+    Returns
+    -------
+    features : torch.Tensor
+        L2-normalized CLS token features, shape (len(indices), D). On CPU.
+    labels : torch.Tensor
+        Corresponding labels, shape (len(indices),). On CPU.
+    """
+    subset = torch.utils.data.Subset(dataset, indices)
+
+    world_size = dist.get_world_size() if dist.is_available() and dist.is_initialized() else 1
+    rank = dist.get_rank() if dist.is_available() and dist.is_initialized() else 0
+
+    sampler = torch.utils.data.distributed.DistributedSampler(
+        subset,
+        num_replicas=world_size,
+        rank=rank,
+        shuffle=False,
+        drop_last=False,
     )
-    parser.add_argument(
-        "--train-dataset",
-        dest="train_dataset_str",
-        type=str,
-        help="Training dataset",
+
+    loader = torch.utils.data.DataLoader(
+        subset,
+        sampler=sampler,
+        batch_size=batch_size,
+        num_workers=num_workers,
+        pin_memory=True,
+        drop_last=False,
     )
-    parser.add_argument(
-        "--val-dataset",
-        dest="val_dataset_str",
-        type=str,
-        help="Validation dataset",
-    )
-    parser.add_argument(
-        "--nb_knn",
-        nargs="+",
-        type=int,
-        help="Number of NN to use. 20 is usually working the best.",
-    )
-    parser.add_argument(
-        "--temperature",
-        type=float,
-        help="Temperature used in the voting coefficient",
-    )
-    parser.add_argument(
-        "--gather-on-cpu",
-        action="store_true",
-        help="Whether to gather the train features on cpu, slower"
-        "but useful to avoid OOM for large datasets (e.g. ImageNet22k).",
-    )
-    parser.add_argument(
-        "--batch-size",
-        type=int,
-        help="Batch size.",
-    )
-    parser.add_argument(
-        "--n-per-class-list",
-        nargs="+",
-        type=int,
-        help="Number to take per class",
-    )
-    parser.add_argument(
-        "--n-tries",
-        type=int,
-        help="Number of tries",
-    )
-    parser.set_defaults(
-        train_dataset_str="ImageNet:split=TRAIN",
-        val_dataset_str="ImageNet:split=VAL",
-        nb_knn=[10, 20, 100, 200],
-        temperature=0.07,
-        batch_size=256,
-        n_per_class_list=[-1],
-        n_tries=1,
-    )
-    return parser
+
+    all_features = []
+    all_labels = []
+    for imgs, labs in loader:
+        imgs = imgs.to(device, non_blocking=True)
+        # Forward through encoder: returns (B, num_prefix_tokens + num_patches, D)
+        # Default args: no masks, no target_names, remove_cls_tokens=False
+        out = model(imgs)
+        # Take CLS token (position 0)
+        cls_features = out[:, 0, :]
+        # L2 normalize
+        cls_features = torch.nn.functional.normalize(cls_features, dim=-1, p=2)
+        all_features.append(cls_features.cpu())
+        all_labels.append(labs)
+
+    all_features = torch.cat(all_features, dim=0)
+    all_labels = torch.cat(all_labels, dim=0)
+
+    if world_size > 1:
+        # Gather features from all ranks and deduplicate DistributedSampler padding
+        all_features = _gather_with_dedup(all_features, len(indices), device)
+        all_labels = _gather_with_dedup(all_labels, len(indices), device)
+
+    return all_features, all_labels
+
+
+def _gather_with_dedup(tensor, total_size, device):
+    """Gather tensor across all ranks and deduplicate DistributedSampler padding."""
+    tensor_gpu = tensor.to(device)
+    gathered = [torch.zeros_like(tensor_gpu) for _ in range(dist.get_world_size())]
+    dist.all_gather(gathered, tensor_gpu)
+    gathered = torch.cat(gathered, dim=0)
+    # DistributedSampler pads by wrapping around; truncate to original size.
+    gathered = gathered[:total_size]
+    return gathered.cpu()
 
 
 class KnnModule(torch.nn.Module):
@@ -113,8 +184,8 @@ class KnnModule(torch.nn.Module):
     def __init__(self, train_features, train_labels, nb_knn, T, device, num_classes=1000):
         super().__init__()
 
-        self.global_rank = distributed.get_global_rank()
-        self.global_size = distributed.get_global_size()
+        self.global_rank = dist.get_rank() if dist.is_available() and dist.is_initialized() else 0
+        self.global_size = dist.get_world_size() if dist.is_available() and dist.is_initialized() else 1
 
         self.device = device
         self.train_features_rank_T = train_features.chunk(self.global_size)[self.global_rank].T.to(self.device)
@@ -188,221 +259,179 @@ class KnnModule(torch.nn.Module):
         return probas_for_k
 
 
-class DictKeysModule(torch.nn.Module):
-    def __init__(self, keys):
-        super().__init__()
-        self.keys = keys
+def _compute_knn_single_gpu(train_features, train_labels, test_features, test_labels, nb_knn, T, num_classes, device):
+    """Single-GPU kNN classification (no distributed communication)."""
+    train_features_T = train_features.T.to(device)
+    train_labels_dev = train_labels.view(1, -1).to(device)
+    test_features_dev = test_features.to(device)
 
-    def forward(self, features_dict, targets):
-        for k in self.keys:
-            features_dict = features_dict[k]
-        return {"preds": features_dict, "target": targets}
+    max_k = max(nb_knn)
+    similarity = torch.mm(test_features_dev, train_features_T)
+    topk_sims, indices = similarity.topk(max_k, largest=True, sorted=True)
+    neighbors_labels = torch.gather(train_labels_dev.expand(len(test_features_dev), -1), 1, indices)
 
-
-def create_module_dict(*, module, n_per_class_list, n_tries, nb_knn, train_features, train_labels):
-    modules = {}
-    mapping = create_class_indices_mapping(train_labels)
-    for npc in n_per_class_list:
-        if npc < 0:  # Only one try needed when using the full data
-            full_module = module(
-                train_features=train_features,
-                train_labels=train_labels,
-                nb_knn=nb_knn,
-            )
-            modules["full"] = ModuleDictWithForward({"1": full_module})
-            continue
-        all_tries = {}
-        for t in range(n_tries):
-            final_indices = filter_train(mapping, npc, seed=t)
-            k_list = list(set(nb_knn + [npc]))
-            k_list = sorted([el for el in k_list if el <= npc])
-            all_tries[str(t)] = module(
-                train_features=train_features[final_indices],
-                train_labels=train_labels[final_indices],
-                nb_knn=k_list,
-            )
-        modules[f"{npc} per class"] = ModuleDictWithForward(all_tries)
-
-    return ModuleDictWithForward(modules)
-
-
-def filter_train(mapping, n_per_class, seed):
-    torch.manual_seed(seed)
-    final_indices = []
-    for k in mapping.keys():
-        index = torch.randperm(len(mapping[k]))[:n_per_class]
-        final_indices.append(mapping[k][index])
-    return torch.cat(final_indices).squeeze()
-
-
-def create_class_indices_mapping(labels):
-    unique_labels, inverse = torch.unique(labels, return_inverse=True)
-    mapping = {unique_labels[i]: (inverse == i).nonzero() for i in range(len(unique_labels))}
-    return mapping
-
-
-class ModuleDictWithForward(torch.nn.ModuleDict):
-    def forward(self, *args, **kwargs):
-        return {k: module(*args, **kwargs) for k, module in self._modules.items()}
-
-
-def eval_knn(
-    model,
-    train_dataset,
-    val_dataset,
-    accuracy_averaging,
-    nb_knn,
-    temperature,
-    batch_size,
-    num_workers,
-    gather_on_cpu,
-    n_per_class_list=[-1],
-    n_tries=1,
-):
-    model = ModelWithNormalize(model)
-
-    logger.info("Extracting features for train set...")
-    train_features, train_labels = extract_features(
-        model, train_dataset, batch_size, num_workers, gather_on_cpu=gather_on_cpu
-    )
-    logger.info(f"Train features created, shape {train_features.shape}.")
-
-    val_dataloader = make_data_loader(
-        dataset=val_dataset,
-        batch_size=batch_size,
-        num_workers=num_workers,
-        sampler_type=SamplerType.DISTRIBUTED,
-        drop_last=False,
-        shuffle=False,
-        persistent_workers=True,
-    )
-    num_classes = train_labels.max() + 1
-    metric_collection = build_topk_accuracy_metric(accuracy_averaging, num_classes=num_classes)
-
-    device = torch.cuda.current_device()
-    partial_module = partial(KnnModule, T=temperature, device=device, num_classes=num_classes)
-    knn_module_dict = create_module_dict(
-        module=partial_module,
-        n_per_class_list=n_per_class_list,
-        n_tries=n_tries,
-        nb_knn=nb_knn,
-        train_features=train_features,
-        train_labels=train_labels,
-    )
-    postprocessors, metrics = {}, {}
-    for n_per_class, knn_module in knn_module_dict.items():
-        for t, knn_try in knn_module.items():
-            postprocessors = {
-                **postprocessors,
-                **{(n_per_class, t, k): DictKeysModule([n_per_class, t, k]) for k in knn_try.nb_knn},
-            }
-            metrics = {**metrics, **{(n_per_class, t, k): metric_collection.clone() for k in knn_try.nb_knn}}
-    model_with_knn = torch.nn.Sequential(model, knn_module_dict)
-
-    # ============ evaluation ... ============
-    logger.info("Start the k-NN classification.")
-    _, results_dict = evaluate(model_with_knn, val_dataloader, postprocessors, metrics, device)
-
-    # Averaging the results over the n tries for each value of n_per_class
-    for n_per_class, knn_module in knn_module_dict.items():
-        first_try = list(knn_module.keys())[0]
-        k_list = knn_module[first_try].nb_knn
-        for k in k_list:
-            keys = results_dict[(n_per_class, first_try, k)].keys()  # keys are e.g. `top-1` and `top-5`
-            results_dict[(n_per_class, k)] = {
-                key: torch.mean(torch.stack([results_dict[(n_per_class, t, k)][key] for t in knn_module.keys()]))
-                for key in keys
-            }
-            for t in knn_module.keys():
-                del results_dict[(n_per_class, t, k)]
-
-    return results_dict
-
-
-def eval_knn_with_model(
-    model,
-    output_dir,
-    train_dataset_str="ImageNet:split=TRAIN",
-    val_dataset_str="ImageNet:split=VAL",
-    nb_knn=(10, 20, 100, 200),
-    temperature=0.07,
-    autocast_dtype=torch.float,
-    accuracy_averaging=AccuracyAveraging.MEAN_ACCURACY,
-    transform=None,
-    gather_on_cpu=False,
-    batch_size=256,
-    num_workers=5,
-    n_per_class_list=[-1],
-    n_tries=1,
-):
-    transform = transform or make_classification_eval_transform()
-
-    train_dataset = make_dataset(
-        dataset_str=train_dataset_str,
-        transform=transform,
-    )
-    val_dataset = make_dataset(
-        dataset_str=val_dataset_str,
-        transform=transform,
+    batch_size = neighbors_labels.shape[0]
+    topk_sims_transform = softmax(topk_sims / T, 1)
+    matmul = torch.mul(
+        one_hot(neighbors_labels, num_classes=num_classes),
+        topk_sims_transform.view(batch_size, -1, 1),
     )
 
-    with torch.cuda.amp.autocast(dtype=autocast_dtype):
-        results_dict_knn = eval_knn(
-            model=model,
-            train_dataset=train_dataset,
-            val_dataset=val_dataset,
-            accuracy_averaging=accuracy_averaging,
-            nb_knn=nb_knn,
-            temperature=temperature,
-            batch_size=batch_size,
-            num_workers=num_workers,
-            gather_on_cpu=gather_on_cpu,
-            n_per_class_list=n_per_class_list,
-            n_tries=n_tries,
+    test_labels_dev = test_labels.to(device)
+    results = {}
+    for k in nb_knn:
+        probas = torch.sum(matmul[:, :k, :], 1)
+        _, preds = probas.topk(5, dim=1, largest=True, sorted=True)
+        correct_top1 = (preds[:, 0] == test_labels_dev).float().mean().item() * 100.0
+        correct_top5 = (preds == test_labels_dev.unsqueeze(1)).any(dim=1).float().mean().item() * 100.0
+        results[k] = {"top1": correct_top1, "top5": correct_top5}
+    return results
+
+
+def knn_classify(train_features, train_labels, test_features, test_labels, nb_knn, T, device):
+    """Run kNN classification given pre-extracted features.
+
+    Returns
+    -------
+    results : dict[int, dict[str, float]]
+        {k: {"top1": float, "top5": float}} with accuracy percentages.
+    """
+    num_classes = int(train_labels.max().item()) + 1
+    world_size = dist.get_world_size() if dist.is_available() and dist.is_initialized() else 1
+
+    if world_size == 1:
+        return _compute_knn_single_gpu(
+            train_features, train_labels, test_features, test_labels, nb_knn, T, num_classes, device
         )
 
-    results_dict = {}
-    if distributed.is_main_process():
-        for knn_ in results_dict_knn.keys():
-            top1 = results_dict_knn[knn_]["top-1"].item() * 100.0
-            top5 = results_dict_knn[knn_]["top-5"].item() * 100.0
-            results_dict[f"{knn_} Top 1"] = top1
-            results_dict[f"{knn_} Top 5"] = top5
-            logger.info(f"{knn_} classifier result: Top1: {top1:.2f} Top5: {top5:.2f}")
-
-    metrics_file_path = os.path.join(output_dir, "results_eval_knn.json")
-    with open(metrics_file_path, "a") as f:
-        for k, v in results_dict.items():
-            f.write(json.dumps({k: v}) + "\n")
-
-    if distributed.is_enabled():
-        torch.distributed.barrier()
-    return results_dict
-
-
-def main(args):
-    model, autocast_dtype = setup_and_build_model(args)
-    eval_knn_with_model(
-        model=model,
-        output_dir=args.output_dir,
-        train_dataset_str=args.train_dataset_str,
-        val_dataset_str=args.val_dataset_str,
-        nb_knn=args.nb_knn,
-        temperature=args.temperature,
-        autocast_dtype=autocast_dtype,
-        accuracy_averaging=AccuracyAveraging.MEAN_ACCURACY,
-        transform=None,
-        gather_on_cpu=args.gather_on_cpu,
-        batch_size=args.batch_size,
-        num_workers=5,
-        n_per_class_list=args.n_per_class_list,
-        n_tries=args.n_tries,
+    # Distributed kNN using KnnModule
+    knn_module = KnnModule(
+        train_features=train_features,
+        train_labels=train_labels,
+        nb_knn=nb_knn,
+        T=T,
+        device=device,
+        num_classes=num_classes,
     )
-    return 0
+
+    # Each rank processes its chunk of test features
+    rank = dist.get_rank()
+    test_chunks = test_features.chunk(world_size)
+    test_label_chunks = test_labels.chunk(world_size)
+    test_features_rank = test_chunks[rank].to(device)
+    test_labels_rank = test_label_chunks[rank].to(device)
+
+    probas_for_k = knn_module(test_features_rank)
+
+    results = {}
+    for k in nb_knn:
+        probas = probas_for_k[k]
+        _, preds = probas.topk(5, dim=1, largest=True, sorted=True)
+        correct_top1 = (preds[:, 0] == test_labels_rank).float().sum()
+        correct_top5 = (preds == test_labels_rank.unsqueeze(1)).any(dim=1).float().sum()
+        n_local = torch.tensor(len(test_labels_rank), device=device, dtype=torch.float)
+        # Reduce across ranks
+        dist.all_reduce(correct_top1)
+        dist.all_reduce(correct_top5)
+        dist.all_reduce(n_local)
+        results[k] = {
+            "top1": (correct_top1 / n_local).item() * 100.0,
+            "top5": (correct_top5 / n_local).item() * 100.0,
+        }
+
+    return results
 
 
-if __name__ == "__main__":
-    description = "DINOv2 k-NN evaluation"
-    args_parser = get_args_parser(description=description)
-    args = args_parser.parse_args()
-    sys.exit(main(args))
+def run_knn_probe(
+    target_encoder,
+    dataset,
+    device,
+    train_per_class=100,
+    test_per_class=20,
+    nb_knn=None,
+    temperature=0.07,
+    batch_size=256,
+    seed=0,
+    num_workers=4,
+    use_bfloat16=True,
+):
+    """Run kNN probe on stratified subsets of the training set.
+
+    Parameters
+    ----------
+    target_encoder : nn.Module
+        EMA target encoder (will be used in eval mode).
+    dataset : torch.utils.data.Dataset
+        Training dataset with eval transforms applied.
+    device : torch.device
+        Device for inference.
+    train_per_class : int
+        Number of kNN training samples per class.
+    test_per_class : int
+        Number of kNN test (query) samples per class.
+    nb_knn : list[int], optional
+        List of k values. Default: [10, 20, 100, 200].
+    temperature : float
+        Temperature for kNN softmax voting.
+    batch_size : int
+        Batch size for feature extraction.
+    seed : int
+        Random seed for stratified sampling.
+    num_workers : int
+        Number of data loading workers.
+    use_bfloat16 : bool
+        Whether to use bfloat16 autocast for feature extraction.
+
+    Returns
+    -------
+    results : dict[int, dict[str, float]] or None
+        {k: {"top1": float, "top5": float}} on all ranks.
+        None if the dataset doesn't support kNN probing (no .targets attribute).
+    """
+    if nb_knn is None:
+        nb_knn = [10, 20, 100, 200]
+
+    if not hasattr(dataset, "targets"):
+        logger.warning("Dataset has no .targets attribute; skipping kNN probe.")
+        return None
+
+    # Create stratified, disjoint train and test subsets
+    train_indices, test_indices = create_stratified_split(dataset, train_per_class, test_per_class, seed=seed)
+
+    rank = dist.get_rank() if dist.is_available() and dist.is_initialized() else 0
+
+    logger.info(f"kNN probe: extracting features for {len(train_indices)} train samples...")
+
+    was_training = target_encoder.training
+    target_encoder.eval()
+
+    with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bfloat16):
+        train_features, train_labels = extract_features(
+            target_encoder, dataset, train_indices, batch_size, device, num_workers=num_workers
+        )
+        logger.info(f"kNN probe: extracting features for {len(test_indices)} test samples...")
+        test_features, test_labels = extract_features(
+            target_encoder, dataset, test_indices, batch_size, device, num_workers=num_workers
+        )
+
+    logger.info(f"kNN probe: train features {train_features.shape}, test features {test_features.shape}")
+
+    # Run kNN classification
+    results = knn_classify(
+        train_features=train_features,
+        train_labels=train_labels,
+        test_features=test_features,
+        test_labels=test_labels,
+        nb_knn=nb_knn,
+        T=temperature,
+        device=device,
+    )
+
+    if rank == 0:
+        for k, metrics in sorted(results.items()):
+            logger.info(f"kNN probe: k={k}, top1={metrics['top1']:.2f}%, top5={metrics['top5']:.2f}%")
+
+    if was_training:
+        target_encoder.train()
+
+    return results
