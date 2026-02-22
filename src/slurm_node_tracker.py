@@ -938,6 +938,8 @@ def slurm_error_handler(logger=None, node_tracker=None):
                     # Check if the job is requeueable
                     requeueable = _is_job_requeueable(SLURM_JOB_ID, scontrol_output=scontrol_output)
 
+                    exclude_str = "ExcNodeList was not updated."
+
                     if requeueable is False:
                         _log.warning(
                             f"Job {SLURM_JOB_ID} is not requeueable (Requeue=0)."
@@ -951,16 +953,16 @@ def slurm_error_handler(logger=None, node_tracker=None):
                     else:
                         _log.info(f"Requeuing job {SLURM_JOB_ID}...")
                         exclude_param = node_tracker.get_exclude_param()
-                        if exclude_param:
-                            subprocess.run(
-                                [
-                                    "scontrol",
-                                    "update",
-                                    f"jobid={SLURM_JOB_ID}",
-                                    f"ExcNodeList={exclude_param}",
-                                ]
-                            )
-                        result = subprocess.run(["scontrol", "requeue", SLURM_JOB_ID], capture_output=True, text=True)
+
+                        # Requeue first, then update ExcNodeList.
+                        # scontrol update ExcNodeList only works on PENDING jobs (not RUNNING), so we must requeue to
+                        # transition the job to PENDING first. SLURM adds a delay before the requeued job is eligible
+                        # to run, giving us time to update ExcNodeList.
+                        result = subprocess.run(
+                            ["scontrol", "requeue", SLURM_JOB_ID],
+                            capture_output=True,
+                            text=True,
+                        )
                         if result.returncode != 0:
                             _log.error(f"Failed to requeue job {SLURM_JOB_ID} (rc={result.returncode})")
                             status = "failed (requeue failed)"
@@ -969,6 +971,53 @@ def slurm_error_handler(logger=None, node_tracker=None):
                             requeue_succeeded = True
                             status = "failed and requeued"
                             requeue_str = "and was successfully requeued."
+
+                            # Now the job is PENDING — update ExcNodeList.
+                            # Retry a few times in case the job hasn't fully transitioned to PENDING yet after requeue.
+                            if exclude_param:
+                                n_exc_tries = 4
+                                for attempt in range(n_exc_tries):
+                                    if attempt > 0:
+                                        time.sleep(3)
+                                    upd = subprocess.run(
+                                        [
+                                            "scontrol",
+                                            "update",
+                                            f"jobid={SLURM_JOB_ID}",
+                                            f"ExcNodeList={exclude_param}",
+                                        ],
+                                        capture_output=True,
+                                        text=True,
+                                    )
+                                    upd_output = (upd.stdout.strip() + " " + upd.stderr.strip()).strip()
+                                    if upd.returncode == 0 and not upd_output:
+                                        _log.info(f"Updated ExcNodeList={exclude_param} for job {SLURM_JOB_ID}")
+                                        exclude_str = f"ExcNodeList updated to: {exclude_param}"
+                                        break
+                                    # scontrol may return 0 but print an error/warning.
+                                    # Verify the update by querying the job.
+                                    verify = _query_scontrol_job(SLURM_JOB_ID)
+                                    if verify and f"ExcNodeList={exclude_param}" in verify:
+                                        _log.info(
+                                            f"Updated ExcNodeList={exclude_param} for job {SLURM_JOB_ID}"
+                                            f" (scontrol output: {upd_output!r})"
+                                        )
+                                        exclude_str = f"ExcNodeList updated to: {exclude_param}"
+                                        break
+                                    _log.warning(
+                                        f"ExcNodeList update attempt {attempt + 1}/{n_exc_tries} failed"
+                                        f" (rc={upd.returncode}, output={upd_output!r})"
+                                    )
+                                else:
+                                    _log.error(
+                                        f"Failed to update ExcNodeList for job {SLURM_JOB_ID}"
+                                        f" after {n_exc_tries} attempts. The job may run on excluded nodes."
+                                    )
+                                    exclude_str = (
+                                        f"WARNING: Failed to update ExcNodeList after {n_exc_tries} attempts."
+                                        " The job may run on excluded nodes. To manually fix run:\n"
+                                        f"scontrol update jobid={SLURM_JOB_ID} ExcNodeList={exclude_param}"
+                                    )
 
                     # Send email notification
                     email_addr = _resolve_email_address(SLURM_JOB_ID, scontrol_output=scontrol_output)
@@ -983,6 +1032,7 @@ def slurm_error_handler(logger=None, node_tracker=None):
                             f"Error message: {e}\n"
                             f"\n"
                             f"The job failed on {node} {requeue_str}\n"
+                            f"{exclude_str}\n"
                             f"\n"
                             f"Excluded nodes: {stats.get('excluded_nodes', [])}\n"
                             f"Statistics: {stats}\n"
