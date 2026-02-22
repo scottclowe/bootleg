@@ -1157,193 +1157,7 @@ def slurm_error_handler(logger=None, node_tracker=None, merge_exc_node_list="dyn
             )
             raise
 
-        if is_recoverable_error(e):
-            _log.error(f"Recoverable error detected for job={SLURM_JOB_ID} node={node} error={error_type}")
-            _log.error(f"({error_type}): {e}")
-
-            local_rank = int(os.environ["SLURM_LOCALID"])
-            world_size = int(os.environ["SLURM_NTASKS"])
-            local_size = int(os.environ.get("SLURM_NTASKS_PER_NODE", world_size))
-
-            t_sleep_max = min(local_size, 30)
-            t_sleep = t_sleep_max * local_rank / local_size
-            time.sleep(t_sleep)
-
-            lock_fname = f".{SLURM_JOB_ID}.{node}.lock"
-            requeue_succeeded = False
-
-            with once_lock(lock_fname) as created_lock:
-                if not created_lock:
-                    _log.info(f"Another worker is reporting the failure on {node}")
-                else:
-                    _log.info(f"Recording failure on node {node}")
-                    node_tracker.record_failure([node], job_id=SLURM_JOB_ID, error_type=error_type)
-                    stats = node_tracker.get_statistics()
-                    _log.info(f"Updated failure statistics: {stats}")
-
-                    # Query scontrol once for both requeueability check and email resolution
-                    scontrol_output = _query_scontrol_job(SLURM_JOB_ID)
-
-                    # Check if the job is requeueable
-                    requeueable = _is_job_requeueable(SLURM_JOB_ID, scontrol_output=scontrol_output)
-
-                    exclude_str = "ExcNodeList was not updated."
-
-                    if requeueable is False:
-                        _log.warning(
-                            f"Job {SLURM_JOB_ID} is not requeueable (Requeue=0)."
-                            " Submit with 'sbatch --requeue' to enable automatic requeuing."
-                        )
-                        status = "failed (not requeueable)"
-                        requeue_str = (
-                            "but could not be requeued because the job was not marked as requeueable.\n"
-                            "To enable automatic requeuing on node failures, resubmit with: sbatch --requeue"
-                        )
-                    else:
-                        _log.info(f"Requeuing job {SLURM_JOB_ID}...")
-                        exclude_param = node_tracker.get_exclude_param()
-
-                        # Compute tracked nodes once for dynamic merge (used for both current and pending jobs)
-                        tracked_nodes = None
-                        if merge_exc_node_list == "dynamic":
-                            tracked_nodes = node_tracker.get_all_tracked_nodes()
-
-                        # Requeue first, then update ExcNodeList.
-                        # scontrol update ExcNodeList only works on PENDING jobs (not RUNNING), so we must requeue to
-                        # transition the job to PENDING first. SLURM adds a delay before the requeued job is eligible
-                        # to run, giving us time to update ExcNodeList.
-                        result = subprocess.run(
-                            ["scontrol", "requeue", SLURM_JOB_ID],
-                            capture_output=True,
-                            text=True,
-                        )
-                        if result.returncode != 0:
-                            _log.error(f"Failed to requeue job {SLURM_JOB_ID} (rc={result.returncode})")
-                            status = "FAILED (requeue failed)"
-                            requeue_str = f"but could not be requeued.\nRequeue error: {result.stderr.strip()}"
-                        else:
-                            requeue_succeeded = True
-                            status = "failed and requeued"
-                            requeue_str = "and was successfully requeued."
-
-                            # Now the job is PENDING — update ExcNodeList.
-                            # Retry a few times in case the job hasn't fully transitioned to PENDING yet after requeue.
-                            if exclude_param:
-                                # Compute effective ExcNodeList for this job
-                                effective_param = exclude_param
-                                if merge_exc_node_list == "dynamic" and tracked_nodes is not None:
-                                    existing = _get_job_exc_node_list(SLURM_JOB_ID, scontrol_output=scontrol_output)
-                                    if existing:
-                                        effective_param = _dynamic_merge_exclude_params(
-                                            exclude_param, existing, tracked_nodes
-                                        )
-                                        _log.info(
-                                            f"Dynamic-merged ExcNodeList for job {SLURM_JOB_ID}:"
-                                            f" existing={existing} -> {effective_param}"
-                                        )
-                                elif merge_exc_node_list in ("dynamic", "union"):
-                                    existing = _get_job_exc_node_list(SLURM_JOB_ID, scontrol_output=scontrol_output)
-                                    if existing:
-                                        effective_param = _merge_exclude_params(exclude_param, existing)
-                                        _log.info(
-                                            f"Merged ExcNodeList for job {SLURM_JOB_ID}:"
-                                            f" existing={existing} -> {effective_param}"
-                                        )
-                                # merge_exc_node_list == "overwrite": use exclude_param as-is
-
-                                n_exc_tries = 4
-                                for attempt in range(n_exc_tries):
-                                    if attempt > 0:
-                                        time.sleep(3)
-                                    upd = subprocess.run(
-                                        [
-                                            "scontrol",
-                                            "update",
-                                            f"jobid={SLURM_JOB_ID}",
-                                            f"ExcNodeList={effective_param}",
-                                        ],
-                                        capture_output=True,
-                                        text=True,
-                                    )
-                                    upd_output = (upd.stdout.strip() + " " + upd.stderr.strip()).strip()
-                                    if upd.returncode == 0 and not upd_output:
-                                        _log.info(f"Updated ExcNodeList={effective_param} for job {SLURM_JOB_ID}")
-                                        exclude_str = f"ExcNodeList updated to: {effective_param}"
-                                        break
-                                    # scontrol may return 0 but print an error/warning.
-                                    # Verify the update by querying the job.
-                                    verify = _query_scontrol_job(SLURM_JOB_ID)
-                                    if verify and f"ExcNodeList={effective_param}" in verify:
-                                        _log.info(
-                                            f"Updated ExcNodeList={effective_param} for job {SLURM_JOB_ID}"
-                                            f" (scontrol output: {upd_output!r})"
-                                        )
-                                        exclude_str = f"ExcNodeList updated to: {effective_param}"
-                                        break
-                                    _log.warning(
-                                        f"ExcNodeList update attempt {attempt + 1}/{n_exc_tries} failed"
-                                        f" (rc={upd.returncode}, output={upd_output!r})"
-                                    )
-                                else:
-                                    _log.error(
-                                        f"Failed to update ExcNodeList for job {SLURM_JOB_ID}"
-                                        f" after {n_exc_tries} attempts."
-                                        " The job may run on excluded nodes."
-                                    )
-                                    exclude_str = (
-                                        f"WARNING: Failed to update ExcNodeList"
-                                        f" after {n_exc_tries} attempts."
-                                        " The job may run on excluded nodes."
-                                        " To manually fix run:\nscontrol update"
-                                        f" jobid={SLURM_JOB_ID}"
-                                        f" ExcNodeList={effective_param}"
-                                    )
-
-                    # Propagate ExcNodeList to other pending jobs
-                    if exclude_param:
-                        try:
-                            pending_summary = update_pending_jobs_exclude_list(
-                                exclude_param,
-                                SLURM_JOB_ID,
-                                merge=merge_exc_node_list,
-                                tracked_nodes=tracked_nodes,
-                                logger=_log,
-                            )
-                        except Exception as exc:
-                            pending_summary = f"Error updating ExcNodeList for pending jobs: {exc}"
-                            _log.warning(pending_summary)
-                        exclude_str += "\n" + pending_summary
-
-                    # Send email notification
-                    email_addr = _resolve_email_address(SLURM_JOB_ID, scontrol_output=scontrol_output)
-                    if email_addr:
-                        _send_error_email(
-                            email_addr,
-                            f"[{cluster}] Job {SLURM_JOB_ID} {status}: {error_type} on {node}",
-                            f"Cluster: {cluster}\n"
-                            f"Job ID: {SLURM_JOB_ID}\n"
-                            f"Node: {node}\n"
-                            f"Error type: {error_type}\n"
-                            f"Error message: {e}\n"
-                            f"\n"
-                            f"The job failed on {node} {requeue_str}\n"
-                            f"{exclude_str}\n"
-                            f"\n"
-                            f"Excluded nodes: {stats.get('excluded_nodes', [])}\n"
-                            f"Statistics: {stats}\n"
-                            f"\nTraceback:\n{tb_str}",
-                            logger_instance=_log,
-                        )
-
-                    # Wait before deleting the lock file, to block other workers on the node from reporting the error
-                    time.sleep(t_sleep_max - t_sleep + 5)
-
-            if requeue_succeeded or not created_lock:
-                _log.info("Waiting for job to be requeued.")
-                time.sleep(300)
-            raise
-
-        else:
+        if not is_recoverable_error(e):
             _log.error(f"Unrecoverable error detected for job={SLURM_JOB_ID} node={node} error={error_type}")
             _log.error(f"({error_type}): {e}")
             _log.info("Job will not be requeued")
@@ -1368,6 +1182,189 @@ def slurm_error_handler(logger=None, node_tracker=None, merge_exc_node_list="dyn
 
             subprocess.run(["scancel", SLURM_JOB_ID], check=True)
             raise
+
+        _log.error(f"Recoverable error detected for job={SLURM_JOB_ID} node={node} error={error_type}")
+        _log.error(f"({error_type}): {e}")
+
+        local_rank = int(os.environ["SLURM_LOCALID"])
+        world_size = int(os.environ["SLURM_NTASKS"])
+        local_size = int(os.environ.get("SLURM_NTASKS_PER_NODE", world_size))
+
+        t_sleep_max = min(local_size, 30)
+        t_sleep = t_sleep_max * local_rank / local_size
+        time.sleep(t_sleep)
+
+        lock_fname = f".{SLURM_JOB_ID}.{node}.lock"
+        requeue_succeeded = False
+
+        with once_lock(lock_fname) as created_lock:
+            if not created_lock:
+                _log.info(f"Another worker is reporting the failure on {node}")
+            else:
+                _log.info(f"Recording failure on node {node}")
+                node_tracker.record_failure([node], job_id=SLURM_JOB_ID, error_type=error_type)
+                stats = node_tracker.get_statistics()
+                _log.info(f"Updated failure statistics: {stats}")
+
+                # Query scontrol once for both requeueability check and email resolution
+                scontrol_output = _query_scontrol_job(SLURM_JOB_ID)
+
+                # Check if the job is requeueable
+                requeueable = _is_job_requeueable(SLURM_JOB_ID, scontrol_output=scontrol_output)
+
+                exclude_str = "ExcNodeList was not updated."
+
+                if requeueable is False:
+                    _log.warning(
+                        f"Job {SLURM_JOB_ID} is not requeueable (Requeue=0)."
+                        " Submit with 'sbatch --requeue' to enable automatic requeuing."
+                    )
+                    status = "failed (not requeueable)"
+                    requeue_str = (
+                        "but could not be requeued because the job was not marked as requeueable.\n"
+                        "To enable automatic requeuing on node failures, resubmit with: sbatch --requeue"
+                    )
+                else:
+                    _log.info(f"Requeuing job {SLURM_JOB_ID}...")
+                    exclude_param = node_tracker.get_exclude_param()
+
+                    # Compute tracked nodes once for dynamic merge (used for both current and pending jobs)
+                    tracked_nodes = None
+                    if merge_exc_node_list == "dynamic":
+                        tracked_nodes = node_tracker.get_all_tracked_nodes()
+
+                    # Requeue first, then update ExcNodeList.
+                    # scontrol update ExcNodeList only works on PENDING jobs (not RUNNING), so we must requeue to
+                    # transition the job to PENDING first. SLURM adds a delay before the requeued job is eligible
+                    # to run, giving us time to update ExcNodeList.
+                    result = subprocess.run(
+                        ["scontrol", "requeue", SLURM_JOB_ID],
+                        capture_output=True,
+                        text=True,
+                    )
+                    if result.returncode != 0:
+                        _log.error(f"Failed to requeue job {SLURM_JOB_ID} (rc={result.returncode})")
+                        status = "FAILED (requeue failed)"
+                        requeue_str = f"but could not be requeued.\nRequeue error: {result.stderr.strip()}"
+                    else:
+                        requeue_succeeded = True
+                        status = "failed and requeued"
+                        requeue_str = "and was successfully requeued."
+
+                if requeue_succeeded and exclude_param:
+                    # Now the job is PENDING — update ExcNodeList.
+                    # Retry a few times in case the job hasn't fully transitioned to PENDING yet after requeue.
+                    # Compute effective ExcNodeList for this job
+                    effective_param = exclude_param
+                    if merge_exc_node_list == "dynamic" and tracked_nodes is not None:
+                        existing = _get_job_exc_node_list(SLURM_JOB_ID, scontrol_output=scontrol_output)
+                        if existing:
+                            effective_param = _dynamic_merge_exclude_params(exclude_param, existing, tracked_nodes)
+                            _log.info(
+                                f"Dynamic-merged ExcNodeList for job {SLURM_JOB_ID}:"
+                                f" existing={existing} -> {effective_param}"
+                            )
+                    elif merge_exc_node_list in ("dynamic", "union"):
+                        existing = _get_job_exc_node_list(SLURM_JOB_ID, scontrol_output=scontrol_output)
+                        if existing:
+                            effective_param = _merge_exclude_params(exclude_param, existing)
+                            _log.info(
+                                f"Merged ExcNodeList for job {SLURM_JOB_ID}:"
+                                f" existing={existing} -> {effective_param}"
+                            )
+                    # merge_exc_node_list == "overwrite": use exclude_param as-is
+
+                    n_exc_tries = 4
+                    for attempt in range(n_exc_tries):
+                        if attempt > 0:
+                            time.sleep(3)
+                        upd = subprocess.run(
+                            [
+                                "scontrol",
+                                "update",
+                                f"jobid={SLURM_JOB_ID}",
+                                f"ExcNodeList={effective_param}",
+                            ],
+                            capture_output=True,
+                            text=True,
+                        )
+                        upd_output = (upd.stdout.strip() + " " + upd.stderr.strip()).strip()
+                        if upd.returncode == 0 and not upd_output:
+                            _log.info(f"Updated ExcNodeList={effective_param} for job {SLURM_JOB_ID}")
+                            exclude_str = f"ExcNodeList updated to: {effective_param}"
+                            break
+                        # scontrol may return 0 but print an error/warning.
+                        # Verify the update by querying the job.
+                        verify = _query_scontrol_job(SLURM_JOB_ID)
+                        if verify and f"ExcNodeList={effective_param}" in verify:
+                            _log.info(
+                                f"Updated ExcNodeList={effective_param} for job {SLURM_JOB_ID}"
+                                f" (scontrol output: {upd_output!r})"
+                            )
+                            exclude_str = f"ExcNodeList updated to: {effective_param}"
+                            break
+                        _log.warning(
+                            f"ExcNodeList update attempt {attempt + 1}/{n_exc_tries} failed"
+                            f" (rc={upd.returncode}, output={upd_output!r})"
+                        )
+                    else:
+                        _log.error(
+                            f"Failed to update ExcNodeList for job {SLURM_JOB_ID}"
+                            f" after {n_exc_tries} attempts."
+                            " The job may run on excluded nodes."
+                        )
+                        exclude_str = (
+                            f"WARNING: Failed to update ExcNodeList"
+                            f" after {n_exc_tries} attempts."
+                            " The job may run on excluded nodes."
+                            " To manually fix run:\nscontrol update"
+                            f" jobid={SLURM_JOB_ID}"
+                            f" ExcNodeList={effective_param}"
+                        )
+
+                # Propagate ExcNodeList to other pending jobs
+                if exclude_param:
+                    try:
+                        pending_summary = update_pending_jobs_exclude_list(
+                            exclude_param,
+                            SLURM_JOB_ID,
+                            merge=merge_exc_node_list,
+                            tracked_nodes=tracked_nodes,
+                            logger=_log,
+                        )
+                    except Exception as exc:
+                        pending_summary = f"Error updating ExcNodeList for pending jobs: {exc}"
+                        _log.warning(pending_summary)
+                    exclude_str += "\n" + pending_summary
+
+                # Send email notification
+                email_addr = _resolve_email_address(SLURM_JOB_ID, scontrol_output=scontrol_output)
+                if email_addr:
+                    _send_error_email(
+                        email_addr,
+                        f"[{cluster}] Job {SLURM_JOB_ID} {status}: {error_type} on {node}",
+                        f"Cluster: {cluster}\n"
+                        f"Job ID: {SLURM_JOB_ID}\n"
+                        f"Node: {node}\n"
+                        f"Error type: {error_type}\n"
+                        f"Error message: {e}\n"
+                        f"\n"
+                        f"The job failed on {node} {requeue_str}\n"
+                        f"{exclude_str}\n"
+                        f"\n"
+                        f"Excluded nodes: {stats.get('excluded_nodes', [])}\n"
+                        f"Statistics: {stats}\n"
+                        f"\nTraceback:\n{tb_str}",
+                        logger_instance=_log,
+                    )
+
+                # Wait before deleting the lock file, to block other workers on the node from reporting the error
+                time.sleep(t_sleep_max - t_sleep + 5)
+
+        if requeue_succeeded or not created_lock:
+            _log.info("Waiting for job to be requeued.")
+            time.sleep(300)
+        raise
 
 
 def api():
