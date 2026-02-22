@@ -36,10 +36,15 @@ def _is_image_file(name):
 
 
 def detect_tar_format(tar_path):
-    """Detect whether the tar is nested (tar-of-tars) or flat.
+    """Detect whether the tar is nested (tar-of-tars), flat, or flat without classes.
 
-    Returns ``"nested"`` if the first regular file member is a ``.tar``,
-    ``"flat"`` if it is an image file.
+    Returns
+    -------
+    str
+        ``"nested"`` if the first regular file member is a ``.tar``,
+        ``"flat"`` if it is an image inside a subdirectory,
+        ``"flat_noclasses"`` if it is an image at the archive root (no class
+        subdirectories, e.g. the original ILSVRC2012 val tar).
     """
     with tarfile.open(tar_path, "r:") as tf:
         for member in tf:
@@ -47,7 +52,9 @@ def detect_tar_format(tar_path):
                 if member.name.endswith(".tar"):
                     return "nested"
                 if _is_image_file(member.name):
-                    return "flat"
+                    if "/" in member.name:
+                        return "flat"
+                    return "flat_noclasses"
     raise ValueError(f"Cannot determine tar format for {tar_path}: no .tar or image files found")
 
 
@@ -140,6 +147,115 @@ def _build_index_flat(tar_path):
     }
 
 
+def _find_ilsvrc2012_devkit(tar_path):
+    """Look for the ILSVRC2012 devkit tar near *tar_path*.
+
+    Checks the same directory and one level up, returning the first match
+    or ``None``.
+    """
+    tar_dir = os.path.dirname(os.path.abspath(tar_path))
+    for d in [tar_dir, os.path.dirname(tar_dir)]:
+        candidate = os.path.join(d, "ILSVRC2012_devkit_t12.tar.gz")
+        if os.path.exists(candidate):
+            return candidate
+    return None
+
+
+def _parse_ilsvrc2012_devkit(devkit_path):
+    """Parse the ILSVRC2012 devkit for validation class labels.
+
+    Follows the same ``meta.mat`` parsing logic as
+    ``torchvision.datasets.ImageNet``.
+
+    Parameters
+    ----------
+    devkit_path : str
+        Path to ``ILSVRC2012_devkit_t12.tar.gz``.
+
+    Returns
+    -------
+    val_wnids : list of str
+        WNID for each of the 50 000 validation images (in filename order).
+    """
+    try:
+        from scipy.io import loadmat
+    except ImportError:
+        raise ImportError(
+            "scipy is required to parse the ILSVRC2012 devkit (meta.mat).\nInstall it with: pip install scipy"
+        )
+
+    with tarfile.open(devkit_path, "r:gz") as tf:
+        # -- synset ID -> WNID mapping from meta.mat -----------------
+        meta_fileobj = tf.extractfile("ILSVRC2012_devkit_t12/data/meta.mat")
+        meta = loadmat(meta_fileobj, squeeze_me=True)["synsets"]
+        nums_children = list(zip(*meta))[4]
+        meta = [meta[idx] for idx, num_children in enumerate(nums_children) if num_children == 0]
+        idcs, wnids = list(zip(*meta))[:2]
+        synset_id_to_wnid = {int(sid): str(wnid) for sid, wnid in zip(idcs, wnids)}
+
+        # -- per-image ground truth labels ----------------------------
+        gt_fileobj = tf.extractfile("ILSVRC2012_devkit_t12/data/ILSVRC2012_validation_ground_truth.txt")
+        val_synset_ids = [int(line.strip()) for line in gt_fileobj.readlines()]
+
+    val_wnids = [synset_id_to_wnid[sid] for sid in val_synset_ids]
+    return val_wnids
+
+
+def _build_index_ilsvrc2012_val(tar_path, devkit_path):
+    """Build index for ILSVRC2012 val tar (flat images, no class folders).
+
+    Images in the tar are assigned to classes using ground-truth labels
+    from the devkit and sorted into ImageFolder order (sorted WNIDs, sorted
+    filenames within each WNID).
+    """
+    val_wnids = _parse_ilsvrc2012_devkit(devkit_path)
+
+    # Read image members from the tar
+    logger.info(f"Opening val tar: {tar_path}")
+    image_entries = []  # (filename, offset_data, size)
+    with tarfile.open(tar_path, "r:") as tf:
+        for member in tf.getmembers():
+            if member.isfile() and _is_image_file(member.name):
+                image_entries.append((os.path.basename(member.name), member.offset_data, member.size))
+
+    # Sort by filename so ordering matches the ground truth (images are
+    # numbered ILSVRC2012_val_00000001.JPEG .. _00050000.JPEG)
+    image_entries.sort(key=lambda x: x[0])
+
+    if len(image_entries) != len(val_wnids):
+        raise ValueError(
+            f"Number of images in tar ({len(image_entries)}) does not match " f"ground truth labels ({len(val_wnids)})"
+        )
+
+    # Group by class, then sort within class for ImageFolder ordering
+    classes = sorted(set(val_wnids))
+    class_to_idx = {c: i for i, c in enumerate(classes)}
+
+    class_samples = {c: [] for c in classes}
+    for (filename, offset, size), wnid in zip(image_entries, val_wnids):
+        class_samples[wnid].append((filename, offset, size))
+
+    samples = []
+    filenames = []
+    targets_list = []
+    for class_name in classes:
+        class_idx = class_to_idx[class_name]
+        for filename, offset, size in sorted(class_samples[class_name], key=lambda x: x[0]):
+            samples.append((offset, size, class_idx))
+            filenames.append(f"{class_name}/{filename}")
+            targets_list.append(class_idx)
+
+    logger.info(f"Val index: {len(samples)} images, {len(classes)} classes")
+    return {
+        "version": 1,
+        "samples": samples,
+        "classes": classes,
+        "class_to_idx": class_to_idx,
+        "targets": targets_list,
+        "filenames": filenames,
+    }
+
+
 def verify_tar_index(tar_path, index):
     """Spot-check the index by loading a few samples and decoding them."""
     samples = index["samples"]
@@ -163,7 +279,7 @@ def verify_tar_index(tar_path, index):
                 raise
 
 
-def build_tar_index(tar_path, idx_path=None):
+def build_tar_index(tar_path, idx_path=None, devkit_path=None):
     """Build, verify, and save a pickle index for an uncompressed tar file.
 
     Parameters
@@ -172,6 +288,11 @@ def build_tar_index(tar_path, idx_path=None):
         Path to the uncompressed tar file.
     idx_path : str, optional
         Output path for the index (default: ``tar_path + ".idx"``).
+    devkit_path : str, optional
+        Path to ``ILSVRC2012_devkit_t12.tar.gz``.  Only needed for
+        ILSVRC2012 validation tars (flat images without class folders).
+        If *None*, the devkit is auto-detected in the same or parent
+        directory.
 
     Returns
     -------
@@ -187,8 +308,23 @@ def build_tar_index(tar_path, idx_path=None):
 
     if fmt == "nested":
         index = _build_index_nested(tar_path)
-    else:
+    elif fmt == "flat":
         index = _build_index_flat(tar_path)
+    else:
+        # flat_noclasses — e.g. ILSVRC2012 val tar
+        if devkit_path is None:
+            devkit_path = _find_ilsvrc2012_devkit(tar_path)
+        if devkit_path is None:
+            raise FileNotFoundError(
+                f"Tar file {tar_path} contains flat image files without class folders.\n"
+                "For ILSVRC2012 val, the devkit is needed to determine class labels.\n"
+                "Download ILSVRC2012_devkit_t12.tar.gz from\n"
+                "  https://www.image-net.org/data/ILSVRC/2012/\n"
+                "and place it in the same directory as the tar file, or specify\n"
+                "its path with --devkit."
+            )
+        logger.info(f"Using devkit: {devkit_path}")
+        index = _build_index_ilsvrc2012_val(tar_path, devkit_path)
 
     elapsed = time.time() - start
     logger.info(f"Index built in {elapsed:.1f}s: {len(index['samples'])} samples, {len(index['classes'])} classes")

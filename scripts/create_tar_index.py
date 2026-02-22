@@ -12,6 +12,14 @@ B. **Flat tar** with ``class_name/image.JPEG`` entries::
 
        python scripts/create_tar_index.py imagenet_train.tar
 
+C. **Flat tar without class folders** (original ILSVRC2012 val tar)::
+
+       python scripts/create_tar_index.py ILSVRC2012_img_val.tar
+
+   Requires ``ILSVRC2012_devkit_t12.tar.gz`` in the same directory (or
+   specify ``--devkit``).  Uses the devkit ground-truth labels to assign
+   each image to its class.  Requires ``scipy``.
+
 In both cases the output is a pickle index at ``<tar_path>.idx`` (or the path
 given by ``-o``).  The index stores absolute byte offsets so that the
 :class:`ImageFolderTar` dataset can ``seek()`` + ``read()`` each image in O(1).
@@ -41,6 +49,10 @@ def main():
     )
     parser.add_argument("tar_path", help="Path to the uncompressed tar file")
     parser.add_argument("-o", "--output", help="Output index path (default: TAR_PATH.idx)")
+    parser.add_argument(
+        "--devkit",
+        help="Path to ILSVRC2012_devkit_t12.tar.gz (for val tars without class folders; auto-detected if omitted)",
+    )
     args = parser.parse_args()
 
     tar_path = os.path.expanduser(args.tar_path)
@@ -49,7 +61,8 @@ def main():
         sys.exit(1)
 
     idx_path = args.output or (tar_path + ".idx")
-    build_tar_index(tar_path, idx_path)
+    devkit_path = os.path.expanduser(args.devkit) if args.devkit else None
+    build_tar_index(tar_path, idx_path, devkit_path=devkit_path)
 
 
 if __name__ == "__main__":
