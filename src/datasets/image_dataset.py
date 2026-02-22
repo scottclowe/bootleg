@@ -65,17 +65,37 @@ def make_image_dataset(
     root_path = os.path.expanduser(root_path)
     u_dataset_name = dataset_name.lower().replace("-", "")
     if u_dataset_name in {"in1k", "imagenet1k", "imagenet"}:
-        dataset = ImageNet(
-            root=root_path,
-            image_folder=image_folder,
-            transform=transform,
-            train=training,
-            copy_data=copy_data,
-            index_targets=False,
-        )
-        if subset_file is not None:
-            dataset = ImageNetSubset(dataset, subset_file)
-        logger.info("ImageNet-1k dataset created")
+        suffix = "train" if training else "val"
+        # Check for tar file (multiple naming conventions)
+        tar_candidates = [
+            os.path.join(root_path, f"ILSVRC2012_img_{suffix}.tar"),
+        ]
+        if image_folder is not None:
+            tar_candidates = [
+                os.path.join(root_path, image_folder, f"{suffix}.tar"),
+                os.path.join(root_path, image_folder, f"ILSVRC2012_img_{suffix}.tar"),
+            ] + tar_candidates
+        tar_path = next((p for p in tar_candidates if os.path.exists(p)), None)
+
+        if tar_path is not None:
+            from .imagefolder_tar import ImageFolderTar
+
+            dataset = ImageFolderTar(tar_path=tar_path, transform=transform, copy_data=copy_data)
+            if subset_file is not None:
+                dataset = ImageNetSubset(dataset, subset_file)
+            logger.info(f"ImageNet-1k dataset created (tar: {tar_path})")
+        else:
+            dataset = ImageNet(
+                root=root_path,
+                image_folder=image_folder,
+                transform=transform,
+                train=training,
+                copy_data=copy_data,
+                index_targets=False,
+            )
+            if subset_file is not None:
+                dataset = ImageNetSubset(dataset, subset_file)
+            logger.info("ImageNet-1k dataset created")
     elif u_dataset_name in {"inat21", "inat2021", "inaturalist2021", "inaturalist"}:
         dataset = torchvision.datasets.INaturalist(
             os.path.join(root_path, image_folder),

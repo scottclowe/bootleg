@@ -1,0 +1,392 @@
+"""Map-style dataset backed by an uncompressed tar file with a pickle index.
+
+Drop-in replacement for ``torchvision.datasets.ImageFolder`` that reads
+images from a tar archive using pre-computed byte offsets for O(1) random
+access.  Produces identical sample ordering (sorted class dirs, sorted
+filenames within each class) so the same seed + batch size yields the same
+training trajectory regardless of whether the folder or tar backend is used.
+
+The index file (``tar_path + ".idx"``) is built automatically on first use
+if it does not already exist.  It can also be pre-built with
+``scripts/create_tar_index.py``.
+"""
+
+import io
+import os
+import pickle
+import subprocess
+import tarfile
+import time
+from logging import getLogger
+
+import torch.utils.data
+from PIL import Image
+
+logger = getLogger()
+
+# ------------------------------------------------------------------
+# Index building
+# ------------------------------------------------------------------
+
+IMAGE_EXTENSIONS = {".jpeg", ".jpg", ".png", ".bmp", ".tiff", ".webp"}
+
+
+def _is_image_file(name):
+    return os.path.splitext(name)[1].lower() in IMAGE_EXTENSIONS
+
+
+def detect_tar_format(tar_path):
+    """Detect whether the tar is nested (tar-of-tars) or flat.
+
+    Returns ``"nested"`` if the first regular file member is a ``.tar``,
+    ``"flat"`` if it is an image file.
+    """
+    with tarfile.open(tar_path, "r:") as tf:
+        for member in tf:
+            if member.isfile():
+                if member.name.endswith(".tar"):
+                    return "nested"
+                if _is_image_file(member.name):
+                    return "flat"
+    raise ValueError(f"Cannot determine tar format for {tar_path}: no .tar or image files found")
+
+
+def _build_index_nested(tar_path):
+    """Build index from a nested tar-of-tars (e.g. ILSVRC2012_img_train.tar)."""
+    samples = []
+    filenames = []
+    classes = []
+    class_to_idx = {}
+
+    logger.info(f"Opening outer tar: {tar_path}")
+    with tarfile.open(tar_path, "r:") as outer_tar:
+        inner_tars = sorted(
+            [m for m in outer_tar.getmembers() if m.name.endswith(".tar")],
+            key=lambda m: m.name,
+        )
+        logger.info(f"Found {len(inner_tars)} inner tar files")
+
+        for class_idx, outer_member in enumerate(inner_tars):
+            class_name = os.path.splitext(os.path.basename(outer_member.name))[0]
+            classes.append(class_name)
+            class_to_idx[class_name] = class_idx
+
+            outer_data_offset = outer_member.offset_data
+
+            inner_fileobj = outer_tar.extractfile(outer_member)
+            with tarfile.open(fileobj=inner_fileobj, mode="r:") as inner_tar:
+                image_members = sorted(
+                    [m for m in inner_tar.getmembers() if m.isfile() and _is_image_file(m.name)],
+                    key=lambda m: m.name,
+                )
+                for inner_member in image_members:
+                    abs_offset = outer_data_offset + inner_member.offset_data
+                    size = inner_member.size
+                    filename = f"{class_name}/{os.path.basename(inner_member.name)}"
+                    samples.append((abs_offset, size, class_idx))
+                    filenames.append(filename)
+
+            if (class_idx + 1) % 100 == 0:
+                logger.info(f"  Processed {class_idx + 1}/{len(inner_tars)} classes ({len(samples)} images)")
+
+    targets = [s[2] for s in samples]
+    return {
+        "version": 1,
+        "samples": samples,
+        "classes": classes,
+        "class_to_idx": class_to_idx,
+        "targets": targets,
+        "filenames": filenames,
+    }
+
+
+def _build_index_flat(tar_path):
+    """Build index from a flat tar with ``class_name/image.JPEG`` entries."""
+    class_files = {}  # class_name -> [(basename, offset_data, size)]
+
+    logger.info(f"Opening flat tar: {tar_path}")
+    with tarfile.open(tar_path, "r:") as tf:
+        for member in tf.getmembers():
+            if not member.isfile() or not _is_image_file(member.name):
+                continue
+            parts = member.name.split("/")
+            if len(parts) < 2:
+                continue
+            class_name = parts[-2]
+            basename = parts[-1]
+            if class_name not in class_files:
+                class_files[class_name] = []
+            class_files[class_name].append((basename, member.offset_data, member.size))
+
+    classes = sorted(class_files.keys())
+    class_to_idx = {c: i for i, c in enumerate(classes)}
+
+    samples = []
+    filenames = []
+    for class_name in classes:
+        class_idx = class_to_idx[class_name]
+        for basename, offset, size in sorted(class_files[class_name], key=lambda x: x[0]):
+            samples.append((offset, size, class_idx))
+            filenames.append(f"{class_name}/{basename}")
+
+    targets = [s[2] for s in samples]
+    return {
+        "version": 1,
+        "samples": samples,
+        "classes": classes,
+        "class_to_idx": class_to_idx,
+        "targets": targets,
+        "filenames": filenames,
+    }
+
+
+def verify_tar_index(tar_path, index):
+    """Spot-check the index by loading a few samples and decoding them."""
+    samples = index["samples"]
+    filenames = index["filenames"]
+    check_indices = [0, len(samples) - 1]
+    if len(samples) > 2:
+        check_indices.insert(1, len(samples) // 2)
+
+    logger.info(f"Verifying {len(check_indices)} samples...")
+    with open(tar_path, "rb") as fh:
+        for i in check_indices:
+            offset, size, class_idx = samples[i]
+            fh.seek(offset)
+            buf = fh.read(size)
+            try:
+                img = Image.open(io.BytesIO(buf))
+                img.load()  # force full decode
+                logger.info(f"  [{i}] OK: {filenames[i]} (class={class_idx}, {img.size[0]}x{img.size[1]})")
+            except Exception as e:
+                logger.error(f"  [{i}] FAILED: {filenames[i]} (class={class_idx}): {e}")
+                raise
+
+
+def build_tar_index(tar_path, idx_path=None):
+    """Build, verify, and save a pickle index for an uncompressed tar file.
+
+    Parameters
+    ----------
+    tar_path : str
+        Path to the uncompressed tar file.
+    idx_path : str, optional
+        Output path for the index (default: ``tar_path + ".idx"``).
+
+    Returns
+    -------
+    dict
+        The index dictionary.
+    """
+    if idx_path is None:
+        idx_path = tar_path + ".idx"
+
+    start = time.time()
+    fmt = detect_tar_format(tar_path)
+    logger.info(f"Detected tar format: {fmt}")
+
+    if fmt == "nested":
+        index = _build_index_nested(tar_path)
+    else:
+        index = _build_index_flat(tar_path)
+
+    elapsed = time.time() - start
+    logger.info(f"Index built in {elapsed:.1f}s: {len(index['samples'])} samples, {len(index['classes'])} classes")
+
+    verify_tar_index(tar_path, index)
+
+    with open(idx_path, "wb") as f:
+        pickle.dump(index, f, protocol=pickle.HIGHEST_PROTOCOL)
+
+    idx_size_mb = os.path.getsize(idx_path) / (1024 * 1024)
+    logger.info(f"Index saved to {idx_path} ({idx_size_mb:.1f} MB)")
+
+    return index
+
+
+# ------------------------------------------------------------------
+# Dataset class
+# ------------------------------------------------------------------
+
+
+class ImageFolderTar(torch.utils.data.Dataset):
+    """Dataset that reads images from an uncompressed tar file.
+
+    Parameters
+    ----------
+    tar_path : str
+        Path to the uncompressed tar file.
+    transform : callable, optional
+        Transform applied to PIL images.
+    target_transform : callable, optional
+        Transform applied to integer labels.
+    copy_data : bool
+        If True, copy the tar + index to SLURM local scratch before reading.
+    """
+
+    def __init__(self, tar_path, transform=None, target_transform=None, copy_data=False):
+        self.tar_path = os.path.expanduser(tar_path)
+        self.transform = transform
+        self.target_transform = target_transform
+
+        if copy_data:
+            copied = self._copy_to_scratch()
+            if copied is not None:
+                self.tar_path = copied
+
+        idx_path = self.tar_path + ".idx"
+        if not os.path.exists(idx_path):
+            self._ensure_index(idx_path)
+
+        with open(idx_path, "rb") as f:
+            index = pickle.load(f)
+
+        self._samples = index["samples"]  # list of (abs_offset, size, class_idx)
+        self.classes = index["classes"]
+        self.class_to_idx = index["class_to_idx"]
+        self.targets = index["targets"]
+        self._filenames = index["filenames"]
+
+        # Lazy file handle — opened on first access and re-opened per worker
+        self._fh = None
+        self._pid = None
+
+        # Lazy path-to-index mapping for loader() / ImageNetSubset
+        self._path_to_index = None
+
+    def _ensure_index(self, idx_path):
+        """Build the index if it doesn't exist, with file locking for safety.
+
+        Uses ``filelock.FileLock`` so that when multiple processes (e.g.
+        DDP workers on the same node) hit this path concurrently, only one
+        builds the index and the others wait.
+        """
+        from filelock import FileLock
+
+        lock_path = idx_path + ".lock"
+        logger.info(f"Index not found at {idx_path}, acquiring lock to build...")
+        with FileLock(lock_path, timeout=-1):
+            # Double-check after acquiring lock — another process may have
+            # built the index while we were waiting.
+            if not os.path.exists(idx_path):
+                logger.info(f"Building tar index for {self.tar_path}")
+                build_tar_index(self.tar_path, idx_path)
+            else:
+                logger.info(f"Index was built by another process: {idx_path}")
+
+    @property
+    def root(self):
+        """Virtual root matching ImageFolder convention.
+
+        Returns the tar path without the ``.tar`` extension so that
+        ``os.path.join(root, class_name, filename)`` produces a virtual path
+        that :meth:`loader` can resolve back to the tar index.
+        """
+        if self.tar_path.endswith(".tar"):
+            return self.tar_path[: -len(".tar")]
+        return self.tar_path
+
+    def _get_fh(self):
+        """Return file handle, re-opening after fork for DataLoader workers."""
+        pid = os.getpid()
+        if self._fh is None or self._pid != pid:
+            if self._fh is not None:
+                self._fh.close()
+            self._fh = open(self.tar_path, "rb")
+            self._pid = pid
+        return self._fh
+
+    def __len__(self):
+        return len(self._samples)
+
+    def __getitem__(self, index):
+        offset, size, class_idx = self._samples[index]
+        fh = self._get_fh()
+        fh.seek(offset)
+        buf = fh.read(size)
+        img = Image.open(io.BytesIO(buf)).convert("RGB")
+        if self.transform is not None:
+            img = self.transform(img)
+        if self.target_transform is not None:
+            class_idx = self.target_transform(class_idx)
+        return img, class_idx
+
+    def loader(self, path):
+        """Load an image by its virtual file path.
+
+        Compatible with :class:`ImageNetSubset`, which constructs paths as
+        ``os.path.join(dataset.root, class_name, filename)`` and then calls
+        ``dataset.loader(path)``.
+        """
+        if self._path_to_index is None:
+            self._path_to_index = {fn: i for i, fn in enumerate(self._filenames)}
+
+        # Strip root prefix to get relative path (class_name/filename)
+        root = self.root
+        if path.startswith(root):
+            rel = path[len(root) :]
+            if rel.startswith(os.sep):
+                rel = rel[1:]
+        else:
+            rel = path
+
+        idx = self._path_to_index[rel]
+        offset, size, _ = self._samples[idx]
+        fh = self._get_fh()
+        fh.seek(offset)
+        buf = fh.read(size)
+        return Image.open(io.BytesIO(buf)).convert("RGB")
+
+    # ------------------------------------------------------------------
+    # copy_data: copy tar + index to SLURM local scratch
+    # ------------------------------------------------------------------
+
+    def _copy_to_scratch(self):
+        """Copy tar + index to SLURM local scratch (rank 0 copies, others wait)."""
+        job_id = os.environ.get("SLURM_JOBID")
+        if job_id is None:
+            logger.info("No SLURM_JOBID, will read tar from network path")
+            return None
+
+        local_rank_str = os.environ.get("SLURM_LOCALID")
+        if local_rank_str is None:
+            logger.info("No SLURM_LOCALID, will read tar from network path")
+            return None
+        local_rank = int(local_rank_str)
+
+        target_dir = f"/scratch/slurm_tmpdir/{job_id}/"
+        tar_basename = os.path.basename(self.tar_path)
+        target_tar = os.path.join(target_dir, tar_basename)
+        target_idx = target_tar + ".idx"
+        signal_file = os.path.join(target_dir, f"tar_copy_signal_{tar_basename}.txt")
+
+        if not os.path.exists(target_tar):
+            if local_rank == 0:
+                src_idx = self.tar_path + ".idx"
+                for src, dst in [(self.tar_path, target_tar), (src_idx, target_idx)]:
+                    if os.path.exists(src):
+                        start = time.time()
+                        logger.info(f"Copying {src} -> {dst}")
+                        subprocess.run(["cp", src, dst], check=True)
+                        logger.info(f"Copy took {(time.time() - start) / 60.:.1f} min")
+                with open(signal_file, "w") as f:
+                    f.write("Done copying tar locally.\n")
+            else:
+                while not os.path.exists(signal_file):
+                    time.sleep(60)
+                    logger.info(f"Rank {local_rank}: waiting for tar copy ({signal_file})")
+
+        return target_tar
+
+    def __del__(self):
+        if self._fh is not None:
+            self._fh.close()
+
+    def __repr__(self):
+        return (
+            f"{self.__class__.__name__}(\n"
+            f"  tar_path={self.tar_path},\n"
+            f"  num_samples={len(self)},\n"
+            f"  num_classes={len(self.classes)},\n"
+            f")"
+        )
