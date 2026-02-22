@@ -731,6 +731,59 @@ def _query_scontrol_job(job_id: str) -> Optional[str]:
     return None
 
 
+def _get_job_exc_node_list(job_id: str, scontrol_output: Optional[str] = None) -> Optional[str]:
+    """
+    Parse ExcNodeList from a SLURM job's scontrol output.
+
+    Parameters
+    ----------
+    job_id : str
+        SLURM job ID to query.
+    scontrol_output : str, optional
+        Pre-fetched ``scontrol show job`` output. If None, queries scontrol.
+
+    Returns
+    -------
+    str or None
+        Comma-separated node list, or None if empty/unset.
+    """
+    if scontrol_output is None:
+        scontrol_output = _query_scontrol_job(job_id)
+    if scontrol_output is not None:
+        match = re.search(r"ExcNodeList=(\S+)", scontrol_output)
+        if match:
+            value = match.group(1)
+            if value and value != "(null)":
+                return value
+    return None
+
+
+def _merge_exclude_params(*params: Optional[str]) -> Optional[str]:
+    """
+    Union multiple comma-separated node lists into a single deduplicated, sorted string.
+
+    Parameters
+    ----------
+    *params : str or None
+        Comma-separated node list strings. None values are ignored.
+
+    Returns
+    -------
+    str or None
+        Merged comma-separated node list, or None if the result is empty.
+    """
+    nodes = set()
+    for param in params:
+        if param:
+            for node in param.split(","):
+                node = node.strip()
+                if node:
+                    nodes.add(node)
+    if not nodes:
+        return None
+    return ",".join(sorted(nodes))
+
+
 def _is_job_requeueable(job_id: str, scontrol_output: Optional[str] = None) -> Optional[bool]:
     """
     Check whether a SLURM job is requeueable.
@@ -879,7 +932,7 @@ def _send_error_email(to_address: str, subject: str, body: str, logger_instance=
     return False
 
 
-def update_pending_jobs_exclude_list(exclude_param, current_job_id=None, logger=None):
+def update_pending_jobs_exclude_list(exclude_param, current_job_id=None, merge=False, logger=None):
     """
     Update ExcNodeList on all of the user's other pending SLURM jobs.
 
@@ -893,6 +946,9 @@ def update_pending_jobs_exclude_list(exclude_param, current_job_id=None, logger=
     current_job_id : str, optional
         Job ID to skip (e.g. the caller's own job). If None, all pending
         jobs are updated.
+    merge : bool, default=False
+        If True, union ``exclude_param`` with each job's existing ExcNodeList
+        instead of overwriting it.
     logger : logging.Logger, optional
         Logger instance. If None, uses the module logger.
 
@@ -926,8 +982,14 @@ def update_pending_jobs_exclude_list(exclude_param, current_job_id=None, logger=
     failed = []
     for jid in pending_ids:
         try:
+            effective_param = exclude_param
+            if merge:
+                existing = _get_job_exc_node_list(jid)
+                if existing:
+                    effective_param = _merge_exclude_params(exclude_param, existing)
+                    _log.info(f"Merged ExcNodeList for job {jid}: existing={existing} -> {effective_param}")
             upd = subprocess.run(
-                ["scontrol", "update", f"jobid={jid}", f"ExcNodeList={exclude_param}"],
+                ["scontrol", "update", f"jobid={jid}", f"ExcNodeList={effective_param}"],
                 capture_output=True,
                 text=True,
                 timeout=10,
@@ -935,7 +997,7 @@ def update_pending_jobs_exclude_list(exclude_param, current_job_id=None, logger=
             upd_output = (upd.stdout.strip() + " " + upd.stderr.strip()).strip()
             if upd.returncode == 0 and not upd_output:
                 updated.append(jid)
-                _log.info(f"Updated ExcNodeList={exclude_param} for pending job {jid}")
+                _log.info(f"Updated ExcNodeList={effective_param} for pending job {jid}")
             else:
                 failed.append(jid)
                 _log.warning(
@@ -956,8 +1018,20 @@ def update_pending_jobs_exclude_list(exclude_param, current_job_id=None, logger=
 
 
 @contextmanager
-def slurm_error_handler(logger=None, node_tracker=None):
-    """Context manager for handling SLURM job errors with automatic requeue on hardware errors."""
+def slurm_error_handler(logger=None, node_tracker=None, merge_exc_node_list=False):
+    """
+    Context manager for handling SLURM job errors with automatic requeue on hardware errors.
+
+    Parameters
+    ----------
+    logger : logging.Logger, optional
+        Logger instance. If None, uses the module logger.
+    node_tracker : NodeFailureTracker, optional
+        Tracker instance. If None, creates a default one.
+    merge_exc_node_list : bool, default=False
+        If True, union the tracker's exclude list with each job's existing
+        ExcNodeList instead of overwriting it.
+    """
     _log = logger if logger is not None else logging.getLogger(__name__)
 
     if node_tracker is None:
@@ -1051,6 +1125,17 @@ def slurm_error_handler(logger=None, node_tracker=None):
                             # Now the job is PENDING — update ExcNodeList.
                             # Retry a few times in case the job hasn't fully transitioned to PENDING yet after requeue.
                             if exclude_param:
+                                # Compute effective ExcNodeList for this job
+                                effective_param = exclude_param
+                                if merge_exc_node_list:
+                                    existing = _get_job_exc_node_list(SLURM_JOB_ID, scontrol_output=scontrol_output)
+                                    if existing:
+                                        effective_param = _merge_exclude_params(exclude_param, existing)
+                                        _log.info(
+                                            f"Merged ExcNodeList for job {SLURM_JOB_ID}:"
+                                            f" existing={existing} -> {effective_param}"
+                                        )
+
                                 n_exc_tries = 4
                                 for attempt in range(n_exc_tries):
                                     if attempt > 0:
@@ -1060,25 +1145,25 @@ def slurm_error_handler(logger=None, node_tracker=None):
                                             "scontrol",
                                             "update",
                                             f"jobid={SLURM_JOB_ID}",
-                                            f"ExcNodeList={exclude_param}",
+                                            f"ExcNodeList={effective_param}",
                                         ],
                                         capture_output=True,
                                         text=True,
                                     )
                                     upd_output = (upd.stdout.strip() + " " + upd.stderr.strip()).strip()
                                     if upd.returncode == 0 and not upd_output:
-                                        _log.info(f"Updated ExcNodeList={exclude_param} for job {SLURM_JOB_ID}")
-                                        exclude_str = f"ExcNodeList updated to: {exclude_param}"
+                                        _log.info(f"Updated ExcNodeList={effective_param} for job {SLURM_JOB_ID}")
+                                        exclude_str = f"ExcNodeList updated to: {effective_param}"
                                         break
                                     # scontrol may return 0 but print an error/warning.
                                     # Verify the update by querying the job.
                                     verify = _query_scontrol_job(SLURM_JOB_ID)
-                                    if verify and f"ExcNodeList={exclude_param}" in verify:
+                                    if verify and f"ExcNodeList={effective_param}" in verify:
                                         _log.info(
-                                            f"Updated ExcNodeList={exclude_param} for job {SLURM_JOB_ID}"
+                                            f"Updated ExcNodeList={effective_param} for job {SLURM_JOB_ID}"
                                             f" (scontrol output: {upd_output!r})"
                                         )
-                                        exclude_str = f"ExcNodeList updated to: {exclude_param}"
+                                        exclude_str = f"ExcNodeList updated to: {effective_param}"
                                         break
                                     _log.warning(
                                         f"ExcNodeList update attempt {attempt + 1}/{n_exc_tries} failed"
@@ -1087,18 +1172,24 @@ def slurm_error_handler(logger=None, node_tracker=None):
                                 else:
                                     _log.error(
                                         f"Failed to update ExcNodeList for job {SLURM_JOB_ID}"
-                                        f" after {n_exc_tries} attempts. The job may run on excluded nodes."
+                                        f" after {n_exc_tries} attempts."
+                                        " The job may run on excluded nodes."
                                     )
                                     exclude_str = (
-                                        f"WARNING: Failed to update ExcNodeList after {n_exc_tries} attempts."
-                                        " The job may run on excluded nodes. To manually fix run:\n"
-                                        f"scontrol update jobid={SLURM_JOB_ID} ExcNodeList={exclude_param}"
+                                        f"WARNING: Failed to update ExcNodeList"
+                                        f" after {n_exc_tries} attempts."
+                                        " The job may run on excluded nodes."
+                                        " To manually fix run:\nscontrol update"
+                                        f" jobid={SLURM_JOB_ID}"
+                                        f" ExcNodeList={effective_param}"
                                     )
 
                     # Propagate ExcNodeList to other pending jobs
                     if exclude_param:
                         try:
-                            pending_summary = update_pending_jobs_exclude_list(exclude_param, SLURM_JOB_ID, logger=_log)
+                            pending_summary = update_pending_jobs_exclude_list(
+                                exclude_param, SLURM_JOB_ID, merge=merge_exc_node_list, logger=_log
+                            )
                         except Exception as exc:
                             pending_summary = f"Error updating ExcNodeList for pending jobs: {exc}"
                             _log.warning(pending_summary)
