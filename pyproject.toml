@@ -7,5 +7,6 @@ line-length = 120
 target-version = ["py39"]
 
 [tool.isort]
+profile = "black"
 src_paths = ["evals", "src"]
 known_first_party = ["evals", "src"]
