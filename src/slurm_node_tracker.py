@@ -879,6 +879,82 @@ def _send_error_email(to_address: str, subject: str, body: str, logger_instance=
     return False
 
 
+def update_pending_jobs_exclude_list(exclude_param, current_job_id=None, logger=None):
+    """
+    Update ExcNodeList on all of the user's other pending SLURM jobs.
+
+    This propagates the exclude list to jobs sitting in the queue so they
+    don't get scheduled onto a node that just failed.
+
+    Parameters
+    ----------
+    exclude_param : str
+        Comma-separated node list to set as ExcNodeList.
+    current_job_id : str, optional
+        Job ID to skip (e.g. the caller's own job). If None, all pending
+        jobs are updated.
+    logger : logging.Logger, optional
+        Logger instance. If None, uses the module logger.
+
+    Returns
+    -------
+    str
+        Summary string describing what happened.
+    """
+    _log = logger or logging.getLogger(__name__)
+
+    result = subprocess.run(
+        ["squeue", "--me", "--states=PENDING", "-h", "-o", "%i"],
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    if result.returncode != 0:
+        _log.warning(f"squeue query failed (rc={result.returncode}): {result.stderr.strip()}")
+        return "Could not query pending jobs."
+
+    pending_ids = [jid.strip() for jid in result.stdout.strip().splitlines() if jid.strip()]
+    # Filter out the current job if provided
+    if current_job_id is not None:
+        pending_ids = [jid for jid in pending_ids if jid != str(current_job_id)]
+
+    if not pending_ids:
+        _log.info("No pending jobs to update.")
+        return "No pending jobs to update."
+
+    updated = []
+    failed = []
+    for jid in pending_ids:
+        try:
+            upd = subprocess.run(
+                ["scontrol", "update", f"jobid={jid}", f"ExcNodeList={exclude_param}"],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            upd_output = (upd.stdout.strip() + " " + upd.stderr.strip()).strip()
+            if upd.returncode == 0 and not upd_output:
+                updated.append(jid)
+                _log.info(f"Updated ExcNodeList={exclude_param} for pending job {jid}")
+            else:
+                failed.append(jid)
+                _log.warning(
+                    f"ExcNodeList update for job {jid} may have failed" f" (rc={upd.returncode}, output={upd_output!r})"
+                )
+        except Exception as exc:
+            failed.append(jid)
+            _log.warning(f"ExcNodeList update for job {jid} raised exception: {exc}")
+
+    parts = []
+    if updated:
+        parts.append(f"Updated ExcNodeList on {len(updated)} pending job(s): {', '.join(updated)}")
+    if failed:
+        parts.append(f"Failed to update ExcNodeList on {len(failed)} pending job(s): {', '.join(failed)}")
+    summary = "; ".join(parts) if parts else "No pending jobs for which to update ExcNodeList."
+    _log.info(summary)
+    return summary
+
+
 @contextmanager
 def slurm_error_handler(logger=None, node_tracker=None):
     """Context manager for handling SLURM job errors with automatic requeue on hardware errors."""
@@ -1018,6 +1094,15 @@ def slurm_error_handler(logger=None, node_tracker=None):
                                         " The job may run on excluded nodes. To manually fix run:\n"
                                         f"scontrol update jobid={SLURM_JOB_ID} ExcNodeList={exclude_param}"
                                     )
+
+                    # Propagate ExcNodeList to other pending jobs
+                    if exclude_param:
+                        try:
+                            pending_summary = update_pending_jobs_exclude_list(exclude_param, SLURM_JOB_ID, logger=_log)
+                        except Exception as exc:
+                            pending_summary = f"Error updating ExcNodeList for pending jobs: {exc}"
+                            _log.warning(pending_summary)
+                        exclude_str += "\n" + pending_summary
 
                     # Send email notification
                     email_addr = _resolve_email_address(SLURM_JOB_ID, scontrol_output=scontrol_output)
