@@ -278,17 +278,17 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
     log_weights = args["logging"]["log_weights"] = args["logging"].get("log_weights", True)
 
     # -- KNN PROBE
-    knn_cfg = args.get("knn_probe", {})
-    knn_enabled = knn_cfg.get("enabled", False)
-    knn_every_n_epochs = knn_cfg.get("every_n_epochs", 10)
-    knn_epochs = set(knn_cfg.get("epochs", []))
-    knn_nb_knn = knn_cfg.get("nb_knn", [10, 20, 100, 200])
-    knn_temperature = knn_cfg.get("temperature", 0.07)
-    knn_train_per_class = knn_cfg.get("train_per_class", 100)
-    knn_test_per_class = knn_cfg.get("test_per_class", 20)
-    knn_batch_size = knn_cfg.get("batch_size", 256)
-    knn_seed = knn_cfg.get("seed", 0)
-    knn_num_workers = knn_cfg.get("num_workers", 4)
+    knn_cfg = args.get("knn_monitor", {})
+    knn_enabled = knn_cfg["enabled"] = knn_cfg.get("enabled", False)
+    knn_every_n_epochs = knn_cfg["every_n_epochs"] = knn_cfg.get("every_n_epochs", 10)
+    knn_epochs = knn_cfg["epochs"] = set(knn_cfg.get("epochs", [1, 2, 5]))
+    knn_nb_knn = knn_cfg["nb_knn"] = knn_cfg.get("nb_knn", [1, 2, 5, 10, 20, 50, 100, 200])
+    knn_temperature = knn_cfg["temperature"] = knn_cfg.get("temperature", 0.07)
+    knn_train_per_class = knn_cfg["train_per_class"] = knn_cfg.get("train_per_class", 100)
+    knn_test_per_class = knn_cfg["test_per_class"] = knn_cfg.get("test_per_class", 20)
+    knn_batch_size = knn_cfg["batch_size"] = knn_cfg.get("batch_size", 256)
+    knn_seed = knn_cfg["seed"] = knn_cfg.get("seed", 0)
+    knn_num_workers = knn_cfg["num_workers"] = knn_cfg.get("num_workers", 4)
 
     # -- if folder has no subdir, use the config file name to add one
     if folder and (os.path.sep not in folder.strip(os.path.sep)) and args.get("config_file", False):
@@ -938,6 +938,8 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
     else:
         grad_history = None
 
+    knn_duration = 0
+
     # -- TRAINING LOOP
     for epoch in range(start_epoch, num_epochs):
         # Initialize epoch timer
@@ -1434,6 +1436,9 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
             # Send to wandb
             wandb.log(log_dict, step=total_batches)
 
+        # Time elapsed since the start of the epoch
+        time_epoch = time.time() - t_start_epoch
+
         # -- kNN probe
         if knn_enabled and (
             (epoch + 1) % knn_every_n_epochs == 0 or epoch + 1 == num_epochs or epoch + 1 in knn_epochs
@@ -1466,13 +1471,11 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
             for h in logger.handlers:
                 h.flush()
             # If this isn't the last epoch, check to see if we have time to do another epoch
-            # Time elapsed since the start of the epoch
-            time_epoch = time.time() - t_start_epoch
             # Time elapsed since the job was launched
             time_elapsed = time.time() - _GLOBAL_T0 + 5
             # timeout is in minutes, so we have to convert it to seconds
             time_remaining = (timeout - 2) * 60 - time_elapsed
-            if time_epoch * 1.05 > time_remaining:
+            if (time_epoch + knn_duration) * 1.05 > time_remaining:
                 logger.info(
                     f"Only {time_remaining / 60:.1f} minutes remaining for the job,"
                     f" but an epoch takes {time_epoch / 60:.1f} minutes."

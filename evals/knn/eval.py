@@ -88,7 +88,7 @@ def main(
 
     # -- KNN CONFIG
     args_knn = args_eval.setdefault("knn", {})
-    nb_knn = args_knn["nb_knn"] = args_knn.get("nb_knn", [10, 20, 100, 200])
+    nb_knn = args_knn["nb_knn"] = args_knn.get("nb_knn", [1, 5, 10, 20, 50, 100, 200])
     temperature = args_knn["temperature"] = args_knn.get("temperature", 0.07)
     knn_batch_size = args_knn["batch_size"] = args_knn.get("batch_size", 256)
 
@@ -316,10 +316,10 @@ def main(
 
     # -- Log to wandb
     if use_wandb:
-        log_dict = {"KNN/duration": duration}
+        log_dict = {"kNN/duration": duration}
         for pool_name, pool_results in results.items():
             for k, metrics in sorted(pool_results.items()):
-                log_dict[f"KNN/{pool_name}/top1_k{k}"] = metrics["top1"]
-                log_dict[f"KNN/{pool_name}/top5_k{k}"] = metrics["top5"]
+                log_dict[f"kNN/{pool_name}/top1_k{k}"] = metrics["top1"]
+                log_dict[f"kNN/{pool_name}/top5_k{k}"] = metrics["top5"]
         wandb.log(log_dict)
         wandb.finish()
