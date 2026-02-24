@@ -936,11 +936,18 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
             loss_components = None
             error_bounds = None
         if loss is not None:
-            loss = AllReduce.apply(loss)
+            if dummy_loss is not None:
+                # Loss is only needed for logging, not the backward pass (dummy_loss
+                # handles that). Use async all_reduce to overlap with backward.
+                if dist.is_initialized() and world_size > 1:
+                    loss = loss.contiguous() / world_size
+                    async_handles.append(dist.all_reduce(loss, async_op=True))
+            else:
+                loss = AllReduce.apply(loss)
         if dummy_loss is None:
             dummy_loss = loss
-        [h.wait() for h in async_handles]
-        return dummy_loss, loss, loss_components, error_bounds
+        # Return async_handles for deferred waiting (caller waits after backward)
+        return dummy_loss, loss, loss_components, error_bounds, async_handles
 
     loss_fn = partial(generalized_loss_fn, loss_name=loss_name)
 
@@ -1097,7 +1104,7 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
                     event_end_pred_fwd.record()
 
                 # -- Step 1.5. Loss calculation
-                dummy_loss, loss, loss_components, error_bounds = loss_fn(
+                dummy_loss, loss, loss_components, error_bounds, loss_async_handles = loss_fn(
                     pred, targets, compute_components=decompose_loss, h_individual=targets_individual
                 )
                 if log_timings:
@@ -1200,6 +1207,10 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
                 etime_teacher_ema = -1.0
                 etime_model = -1.0
 
+            # Wait for deferred async all-reduce handles from loss computation
+            # (these were overlapped with the backward pass for efficiency)
+            for h in loss_async_handles:
+                h.wait()
             if loss is not None:
                 loss = float(loss)
                 loss_meter.update(loss)
