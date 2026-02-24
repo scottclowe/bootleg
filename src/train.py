@@ -35,6 +35,7 @@ import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 import torch.nn.functional as F
+import torchvision.utils
 import yaml
 from torch.nn.parallel import DistributedDataParallel
 
@@ -1374,7 +1375,8 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
                     for k in u_target_names:
                         log_dict[f"Pretraining/stepwise/{loss_name_sh}/{k}"] = loss_component_meters[k].val
                     if itr <= log_freq and in_chans <= 3:
-                        log_dict["Pretraining/stepwise/stimuli"] = wandb.Image(imgs_cpu[:8])
+                        grid = torchvision.utils.make_grid(imgs_cpu[:8], normalize=True)
+                        log_dict["Pretraining/stepwise/stimuli"] = wandb.Image(grid.permute(1, 2, 0).numpy())
                     etime_logging = time.time() - t_start_logging + etime_log_stats
                     time_logging_meter.update(etime_logging)
                     log_dict["Pretraining/stepwise/duration/logging"] = etime_logging
