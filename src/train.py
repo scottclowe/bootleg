@@ -1472,9 +1472,8 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
         if knn_enabled and (
             (epoch + 1) % knn_every_n_epochs == 0 or epoch + 1 == num_epochs or epoch + 1 in knn_epochs
         ):
-            t_knn_start = time.time()
             logger.info(f"Running kNN probe at epoch {epoch + 1}...")
-            knn_results = run_knn_probe(
+            knn_results, knn_durations = run_knn_probe(
                 target_encoder=target_encoder,
                 train_loader=knn_train_loader,
                 test_loader=knn_test_loader,
@@ -1485,10 +1484,13 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
                 temperature=knn_temperature,
                 use_bfloat16=use_bfloat16,
             )
-            knn_duration = time.time() - t_knn_start
-            logger.info(f"kNN probe took {knn_duration:.1f}s")
             if use_wandb and knn_results is not None:
-                knn_log = {"Pretraining/epochwise/duration/knn": knn_duration}
+                knn_log = {
+                    "Pretraining/epochwise/duration/knn/overall": knn_durations["total"],
+                    "Pretraining/epochwise/duration/knn/dataloader": knn_durations["dataloader"],
+                    "Pretraining/epochwise/duration/knn/encoder": knn_durations["encoder"],
+                    "Pretraining/epochwise/duration/knn/classify": knn_durations["classify"],
+                }
                 for pool_name, pool_results in knn_results.items():
                     for k_val, metrics in pool_results.items():
                         knn_log[f"Pretraining/epochwise/knn/{pool_name}/top1_k{k_val}"] = metrics["top1"]

@@ -259,18 +259,23 @@ def main(
     logger.info("=" * 60)
 
     t_start = time.time()
+    durations = {"dataloader": 0.0, "encoder": 0.0, "classify": 0.0}
 
     # Extract features
     logger.info("Extracting train (gallery) features...")
     with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bfloat16):
-        train_features_dict = extract_features(encoder, train_loader, device, total_size=train_size)
+        train_features_dict, train_dur = extract_features(encoder, train_loader, device, total_size=train_size)
         logger.info("Extracting val (query) features...")
-        val_features_dict = extract_features(encoder, val_loader, device, total_size=val_size)
+        val_features_dict, val_dur = extract_features(encoder, val_loader, device, total_size=val_size)
+
+    durations["dataloader"] = train_dur["dataloader"] + val_dur["dataloader"]
+    durations["encoder"] = train_dur["encoder"] + val_dur["encoder"]
 
     # Run kNN classification for each pool type
     pool_names = sorted(train_features_dict.keys())
     logger.info(f"Pool types: {pool_names}")
 
+    t_classify_start = time.time()
     results = {}
     for pool_name in pool_names:
         train_features, train_labels = train_features_dict[pool_name]
@@ -292,8 +297,13 @@ def main(
             for k, metrics in sorted(pool_results.items()):
                 logger.info(f"kNN [{pool_name}]: k={k}, top1={metrics['top1']:.2f}%, top5={metrics['top5']:.2f}%")
 
-    duration = time.time() - t_start
-    logger.info(f"kNN evaluation completed in {duration:.1f}s")
+    durations["classify"] = time.time() - t_classify_start
+    durations["total"] = time.time() - t_start
+    logger.info(
+        f"kNN evaluation completed in {durations['total']:.1f}s "
+        f"(dataloader={durations['dataloader']:.1f}s, encoder={durations['encoder']:.1f}s, "
+        f"classify={durations['classify']:.1f}s)"
+    )
 
     # -- Print summary
     if rank == 0:
@@ -316,7 +326,12 @@ def main(
 
     # -- Log to wandb
     if use_wandb:
-        log_dict = {"kNN/duration": duration}
+        log_dict = {
+            "kNN/duration": durations["total"],
+            "kNN/duration/dataloader": durations["dataloader"],
+            "kNN/duration/encoder": durations["encoder"],
+            "kNN/duration/classify": durations["classify"],
+        }
         for pool_name, pool_results in results.items():
             for k, metrics in sorted(pool_results.items()):
                 log_dict[f"kNN/{pool_name}/top1_k{k}"] = metrics["top1"]

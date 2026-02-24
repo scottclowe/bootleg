@@ -8,6 +8,7 @@
 
 
 import logging
+import time
 
 import numpy as np
 import torch
@@ -177,11 +178,19 @@ def extract_features(model, data_loader, device, total_size=None):
     features_dict : dict[str, tuple[Tensor, Tensor]]
         {pool_name: (features, labels)} where features are L2-normalized,
         on CPU.
+    durations : dict[str, float]
+        {"dataloader": float, "encoder": float} in seconds.
     """
     all_pooled = {}  # pool_name -> list of (B, D) tensors
     all_labels = []
+    time_dataloader = 0.0
+    time_encoder = 0.0
 
+    t_batch_start = time.time()
     for imgs, labs in data_loader:
+        t_enc = time.time()
+        time_dataloader += t_enc - t_batch_start
+
         imgs = imgs.to(device, non_blocking=True)
         out = _forward_pre_norm(model, imgs)
 
@@ -195,6 +204,11 @@ def extract_features(model, data_loader, device, total_size=None):
             normed = torch.nn.functional.normalize(feats, dim=-1, p=2)
             all_pooled.setdefault(name, []).append(normed.cpu())
         all_labels.append(labs)
+        time_encoder += time.time() - t_enc
+
+        t_batch_start = time.time()
+
+    durations = {"dataloader": time_dataloader, "encoder": time_encoder}
 
     # Concatenate
     labels = torch.cat(all_labels, dim=0)
@@ -211,7 +225,7 @@ def extract_features(model, data_loader, device, total_size=None):
         labels = _gather_with_dedup(labels, total_size, device)
 
     # Pair each pool's features with the (shared) labels
-    return {name: (feats, labels) for name, feats in features_dict.items()}
+    return {name: (feats, labels) for name, feats in features_dict.items()}, durations
 
 
 def _gather_with_dedup(tensor, total_size, device):
@@ -495,6 +509,9 @@ def run_knn_probe(
     -------
     results : dict[str, dict[int, dict[str, float]]]
         {pool_name: {k: {"top1": float, "top5": float}}} on all ranks.
+    durations : dict[str, float]
+        Component durations in seconds: "dataloader", "encoder",
+        "classify", and "total".
     """
     if nb_knn is None:
         nb_knn = [10, 20, 100, 200]
@@ -504,16 +521,23 @@ def run_knn_probe(
     was_training = target_encoder.training
     target_encoder.eval()
 
+    t_total_start = time.time()
+    durations = {"dataloader": 0.0, "encoder": 0.0, "classify": 0.0}
+
     logger.info(f"kNN probe: extracting train features ({train_size} samples)...")
     with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bfloat16):
-        train_features_dict = extract_features(target_encoder, train_loader, device, total_size=train_size)
+        train_features_dict, train_dur = extract_features(target_encoder, train_loader, device, total_size=train_size)
         logger.info(f"kNN probe: extracting test features ({test_size} samples)...")
-        test_features_dict = extract_features(target_encoder, test_loader, device, total_size=test_size)
+        test_features_dict, test_dur = extract_features(target_encoder, test_loader, device, total_size=test_size)
+
+    durations["dataloader"] = train_dur["dataloader"] + test_dur["dataloader"]
+    durations["encoder"] = train_dur["encoder"] + test_dur["encoder"]
 
     # Run kNN classification for each pool type
     pool_names = sorted(train_features_dict.keys())
     logger.info(f"kNN probe: pool types = {pool_names}")
 
+    t_classify_start = time.time()
     results = {}
     for pool_name in pool_names:
         train_features, train_labels = train_features_dict[pool_name]
@@ -535,7 +559,16 @@ def run_knn_probe(
             for k, metrics in sorted(pool_results.items()):
                 logger.info(f"kNN probe [{pool_name}]: k={k}, top1={metrics['top1']:.2f}%, top5={metrics['top5']:.2f}%")
 
+    durations["classify"] = time.time() - t_classify_start
+    durations["total"] = time.time() - t_total_start
+
+    logger.info(
+        f"kNN probe durations: dataloader={durations['dataloader']:.1f}s, "
+        f"encoder={durations['encoder']:.1f}s, classify={durations['classify']:.1f}s, "
+        f"total={durations['total']:.1f}s"
+    )
+
     if was_training:
         target_encoder.train()
 
-    return results
+    return results, durations
