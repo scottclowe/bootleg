@@ -478,8 +478,10 @@ def main(
             [wds.step() for wds in wd_schedulers]
 
     # Use DDP
-    encoder_ddp = DistributedDataParallel(encoder, static_graph=True)
-    classifiers_ddp = [DistributedDataParallel(classifier, static_graph=True) for classifier in classifiers]
+    encoder_ddp = DistributedDataParallel(encoder, static_graph=True, bucket_cap_mb=100)
+    classifiers_ddp = [
+        DistributedDataParallel(classifier, static_graph=True, bucket_cap_mb=100) for classifier in classifiers
+    ]
 
     # -- make wandb logger
     if use_wandb:

@@ -471,7 +471,9 @@ def main(
     # Use DDP
     # Don't need to use DDP for encoder because it is frozen
     # Add DDP wrapper for all classifier heads
-    classifiers_ddp = [DistributedDataParallel(classifier, static_graph=True) for classifier in classifiers]
+    classifiers_ddp = [
+        DistributedDataParallel(classifier, static_graph=True, bucket_cap_mb=100) for classifier in classifiers
+    ]
 
     # -- make wandb logger
     if use_wandb:

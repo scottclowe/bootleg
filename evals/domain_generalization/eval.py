@@ -172,7 +172,7 @@ def train_and_evaluate_split(
     if hasattr(encoder, "module") and hasattr(encoder.module, "reg_tokens") or hasattr(encoder, "reg_tokens"):
         encoder_kwargs["remove_reg_tokens"] = False
 
-    classifiers_ddp = [DistributedDataParallel(c, static_graph=True) for c in classifiers]
+    classifiers_ddp = [DistributedDataParallel(c, static_graph=True, bucket_cap_mb=100) for c in classifiers]
 
     # Training loop
     for epoch in range(num_epochs):

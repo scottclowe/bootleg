@@ -639,9 +639,21 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
     # single GPU, this GPU worker's device index is always 0, no matter its global rank.
     # We don't need to use DDP wrapper for the target_encoder because we don't take
     # gradients for it.
-    encoder_ddp = DistributedDataParallel(encoder, static_graph=True, device_ids=[device], output_device=device)
+    encoder_ddp = DistributedDataParallel(
+        encoder,
+        static_graph=True,
+        device_ids=[device],
+        output_device=device,
+        bucket_cap_mb=100,  # default is 25
+    )
     if predictor is not None:
-        predictor_ddp = DistributedDataParallel(predictor, static_graph=True, device_ids=[device], output_device=device)
+        predictor_ddp = DistributedDataParallel(
+            predictor,
+            static_graph=True,
+            device_ids=[device],
+            output_device=device,
+            bucket_cap_mb=100,  # default is 25
+        )
     else:
         predictor_ddp = None
 
