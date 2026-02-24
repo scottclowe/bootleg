@@ -300,8 +300,9 @@ def main(
             "kNN/duration/classify": durations["classify"],
         }
         for pool_name, pool_results in results.items():
-            for k, metrics in pool_results.items():
-                log_dict[f"kNN/{pool_name}/{k}/top1"] = metrics["top1"]
-                log_dict[f"kNN/{pool_name}/{k}/top5"] = metrics["top5"]
+            for k_val, metrics in pool_results.items():
+                k_str = f"k{k_val}" if isinstance(k_val, int) else k_val
+                log_dict[f"kNN/{pool_name}/{k_str}/top1"] = metrics["top1"]
+                log_dict[f"kNN/{pool_name}/{k_str}/top5"] = metrics["top5"]
         wandb.log(log_dict)
         wandb.finish()
