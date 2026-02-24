@@ -181,12 +181,13 @@ def launch():
         slurm_dependency=args.dependency,
         slurm_additional_parameters=add_params,
     )
-    if args.mem is not None:
+    if args.mem is not None and args.mem != "0":
         executor.update_parameters(slurm_mem=args.mem)
-    elif args.mem_per_gpu is not None:
+    elif args.mem_per_gpu is not None and args.mem_per_gpu != "0":
         executor.update_parameters(slurm_mem_per_gpu=args.mem_per_gpu)
-    else:
+    elif args.mem is None and args.mem_per_gpu is None:
         executor.update_parameters(slurm_mem_per_gpu="40G")
+    # else: --mem 0 or --mem-per-gpu 0 means don't specify memory (e.g. Trillium)
 
     config_fnames = [args.fname]
 

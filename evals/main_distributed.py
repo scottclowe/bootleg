@@ -46,7 +46,7 @@ parser.add_argument("--nodes", type=int, default=1, help="num. nodes to request 
 parser.add_argument("--tasks-per-node", type=int, default=1, help="num. procs to per node")
 group = parser.add_mutually_exclusive_group()
 group.add_argument("--mem", "--mem-per-node", type=str, help="memory per node to request for job")
-group.add_argument("--mem-per-gpu", type=str, default="40G", help="memory per gpu to request for job")
+group.add_argument("--mem-per-gpu", type=str, help="memory per gpu to request for job")
 parser.add_argument("--cpus-per-task", type=int, default=8, help="num. cpus to request for each task")
 parser.add_argument("--gres", type=str, help="generic resources to request for job, e.g. gpu:a40:2")
 parser.add_argument("--qos", type=str, help="quality of service to request for job")
@@ -171,12 +171,13 @@ def launch_evals_with_parsed_args(
         slurm_additional_parameters={"requeue": True},
         **kwargs,
     )
-    if mem_per_node is not None:
+    if mem_per_node is not None and mem_per_node != "0":
         executor.update_parameters(slurm_mem=mem_per_node)
-    elif mem_per_gpu is not None:
+    elif mem_per_gpu is not None and mem_per_gpu != "0":
         executor.update_parameters(slurm_mem_per_gpu=mem_per_gpu)
-    else:
+    elif mem_per_node is None and mem_per_gpu is None:
         executor.update_parameters(slurm_mem_per_gpu="40G")
+    # else: "0" means don't specify memory (e.g. Trillium)
 
     jobs, trainers = [], []
     with executor.batch():
