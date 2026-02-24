@@ -334,7 +334,7 @@ def main(
         }
         for pool_name, pool_results in results.items():
             for k, metrics in sorted(pool_results.items()):
-                log_dict[f"kNN/{pool_name}/top1_k{k}"] = metrics["top1"]
-                log_dict[f"kNN/{pool_name}/top5_k{k}"] = metrics["top5"]
+                log_dict[f"kNN/{pool_name}/k{k}/top1"] = metrics["top1"]
+                log_dict[f"kNN/{pool_name}/k{k}/top5"] = metrics["top5"]
         wandb.log(log_dict)
         wandb.finish()

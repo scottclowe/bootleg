@@ -1493,8 +1493,8 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
                 }
                 for pool_name, pool_results in knn_results.items():
                     for k_val, metrics in pool_results.items():
-                        knn_log[f"Pretraining/epochwise/knn/{pool_name}/top1_k{k_val}"] = metrics["top1"]
-                        knn_log[f"Pretraining/epochwise/knn/{pool_name}/top5_k{k_val}"] = metrics["top5"]
+                        knn_log[f"Pretraining/epochwise/knn/{pool_name}/k{k_val}/top1"] = metrics["top1"]
+                        knn_log[f"Pretraining/epochwise/knn/{pool_name}/k{k_val}/top5"] = metrics["top5"]
                 wandb.log(knn_log, step=total_batches)
 
         if epoch + 1 < num_epochs and timeout is not None:
