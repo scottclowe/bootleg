@@ -88,6 +88,23 @@ def create_stratified_split(dataset, train_per_class, test_per_class, seed=0):
     return train_indices, test_indices
 
 
+class _CachedLoader:
+    """Lightweight iterable that replays pre-loaded (imgs, labels) batches from CPU memory.
+
+    Images are stored in float16 to halve memory usage and yielded as float32.
+    """
+
+    def __init__(self, batches):
+        self._batches = batches  # list of (imgs_half, labels)
+
+    def __iter__(self):
+        for imgs, labels in self._batches:
+            yield imgs.float(), labels
+
+    def __len__(self):
+        return len(self._batches)
+
+
 def _get_num_prefix_tokens(model):
     """Get number of prefix tokens (CLS + register) from a model."""
     num_prefix = getattr(model, "num_prefix_tokens", None)
@@ -239,8 +256,8 @@ def _gather_with_dedup(tensor, total_size, device):
     return gathered.cpu()
 
 
-def make_knn_dataloaders(dataset, train_per_class, test_per_class, batch_size, seed=0, num_workers=4):
-    """Create persistent kNN train/test dataloaders from stratified subsets.
+def make_knn_dataloaders(dataset, train_per_class, test_per_class, batch_size, seed=0, num_workers=4, cache=False):
+    """Create kNN train/test dataloaders from stratified subsets.
 
     Parameters
     ----------
@@ -256,13 +273,17 @@ def make_knn_dataloaders(dataset, train_per_class, test_per_class, batch_size, s
         Random seed for stratified sampling.
     num_workers : int
         Number of data loading workers.
+    cache : bool
+        If True, pre-iterate the DataLoaders once and cache all batches
+        in CPU memory (as float16).  Subsequent iterations are instant
+        (no disk I/O or transforms).  Default: False.
 
     Returns
     -------
-    train_loader : DataLoader
-        Persistent DataLoader for kNN training subset.
-    test_loader : DataLoader
-        Persistent DataLoader for kNN test subset.
+    train_loader : DataLoader or _CachedLoader
+        DataLoader (or cached replay) for kNN training subset.
+    test_loader : DataLoader or _CachedLoader
+        DataLoader (or cached replay) for kNN test subset.
     train_size : int
         Number of training samples (before DistributedSampler padding).
     test_size : int
@@ -290,9 +311,18 @@ def make_knn_dataloaders(dataset, train_per_class, test_per_class, batch_size, s
             num_workers=num_workers,
             pin_memory=True,
             drop_last=False,
-            persistent_workers=num_workers > 0,
+            persistent_workers=not cache and num_workers > 0,
         )
         loaders.append(loader)
+
+    if cache:
+        logger.info("Pre-caching kNN batches into CPU memory...")
+        cached_loaders = []
+        for loader in loaders:
+            batches = [(imgs.half(), labels) for imgs, labels in loader]
+            cached_loaders.append(_CachedLoader(batches))
+        del loaders
+        return cached_loaders[0], cached_loaders[1], len(train_indices), len(test_indices)
 
     return loaders[0], loaders[1], len(train_indices), len(test_indices)
 

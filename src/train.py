@@ -291,6 +291,7 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
     knn_batch_size = knn_cfg["batch_size"] = knn_cfg.get("batch_size", 256)
     knn_seed = knn_cfg["seed"] = knn_cfg.get("seed", 0)
     knn_num_workers = knn_cfg["num_workers"] = knn_cfg.get("num_workers", 4)
+    knn_cache = knn_cfg["cache"] = knn_cfg.get("cache", True)
 
     # -- if folder has no subdir, use the config file name to add one
     if folder and (os.path.sep not in folder.strip(os.path.sep)) and args.get("config_file", False):
@@ -583,6 +584,7 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
             knn_batch_size,
             seed=knn_seed,
             num_workers=knn_num_workers,
+            cache=knn_cache,
         )
         logger.info(f"kNN eval: {knn_train_size} train, {knn_test_size} test samples, persistent loaders created")
 
