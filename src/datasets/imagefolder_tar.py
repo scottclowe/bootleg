@@ -16,6 +16,7 @@ import os
 import pickle
 import subprocess
 import tarfile
+import threading
 import time
 from logging import getLogger
 
@@ -345,6 +346,21 @@ def build_tar_index(tar_path, idx_path=None, devkit_path=None):
 # ------------------------------------------------------------------
 
 
+def _background_copy_fn(src_tar, src_idx, dst_tar, dst_idx, signal_file):
+    """Copy tar + index to local scratch in a background thread."""
+    try:
+        start = time.time()
+        logger.info(f"Background copy started: {src_tar} -> {dst_tar}")
+        subprocess.run(["cp", src_tar, dst_tar], check=True)
+        if os.path.exists(src_idx):
+            subprocess.run(["cp", src_idx, dst_idx], check=True)
+        with open(signal_file, "w") as f:
+            f.write("done\n")
+        logger.info(f"Background copy complete ({(time.time() - start) / 60.:.1f} min)")
+    except Exception:
+        logger.exception("Background copy failed, will continue reading from network path")
+
+
 class ImageFolderTar(torch.utils.data.Dataset):
     """Dataset that reads images from an uncompressed tar file.
 
@@ -357,18 +373,24 @@ class ImageFolderTar(torch.utils.data.Dataset):
     target_transform : callable, optional
         Transform applied to integer labels.
     copy_data : bool
-        If True, copy the tar + index to SLURM local scratch before reading.
+        If True, copy the tar + index to SLURM local scratch in the
+        background.  Training starts immediately from the network path
+        and transparently switches to the local copy once it is ready.
     """
 
     def __init__(self, tar_path, transform=None, target_transform=None, copy_data=False):
         self.tar_path = os.path.expanduser(tar_path)
+        self._original_tar_path = self.tar_path
         self.transform = transform
         self.target_transform = target_transform
 
+        # Background copy state (set before fork, read by workers)
+        self._local_tar_path = None
+        self._copy_done_signal = None
+        self._copy_switched = False
+
         if copy_data:
-            copied = self._copy_to_scratch()
-            if copied is not None:
-                self.tar_path = copied
+            self._init_background_copy()
 
         idx_path = self.tar_path + ".idx"
         if not os.path.exists(idx_path):
@@ -414,17 +436,31 @@ class ImageFolderTar(torch.utils.data.Dataset):
     def root(self):
         """Virtual root matching ImageFolder convention.
 
-        Returns the tar path without the ``.tar`` extension so that
-        ``os.path.join(root, class_name, filename)`` produces a virtual path
-        that :meth:`loader` can resolve back to the tar index.
+        Always derived from the original tar path (not the local copy) so
+        that :class:`ImageNetSubset` paths resolve consistently even after
+        a background copy switches the I/O path.
         """
-        if self.tar_path.endswith(".tar"):
-            return self.tar_path[: -len(".tar")]
-        return self.tar_path
+        p = self._original_tar_path
+        if p.endswith(".tar"):
+            return p[: -len(".tar")]
+        return p
 
     def _get_fh(self):
-        """Return file handle, re-opening after fork for DataLoader workers."""
+        """Return file handle, re-opening after fork or background copy completion."""
         pid = os.getpid()
+
+        # Check if background copy completed and switch to local path.
+        # The signal file lives on local NVMe so this stat() is ~free.
+        if self._local_tar_path is not None and not self._copy_switched:
+            if os.path.exists(self._copy_done_signal):
+                logger.info(f"Switching to local tar: {self._local_tar_path}")
+                self.tar_path = self._local_tar_path
+                self._copy_switched = True
+                if self._fh is not None:
+                    self._fh.close()
+                    self._fh = None
+                self._pid = None
+
         if self._fh is None or self._pid != pid:
             if self._fh is not None:
                 self._fh.close()
@@ -474,45 +510,49 @@ class ImageFolderTar(torch.utils.data.Dataset):
         return Image.open(io.BytesIO(buf)).convert("RGB")
 
     # ------------------------------------------------------------------
-    # copy_data: copy tar + index to SLURM local scratch
+    # copy_data: background copy to SLURM local scratch
     # ------------------------------------------------------------------
 
-    def _copy_to_scratch(self):
-        """Copy tar + index to SLURM local scratch (rank 0 copies, others wait)."""
-        job_id = os.environ.get("SLURM_JOBID")
-        if job_id is None:
-            logger.info("No SLURM_JOBID, will read tar from network path")
-            return None
+    def _init_background_copy(self):
+        """Start background copy of tar + index to SLURM local scratch.
 
+        Training begins immediately reading from the network path.  When the
+        copy finishes (signalled by a marker file on local scratch), each
+        DataLoader worker transparently switches to the local copy on its
+        next :meth:`_get_fh` call.
+        """
+        job_id = os.environ.get("SLURM_JOBID")
         local_rank_str = os.environ.get("SLURM_LOCALID")
-        if local_rank_str is None:
-            logger.info("No SLURM_LOCALID, will read tar from network path")
-            return None
+        if job_id is None or local_rank_str is None:
+            logger.info("No SLURM_JOBID/SLURM_LOCALID, reading from network path")
+            return
         local_rank = int(local_rank_str)
 
         target_dir = f"/scratch/slurm_tmpdir/{job_id}/"
         tar_basename = os.path.basename(self.tar_path)
         target_tar = os.path.join(target_dir, tar_basename)
-        target_idx = target_tar + ".idx"
-        signal_file = os.path.join(target_dir, f"tar_copy_signal_{tar_basename}.txt")
+        signal_file = os.path.join(target_dir, f"tar_copy_done_{tar_basename}")
 
-        if not os.path.exists(target_tar):
-            if local_rank == 0:
-                src_idx = self.tar_path + ".idx"
-                for src, dst in [(self.tar_path, target_tar), (src_idx, target_idx)]:
-                    if os.path.exists(src):
-                        start = time.time()
-                        logger.info(f"Copying {src} -> {dst}")
-                        subprocess.run(["cp", src, dst], check=True)
-                        logger.info(f"Copy took {(time.time() - start) / 60.:.1f} min")
-                with open(signal_file, "w") as f:
-                    f.write("Done copying tar locally.\n")
-            else:
-                while not os.path.exists(signal_file):
-                    time.sleep(60)
-                    logger.info(f"Rank {local_rank}: waiting for tar copy ({signal_file})")
+        self._local_tar_path = target_tar
+        self._copy_done_signal = signal_file
 
-        return target_tar
+        # Already copied (e.g. resumed job or another dataset instance)
+        if os.path.exists(signal_file):
+            logger.info(f"Local copy already exists: {target_tar}")
+            self.tar_path = target_tar
+            self._copy_switched = True
+            return
+
+        if local_rank == 0:
+            src_idx = self.tar_path + ".idx"
+            thread = threading.Thread(
+                target=_background_copy_fn,
+                args=(self.tar_path, src_idx, target_tar, target_tar + ".idx", signal_file),
+                daemon=True,
+            )
+            thread.start()
+        else:
+            logger.info(f"Rank {local_rank}: will switch to local tar when copy completes")
 
     def __del__(self):
         if self._fh is not None:
