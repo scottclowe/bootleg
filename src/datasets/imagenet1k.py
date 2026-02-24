@@ -148,6 +148,10 @@ def copy_imgnt_locally(
             return None
 
     source_file = os.path.join(root, tar_file)
+    if not os.path.exists(source_file):
+        logger.info(f"Tar file {source_file} not found, will load directly from network file")
+        return None
+
     slurm_tmpdir = os.environ.get("SLURM_TMPDIR")
     if slurm_tmpdir and os.path.isdir(slurm_tmpdir):
         target = slurm_tmpdir
@@ -166,7 +170,7 @@ def copy_imgnt_locally(
             for cmnd in commands:
                 start_time = time.time()
                 logger.info(f"Executing {cmnd}")
-                subprocess.run(cmnd)
+                subprocess.run(cmnd, check=True)
                 logger.info(f"Cmnd took {(time.time()-start_time)/60.} min.")
             with open(tmp_sgnl_file, "+w") as f:
                 print("Done copying locally.", file=f)
