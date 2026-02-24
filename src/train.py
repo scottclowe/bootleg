@@ -268,7 +268,7 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
     folder = args["logging"]["folder"]
     tag = args["logging"]["write_tag"]
     checkpoint_freq = args["logging"]["checkpoint_freq"] = args["logging"].get("checkpoint_freq", 300)
-    log_freq = args["logging"]["log_freq"] = args["logging"].get("log_freq", 10)
+    log_freq = args["logging"]["log_freq"] = args["logging"].get("log_freq", 20)
     use_wandb = args["logging"]["use_wandb"] = args["logging"].get("use_wandb", False)
     decompose_loss_every_step = args["logging"]["decompose_loss_every_step"] = args["logging"].get(
         "decompose_loss_every_step", loss_name != "mse_loss_no_forward"
