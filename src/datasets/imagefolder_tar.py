@@ -469,6 +469,11 @@ class ImageFolderTar(torch.utils.data.Dataset):
                 build_tar_index(self.tar_path, idx_path)
             else:
                 logger.info(f"Index was built by another process: {idx_path}")
+        # Clean up the lock file now that the index exists.
+        try:
+            os.remove(lock_path)
+        except OSError:
+            pass
 
     @property
     def root(self):
