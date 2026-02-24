@@ -276,6 +276,7 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
     log_timings = args["logging"]["log_timings"] = args["logging"].get("log_timings", True)
     log_gradients = args["logging"]["log_gradients"] = args["logging"].get("log_gradients", True)
     log_weights = args["logging"]["log_weights"] = args["logging"].get("log_weights", True)
+    log_activations = args["logging"]["log_activations"] = args["logging"].get("log_activations", True)
 
     # -- KNN PROBE
     knn_cfg = args.get("knn_monitor", {})
@@ -1269,32 +1270,33 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
                     )
 
                 # Compute activation/target stats on all ranks for epoch-wise averaging
-                with torch.no_grad():
-                    _target_stats = compute_activation_stats(targets)
-                    for _sn, _sv in _target_stats.items():
-                        _key = f"target/{_sn}"
-                        if _key not in activation_stat_meters:
-                            activation_stat_meters[_key] = AverageMeter()
-                        activation_stat_meters[_key].update(_sv)
-                    if num_target_groups == 1 and target_combine_method != "average":
-                        _embed_dim = target_encoder.embed_dim
-                        _block_names = target_names[0]
-                        _chunks = targets.split(_embed_dim, dim=-1)
-                        for _bn, _chunk in zip(_block_names, _chunks):
-                            _bstats = compute_activation_stats(_chunk)
-                            for _sn, _sv in _bstats.items():
-                                _key = f"target/{_sn}/{_bn}"
-                                if _key not in activation_stat_meters:
-                                    activation_stat_meters[_key] = AverageMeter()
-                                activation_stat_meters[_key].update(_sv)
-                    for _bn in u_target_names:
-                        if _bn in hs and hs[_bn].numel() > 0:
-                            _raw_stats = compute_activation_stats(hs[_bn])
-                            for _sn, _sv in _raw_stats.items():
-                                _key = f"activation/{_sn}/{_bn}"
-                                if _key not in activation_stat_meters:
-                                    activation_stat_meters[_key] = AverageMeter()
-                                activation_stat_meters[_key].update(_sv)
+                if log_activations:
+                    with torch.no_grad():
+                        _target_stats = compute_activation_stats(targets)
+                        for _sn, _sv in _target_stats.items():
+                            _key = f"target/{_sn}"
+                            if _key not in activation_stat_meters:
+                                activation_stat_meters[_key] = AverageMeter()
+                            activation_stat_meters[_key].update(_sv)
+                        if num_target_groups == 1 and target_combine_method != "average":
+                            _embed_dim = target_encoder.embed_dim
+                            _block_names = target_names[0]
+                            _chunks = targets.split(_embed_dim, dim=-1)
+                            for _bn, _chunk in zip(_block_names, _chunks):
+                                _bstats = compute_activation_stats(_chunk)
+                                for _sn, _sv in _bstats.items():
+                                    _key = f"target/{_sn}/{_bn}"
+                                    if _key not in activation_stat_meters:
+                                        activation_stat_meters[_key] = AverageMeter()
+                                    activation_stat_meters[_key].update(_sv)
+                        for _bn in u_target_names:
+                            if _bn in hs and hs[_bn].numel() > 0:
+                                _raw_stats = compute_activation_stats(hs[_bn])
+                                for _sn, _sv in _raw_stats.items():
+                                    _key = f"activation/{_sn}/{_bn}"
+                                    if _key not in activation_stat_meters:
+                                        activation_stat_meters[_key] = AverageMeter()
+                                    activation_stat_meters[_key].update(_sv)
 
                 if use_wandb:
                     # Epoch progress interpolates smoothly between epochs
@@ -1363,8 +1365,9 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
                     with torch.no_grad():
                         log_dict["Pretraining/stepwise/target/min"] = targets.min()
                         log_dict["Pretraining/stepwise/target/max"] = targets.max()
-                        for _key, _meter in activation_stat_meters.items():
-                            log_dict[f"Pretraining/stepwise/{_key}"] = _meter.val
+                        if log_activations:
+                            for _key, _meter in activation_stat_meters.items():
+                                log_dict[f"Pretraining/stepwise/{_key}"] = _meter.val
                     if error_bounds is not None:
                         log_dict["Pretraining/stepwise/error/min"] = error_bounds[0]
                         log_dict["Pretraining/stepwise/error/max"] = error_bounds[1]
@@ -1444,8 +1447,9 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
             for k in u_target_names:
                 log_dict[f"Pretraining/epochwise/{loss_name_sh}/{k}"] = loss_component_meters[k].avg
             # Epoch-averaged activation/target stats
-            for _key, _meter in activation_stat_meters.items():
-                log_dict[f"Pretraining/epochwise/{_key}"] = _meter.avg
+            if log_activations:
+                for _key, _meter in activation_stat_meters.items():
+                    log_dict[f"Pretraining/epochwise/{_key}"] = _meter.avg
             # Per-block per-component weight norms (epochwise only)
             if log_weights:
                 _ws = weight_logger(encoder.named_parameters())
