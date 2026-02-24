@@ -14,6 +14,7 @@ if it does not already exist.  It can also be pre-built with
 import io
 import os
 import pickle
+import shutil
 import subprocess
 import tarfile
 import threading
@@ -346,6 +347,42 @@ def build_tar_index(tar_path, idx_path=None, devkit_path=None):
 # ------------------------------------------------------------------
 
 
+def _find_local_scratch():
+    """Find a node-local scratch directory for the current job.
+
+    Checks, in order:
+
+    1. ``SLURM_TMPDIR`` — the standard Slurm per-job local scratch
+    2. ``TMPDIR`` — only if it differs from ``/tmp`` (to avoid small tmpfs)
+
+    Returns the path if a writable directory is found, otherwise ``None``.
+    """
+    # 1. Standard Slurm env var (set on most clusters)
+    slurm_tmpdir = os.environ.get("SLURM_TMPDIR")
+    if slurm_tmpdir and os.path.isdir(slurm_tmpdir):
+        return slurm_tmpdir
+
+    # 2. TMPDIR, but only if it's a real local disk (not /tmp which is
+    #    often a small tmpfs unsuitable for 140 GB tars)
+    tmpdir = os.environ.get("TMPDIR")
+    if tmpdir and tmpdir != "/tmp" and os.path.isdir(tmpdir):
+        return tmpdir
+
+    return None
+
+
+def _get_local_rank():
+    """Return the local rank within this node, or ``None`` if unavailable.
+
+    Checks ``SLURM_LOCALID`` (Slurm) then ``LOCAL_RANK`` (torchrun).
+    """
+    for var in ("SLURM_LOCALID", "LOCAL_RANK"):
+        val = os.environ.get(var)
+        if val is not None:
+            return int(val)
+    return None
+
+
 def _background_copy_fn(src_tar, src_idx, dst_tar, dst_idx, signal_file):
     """Copy tar + index to local scratch in a background thread."""
     try:
@@ -373,9 +410,10 @@ class ImageFolderTar(torch.utils.data.Dataset):
     target_transform : callable, optional
         Transform applied to integer labels.
     copy_data : bool
-        If True, copy the tar + index to SLURM local scratch in the
-        background.  Training starts immediately from the network path
-        and transparently switches to the local copy once it is ready.
+        If True and node-local scratch storage is detected, copy the tar +
+        index there in the background.  Training starts immediately from
+        the network path and transparently switches to the local copy once
+        it is ready.  If no local scratch is found, silently skipped.
     """
 
     def __init__(self, tar_path, transform=None, target_transform=None, copy_data=False):
@@ -514,21 +552,38 @@ class ImageFolderTar(torch.utils.data.Dataset):
     # ------------------------------------------------------------------
 
     def _init_background_copy(self):
-        """Start background copy of tar + index to SLURM local scratch.
+        """Start background copy of tar + index to node-local scratch.
 
         Training begins immediately reading from the network path.  When the
         copy finishes (signalled by a marker file on local scratch), each
         DataLoader worker transparently switches to the local copy on its
         next :meth:`_get_fh` call.
-        """
-        job_id = os.environ.get("SLURM_JOBID")
-        local_rank_str = os.environ.get("SLURM_LOCALID")
-        if job_id is None or local_rank_str is None:
-            logger.info("No SLURM_JOBID/SLURM_LOCALID, reading from network path")
-            return
-        local_rank = int(local_rank_str)
 
-        target_dir = f"/scratch/slurm_tmpdir/{job_id}/"
+        The local scratch directory is auto-detected via
+        :func:`_find_local_scratch`.  If no suitable directory is found, the
+        copy is silently skipped.
+        """
+        target_dir = _find_local_scratch()
+        if target_dir is None:
+            logger.info("No local scratch directory found, reading from network path")
+            return
+
+        # Check that there is enough free space for the tar (+ index)
+        tar_size = os.path.getsize(self.tar_path)
+        idx_path = self.tar_path + ".idx"
+        idx_size = os.path.getsize(idx_path) if os.path.exists(idx_path) else 0
+        needed = tar_size + idx_size
+        free = shutil.disk_usage(target_dir).free
+        if free < needed:
+            logger.info(
+                f"Not enough space on {target_dir} for local copy "
+                f"({free / 1e9:.1f} GB free, {needed / 1e9:.1f} GB needed), "
+                f"reading from network path"
+            )
+            return
+
+        local_rank = _get_local_rank()
+
         tar_basename = os.path.basename(self.tar_path)
         target_tar = os.path.join(target_dir, tar_basename)
         signal_file = os.path.join(target_dir, f"tar_copy_done_{tar_basename}")
@@ -543,7 +598,7 @@ class ImageFolderTar(torch.utils.data.Dataset):
             self._copy_switched = True
             return
 
-        if local_rank == 0:
+        if local_rank is None or local_rank == 0:
             src_idx = self.tar_path + ".idx"
             thread = threading.Thread(
                 target=_background_copy_fn,

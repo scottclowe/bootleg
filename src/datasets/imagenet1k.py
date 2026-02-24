@@ -148,7 +148,12 @@ def copy_imgnt_locally(
             return None
 
     source_file = os.path.join(root, tar_file)
-    target = f"/scratch/slurm_tmpdir/{job_id}/"
+    slurm_tmpdir = os.environ.get("SLURM_TMPDIR")
+    if slurm_tmpdir and os.path.isdir(slurm_tmpdir):
+        target = slurm_tmpdir
+    else:
+        logger.info("No SLURM_TMPDIR, will load directly from network file")
+        return None
     target_file = os.path.join(target, tar_file)
     data_path = os.path.join(target, image_folder, suffix)
     logger.info(f"{source_file}\n{target}\n{target_file}\n{data_path}")
