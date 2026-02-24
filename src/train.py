@@ -1401,7 +1401,7 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
                 [m.sum for m in _epoch_meters] + [m.count for m in _epoch_meters],
                 device=device,
             )
-            dist.all_reduce(_reduce_vals)
+            dist.reduce(_reduce_vals, dst=0)
             for i, m in enumerate(_epoch_meters):
                 m.sum = _reduce_vals[i].item()
                 m.count = _reduce_vals[_n + i].item()
