@@ -10,7 +10,6 @@ no probe classifiers, just encoder → features → kNN.
 """
 
 import os
-import time
 
 try:
     os.environ["CUDA_VISIBLE_DEVICES"] = os.environ["SLURM_LOCALID"]
@@ -29,7 +28,7 @@ import torch.multiprocessing as mp
 from evals._common.helper import init_model
 from evals._common.third_party import load_pretrained_model as load_third_party_model
 from src.datasets.image_dataset import make_image_dataloader
-from src.knn import extract_features, knn_classify, make_knn_eval_transform
+from src.knn import make_knn_eval_transform, run_knn_probe
 from src.utils.distributed import init_distributed
 
 logging.basicConfig()
@@ -258,51 +257,16 @@ def main(
     logger.info("Starting kNN evaluation")
     logger.info("=" * 60)
 
-    t_start = time.time()
-    durations = {"dataloader": 0.0, "encoder": 0.0, "classify": 0.0}
-
-    # Extract features
-    logger.info("Extracting train (gallery) features...")
-    with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bfloat16):
-        train_features_dict, train_dur = extract_features(encoder, train_loader, device, total_size=train_size)
-        logger.info("Extracting val (query) features...")
-        val_features_dict, val_dur = extract_features(encoder, val_loader, device, total_size=val_size)
-
-    durations["dataloader"] = train_dur["dataloader"] + val_dur["dataloader"]
-    durations["encoder"] = train_dur["encoder"] + val_dur["encoder"]
-
-    # Run kNN classification for each pool type
-    pool_names = sorted(train_features_dict.keys())
-    logger.info(f"Pool types: {pool_names}")
-
-    t_classify_start = time.time()
-    results = {}
-    for pool_name in pool_names:
-        train_features, train_labels = train_features_dict[pool_name]
-        val_features, val_labels = val_features_dict[pool_name]
-        logger.info(f"kNN [{pool_name}]: train {train_features.shape}, val {val_features.shape}")
-
-        pool_results = knn_classify(
-            train_features=train_features,
-            train_labels=train_labels,
-            test_features=val_features,
-            test_labels=val_labels,
-            nb_knn=nb_knn,
-            T=temperature,
-            device=device,
-        )
-        results[pool_name] = pool_results
-
-        if rank == 0:
-            for k, metrics in sorted(pool_results.items()):
-                logger.info(f"kNN [{pool_name}]: k={k}, top1={metrics['top1']:.2f}%, top5={metrics['top5']:.2f}%")
-
-    durations["classify"] = time.time() - t_classify_start
-    durations["total"] = time.time() - t_start
-    logger.info(
-        f"kNN evaluation completed in {durations['total']:.1f}s "
-        f"(dataloader={durations['dataloader']:.1f}s, encoder={durations['encoder']:.1f}s, "
-        f"classify={durations['classify']:.1f}s)"
+    results, durations = run_knn_probe(
+        target_encoder=encoder,
+        train_loader=train_loader,
+        test_loader=val_loader,
+        train_size=train_size,
+        test_size=val_size,
+        device=device,
+        nb_knn=nb_knn,
+        temperature=temperature,
+        use_bfloat16=use_bfloat16,
     )
 
     # -- Print summary
@@ -311,8 +275,10 @@ def main(
         logger.info("kNN Results Summary")
         logger.info("=" * 80)
         for pool_name, pool_results in results.items():
-            for k, metrics in sorted(pool_results.items()):
+            for k, metrics in sorted((k, m) for k, m in pool_results.items() if k != "best"):
                 logger.info(f"  {pool_name} k={k}: top1={metrics['top1']:.2f}%, top5={metrics['top5']:.2f}%")
+            best = pool_results["best"]
+            logger.info(f"  {pool_name} best: top1={best['top1']:.2f}%, top5={best['top5']:.2f}%")
 
     # -- Write CSV results
     if rank == 0:
@@ -320,8 +286,9 @@ def main(
         with open(csv_file, "w") as f:
             f.write("pool,k,top1,top5\n")
             for pool_name, pool_results in results.items():
-                for k, metrics in sorted(pool_results.items()):
+                for k, metrics in sorted((k, m) for k, m in pool_results.items() if k != "best"):
                     f.write(f"{pool_name},{k},{metrics['top1']:.4f},{metrics['top5']:.4f}\n")
+                f.write(f"{pool_name},best,{pool_results['best']['top1']:.4f},{pool_results['best']['top5']:.4f}\n")
         logger.info(f"Results written to {csv_file}")
 
     # -- Log to wandb
@@ -333,8 +300,8 @@ def main(
             "kNN/duration/classify": durations["classify"],
         }
         for pool_name, pool_results in results.items():
-            for k, metrics in sorted(pool_results.items()):
-                log_dict[f"kNN/{pool_name}/k{k}/top1"] = metrics["top1"]
-                log_dict[f"kNN/{pool_name}/k{k}/top5"] = metrics["top5"]
+            for k, metrics in pool_results.items():
+                log_dict[f"kNN/{pool_name}/{k}/top1"] = metrics["top1"]
+                log_dict[f"kNN/{pool_name}/{k}/top5"] = metrics["top5"]
         wandb.log(log_dict)
         wandb.finish()
