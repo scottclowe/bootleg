@@ -1154,10 +1154,10 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
             grad_stats = None
             t_start_log_stats = time.time()
             if log_this_step and log_weights:
-                weight_stats = weight_logger(encoder.named_parameters(), verbose=itr == 0)
-                weight_stats_teacher = weight_logger(target_encoder.named_parameters(), verbose=itr == 0)
+                weight_stats = weight_logger(encoder.named_parameters())
+                weight_stats_teacher = weight_logger(target_encoder.named_parameters())
             if log_this_step and log_gradients:
-                grad_stats = grad_logger(encoder.named_parameters(), verbose=itr == 0)
+                grad_stats = grad_logger(encoder.named_parameters())
             etime_log_stats = time.time() - t_start_log_stats
             # -- Step 2.5 Clear gradients
             optimizer.zero_grad()
