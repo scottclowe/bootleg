@@ -45,7 +45,7 @@ class NodeFailureTracker:
         backoff_max_hours: float = 168.0,  # 1 week
         clear_failures_on_success: bool = False,
         exclude_mode: str = "since_success",
-        auto_cleanup: bool = True,
+        auto_cleanup: bool = False,
     ):
         """
         Initialize the node failure tracker.
