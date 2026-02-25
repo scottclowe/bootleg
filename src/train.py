@@ -12,6 +12,7 @@ _GLOBAL_T0 = time.time()
 
 # -- SET ENV VARS FOR NCCL
 os.environ["TORCH_NCCL_TRACE_BUFFER_SIZE"] = "1048576"  # 1MB buffer size
+os.environ["NCCL_MIN_NCHANNELS"] = "8"  # Force 8 channels (auto-detects 2 on L40S; 8 rescues slow allocations)
 
 # -- FOR DISTRIBUTED TRAINING ENSURE ONLY 1 DEVICE VISIBLE PER PROCESS
 try:
