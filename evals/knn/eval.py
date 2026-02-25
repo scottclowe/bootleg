@@ -87,7 +87,7 @@ def main(
 
     # -- KNN CONFIG
     args_knn = args_eval.setdefault("knn", {})
-    nb_knn = args_knn["nb_knn"] = args_knn.get("nb_knn", [1, 5, 10, 20, 50, 100, 200])
+    nb_knn = args_knn["nb_knn"] = args_knn.get("nb_knn", [1, 5, 10, 20, 50, 100, 200, 500])
     temperature = args_knn["temperature"] = args_knn.get("temperature", 0.07)
     knn_batch_size = args_knn["batch_size"] = args_knn.get("batch_size", 256)
 
