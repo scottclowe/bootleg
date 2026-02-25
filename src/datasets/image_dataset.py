@@ -58,10 +58,13 @@ def make_image_dataset(
     root_path=None,
     image_folder=None,
     training=True,
-    copy_data=False,
+    copy_data=None,
     subset_file=None,
     galileo_bands=None,
 ):
+    if copy_data is None:
+        # Auto-detect: copy if node-local scratch is available
+        copy_data = bool(os.environ.get("SLURM_TMPDIR"))
     root_path = os.path.expanduser(root_path)
     u_dataset_name = dataset_name.lower().replace("-", "")
     if u_dataset_name in {"in1k", "imagenet1k", "imagenet"}:
@@ -275,7 +278,7 @@ def make_image_dataloader(
     root_path=None,
     image_folder=None,
     training=True,
-    copy_data=False,
+    copy_data=None,
     drop_last=None,
     subset_file=None,
     persistent_workers=True,

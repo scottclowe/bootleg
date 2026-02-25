@@ -689,7 +689,6 @@ def make_dataloader(
         root_path=root_path,
         image_folder=image_folder,
         training=False,
-        copy_data=False,
         drop_last=False,
         persistent_workers=persistent_workers,
     )

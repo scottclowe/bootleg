@@ -81,7 +81,7 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
     model_name = args["meta"]["model_name"]
     load_model = args["meta"]["load_checkpoint"] or resume_preempt
     r_file = args["meta"]["read_checkpoint"]
-    copy_data = args["meta"]["copy_data"]
+    copy_data = args["meta"].get("copy_data", None)
     pred_depth = args["meta"]["pred_depth"]
     pred_emb_dim = args["meta"]["pred_emb_dim"]
     pred_attn_heads = args["meta"].get("pred_attn_heads", None)
