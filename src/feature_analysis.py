@@ -1,5 +1,5 @@
 """
-Feature space analysis functions for investigating OOD detection behavior.
+Feature space analysis functions.
 
 Each function takes extracted features and returns a dict of results.
 All heavy computation uses torch tensors on CPU to avoid GPU memory pressure
@@ -546,3 +546,107 @@ def compute_mahalanobis_diagnostics(
         "n_near_zero_eigenvalues": n_near_zero,
         "regularization": regularization,
     }
+
+
+# ---------------------------------------------------------------------------
+# High-level runner: execute multiple analyses on pre-extracted features
+# ---------------------------------------------------------------------------
+
+_ANALYSIS_DISPATCH = {
+    "svd": "_run_svd",
+    "class_separation": "_run_class_separation",
+    "feature_norms": "_run_feature_norms",
+    "mahalanobis": "_run_mahalanobis",
+    "hubness": "_run_hubness",
+}
+
+_DEFAULT_ANALYSES = ["svd", "class_separation", "feature_norms", "mahalanobis"]
+
+
+def _run_svd(features, labels, log_dict, prefix):
+    result = compute_svd_analysis(features, normalize=False)
+    d = features.shape[1]
+    log_dict[f"{prefix}/svd/effective_rank"] = result["effective_rank"]
+    log_dict[f"{prefix}/svd/effective_rank_ratio"] = result["effective_rank"] / d
+    evr = result["explained_variance_ratio"]
+    cumvar = np.cumsum(evr)
+    for pct in (50, 90, 95, 99):
+        n_components = int(np.searchsorted(cumvar, pct / 100.0) + 1)
+        log_dict[f"{prefix}/svd/components_for_{pct}pct_var"] = n_components
+
+
+def _run_class_separation(features, labels, log_dict, prefix):
+    result = compute_class_separation_analysis(features, labels, normalize=False)
+    log_dict[f"{prefix}/class_sep/fisher_ratio"] = result["fisher_ratio"]
+    log_dict[f"{prefix}/class_sep/mean_within_cosine_dist"] = result["mean_within_cosine_dist"]
+    log_dict[f"{prefix}/class_sep/mean_between_cosine_dist"] = result["mean_between_cosine_dist"]
+
+
+def _run_feature_norms(features, labels, log_dict, prefix):
+    result = compute_feature_norm_analysis(features)
+    log_dict[f"{prefix}/feature_norms/uniformity"] = result["uniformity"]
+    log_dict[f"{prefix}/feature_norms/mean"] = result["mean"]
+    log_dict[f"{prefix}/feature_norms/std"] = result["std"]
+    log_dict[f"{prefix}/feature_norms/cv"] = result["std"] / result["mean"] if result["mean"] > 0 else 0.0
+
+
+def _run_mahalanobis(features, labels, log_dict, prefix):
+    result = compute_mahalanobis_diagnostics(features, labels, normalize=False)
+    log_dict[f"{prefix}/mahalanobis/condition_number_raw"] = result["condition_number_raw"]
+    log_dict[f"{prefix}/mahalanobis/condition_number_reg"] = result["condition_number_regularized"]
+    log_dict[f"{prefix}/mahalanobis/effective_rank_cov"] = result["effective_rank_cov"]
+    log_dict[f"{prefix}/mahalanobis/n_near_zero_eig"] = result["n_near_zero_eigenvalues"]
+
+
+def _run_hubness(features, labels, log_dict, prefix):
+    result = compute_hubness_analysis(features, k_values=[10, 50], normalize=False)
+    for k, stats in result.items():
+        log_dict[f"{prefix}/hubness/k{k}/skewness"] = stats["skewness"]
+
+
+def run_feature_analysis(features_dict, analyses=None):
+    """Run feature analysis metrics on pre-extracted features.
+
+    Parameters
+    ----------
+    features_dict : dict[str, tuple[Tensor, Tensor]]
+        {pool_name: (features, labels)} from extract_features().
+        Features are expected to be L2-normalized.
+    analyses : list[str], optional
+        Which analyses to run. Default: ["svd", "class_separation",
+        "feature_norms", "mahalanobis"]. Also supports "hubness"
+        (expensive, O(N^2) without FAISS).
+
+    Returns
+    -------
+    log_dict : dict[str, float]
+        {f"{pool_name}/{metric_key}": value} for wandb logging.
+    duration : float
+        Total wall-clock time in seconds.
+    """
+    if analyses is None:
+        analyses = list(_DEFAULT_ANALYSES)
+
+    t0 = time.time()
+    log_dict = {}
+
+    for pool_name, (features, labels) in sorted(features_dict.items()):
+        logger.info(f"Feature analysis [{pool_name}]: features {features.shape}, running {analyses}")
+        prefix = pool_name
+        for analysis_name in analyses:
+            if analysis_name not in _ANALYSIS_DISPATCH:
+                logger.warning(f"Unknown feature analysis: {analysis_name!r}, skipping")
+                continue
+            dispatch_name = _ANALYSIS_DISPATCH[analysis_name]
+            fn = globals()[dispatch_name]
+            try:
+                fn(features, labels, log_dict, prefix)
+            except Exception:
+                logger.exception(f"Feature analysis [{pool_name}] {analysis_name} failed")
+
+    # Filter out inf/nan values
+    log_dict = {k: v for k, v in log_dict.items() if isinstance(v, (int, float)) and np.isfinite(v)}
+
+    duration = time.time() - t0
+    logger.info(f"Feature analysis completed in {duration:.1f}s, {len(log_dict)} metrics")
+    return log_dict, duration

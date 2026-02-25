@@ -292,6 +292,12 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
     knn_seed = knn_cfg["seed"] = knn_cfg.get("seed", 0)
     knn_num_workers = knn_cfg["num_workers"] = knn_cfg.get("num_workers", 4)
     knn_cache = knn_cfg["cache"] = knn_cfg.get("cache", True)
+    # Feature analysis on kNN features
+    fa_cfg = knn_cfg.get("feature_analysis", {})
+    fa_enabled = fa_cfg.get("enabled", False) if isinstance(fa_cfg, dict) else bool(fa_cfg)
+    if fa_enabled and not isinstance(fa_cfg, dict):
+        fa_cfg = {}
+    fa_analyses = fa_cfg.get("analyses", None) if isinstance(fa_cfg, dict) else None
 
     # -- if folder has no subdir, use the config file name to add one
     if folder and (os.path.sep not in folder.strip(os.path.sep)) and args.get("config_file", False):
@@ -942,7 +948,7 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
     else:
         grad_history = None
 
-    knn_duration = 0
+    eval_duration = 0
 
     # -- TRAINING LOOP
     for epoch in range(start_epoch, num_epochs):
@@ -1457,6 +1463,8 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
         ):
             from src.knn import run_knn_probe
 
+            t_start_eval = time.time()
+
             # Lazy init: create dataset and cache batches on first use
             if knn_train_loader is None:
                 from src.datasets.image_dataset import make_image_dataset
@@ -1482,7 +1490,7 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
                 logger.info(f"kNN eval: {knn_train_size} train, {knn_test_size} test samples, loaders initialized")
 
             logger.info(f"Running kNN probe at epoch {epoch + 1}...")
-            knn_results, knn_durations = run_knn_probe(
+            knn_return = run_knn_probe(
                 target_encoder=target_encoder,
                 train_loader=knn_train_loader,
                 test_loader=knn_test_loader,
@@ -1492,7 +1500,14 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
                 nb_knn=knn_nb_knn,
                 temperature=knn_temperature,
                 use_bfloat16=use_bfloat16,
+                return_features=fa_enabled,
             )
+            if fa_enabled:
+                knn_results, knn_durations, knn_train_features = knn_return
+            else:
+                knn_results, knn_durations = knn_return
+                knn_train_features = None
+
             if use_wandb and knn_results is not None:
                 knn_log = {
                     "Pretraining/epochwise/duration/knn/overall": knn_durations["total"],
@@ -1507,6 +1522,20 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
                         knn_log[f"Pretraining/epochwise/knn/{pool_name}/{k_str}/top5"] = metrics["top5"]
                 wandb.log(knn_log, step=total_batches)
 
+            # -- Feature analysis on kNN features
+            if fa_enabled and knn_train_features is not None:
+                from src.feature_analysis import run_feature_analysis
+
+                fa_log_dict, fa_duration = run_feature_analysis(knn_train_features, analyses=fa_analyses)
+                del knn_train_features
+                if use_wandb:
+                    fa_wandb = {"Pretraining/epochwise/duration/feature_analysis": fa_duration}
+                    for key, value in fa_log_dict.items():
+                        fa_wandb[f"Pretraining/epochwise/feature_analysis/{key}"] = value
+                    wandb.log(fa_wandb, step=total_batches)
+
+            eval_duration = time.time() - t_start_eval
+
         if epoch + 1 < num_epochs and timeout is not None:
             logger.info("Checking whether there is enough time for another epoch...")
             for h in logger.handlers:
@@ -1516,7 +1545,7 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
             time_elapsed = time.time() - _GLOBAL_T0 + 5
             # timeout is in minutes, so we have to convert it to seconds
             time_remaining = (timeout - 2) * 60 - time_elapsed
-            if (time_epoch + knn_duration) * 1.05 > time_remaining:
+            if (time_epoch + eval_duration) * 1.05 > time_remaining:
                 logger.info(
                     f"Only {time_remaining / 60:.1f} minutes remaining for the job,"
                     f" but an epoch takes {time_epoch / 60:.1f} minutes."

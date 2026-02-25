@@ -36,15 +36,14 @@ from evals._common.third_party import load_pretrained_model as load_third_party_
 from evals.ood_detection.eval import make_eval_transform
 from evals.ood_detection.feature_extraction import extract_features_single_layer
 from src.datasets.image_dataset import make_image_dataloader
-from src.utils.distributed import init_distributed
-
-from .analyses import (
+from src.feature_analysis import (
     compute_class_separation_analysis,
     compute_feature_norm_analysis,
     compute_hubness_analysis,
     compute_mahalanobis_diagnostics,
     compute_svd_analysis,
 )
+from src.utils.distributed import init_distributed
 
 logging.basicConfig()
 logger = logging.getLogger()

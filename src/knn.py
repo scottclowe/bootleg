@@ -508,6 +508,7 @@ def run_knn_probe(
     nb_knn=None,
     temperature=0.07,
     use_bfloat16=True,
+    return_features=False,
 ):
     """Run kNN probe using pre-built dataloaders.
 
@@ -534,6 +535,8 @@ def run_knn_probe(
         Temperature for kNN softmax voting.
     use_bfloat16 : bool
         Whether to use bfloat16 autocast for feature extraction.
+    return_features : bool
+        If True, return train features as a third element.
 
     Returns
     -------
@@ -542,6 +545,9 @@ def run_knn_probe(
     durations : dict[str, float]
         Component durations in seconds: "dataloader", "encoder",
         "classify", and "total".
+    train_features_dict : dict[str, tuple[Tensor, Tensor]], optional
+        Only returned when ``return_features=True``.
+        {pool_name: (features, labels)} with L2-normalized features on CPU.
     """
     if nb_knn is None:
         nb_knn = [10, 20, 100, 200]
@@ -607,4 +613,6 @@ def run_knn_probe(
     if was_training:
         target_encoder.train()
 
+    if return_features:
+        return results, durations, train_features_dict
     return results, durations
