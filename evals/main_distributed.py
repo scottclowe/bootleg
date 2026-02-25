@@ -22,6 +22,8 @@ sys.path.insert(0, DIRNAME)
 from evals.scaffold import main as eval_main
 from src.slurm_node_tracker import NodeFailureTracker, slurm_error_handler
 
+os.environ["NCCL_MIN_NCHANNELS"] = "8"  # Force 8 channels (auto-detects 2 on L40S; 8 rescues slow allocations)
+
 _stdout_handler = logging.StreamHandler(sys.stdout)
 _stdout_handler.setLevel(logging.DEBUG)
 _stderr_handler = logging.StreamHandler(sys.stderr)
