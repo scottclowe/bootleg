@@ -16,7 +16,7 @@ logging:
   folder: checkpoints_ijepa/
   write_tag: jepa
   use_wandb: true
-  checkpoint_freq: 50
+  checkpoint_freq: 300
 mask:
   allow_overlap: false
   aspect_ratio: [0.667, 1.5]  # delta (correcting side-effect of decorrelate_rng fix)
