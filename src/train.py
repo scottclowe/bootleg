@@ -562,31 +562,12 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
     )
     ipe = len(unsupervised_loader)
 
-    # -- init kNN eval dataloaders (persistent loaders reused across epochs)
+    # -- kNN eval (lazily initialized on first use to avoid competing with
+    #    train dataloader warmup and dataset copy at startup)
     knn_train_loader = None
     knn_test_loader = None
-    if knn_enabled:
-        from src.datasets.image_dataset import make_image_dataset
-        from src.knn import make_knn_dataloaders, make_knn_eval_transform, run_knn_probe
-
-        knn_eval_transform = make_knn_eval_transform(resolution=crop_size)
-        knn_eval_dataset = make_image_dataset(
-            transform=knn_eval_transform,
-            dataset_name=dataset_name,
-            root_path=root_path,
-            image_folder=image_folder,
-            training=True,
-        )
-        knn_train_loader, knn_test_loader, knn_train_size, knn_test_size = make_knn_dataloaders(
-            knn_eval_dataset,
-            knn_train_per_class,
-            knn_test_per_class,
-            knn_batch_size,
-            seed=knn_seed,
-            num_workers=knn_num_workers,
-            cache=knn_cache,
-        )
-        logger.info(f"kNN eval: {knn_train_size} train, {knn_test_size} test samples, persistent loaders created")
+    knn_train_size = None
+    knn_test_size = None
 
     # -- init optimizer and scheduler
     optimizer, scaler, scheduler, wd_scheduler, momentum_scheduler = init_opt(
@@ -1474,6 +1455,32 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
         if knn_enabled and (
             (epoch + 1) % knn_every_n_epochs == 0 or epoch + 1 == num_epochs or epoch + 1 in knn_epochs
         ):
+            from src.knn import run_knn_probe
+
+            # Lazy init: create dataset and cache batches on first use
+            if knn_train_loader is None:
+                from src.datasets.image_dataset import make_image_dataset
+                from src.knn import make_knn_dataloaders, make_knn_eval_transform
+
+                knn_eval_transform = make_knn_eval_transform(resolution=crop_size)
+                knn_eval_dataset = make_image_dataset(
+                    transform=knn_eval_transform,
+                    dataset_name=dataset_name,
+                    root_path=root_path,
+                    image_folder=image_folder,
+                    training=True,
+                )
+                knn_train_loader, knn_test_loader, knn_train_size, knn_test_size = make_knn_dataloaders(
+                    knn_eval_dataset,
+                    knn_train_per_class,
+                    knn_test_per_class,
+                    knn_batch_size,
+                    seed=knn_seed,
+                    num_workers=knn_num_workers,
+                    cache=knn_cache,
+                )
+                logger.info(f"kNN eval: {knn_train_size} train, {knn_test_size} test samples, loaders initialized")
+
             logger.info(f"Running kNN probe at epoch {epoch + 1}...")
             knn_results, knn_durations = run_knn_probe(
                 target_encoder=target_encoder,
