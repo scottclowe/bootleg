@@ -295,7 +295,7 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
     knn_cache = knn_cfg["cache"] = knn_cfg.get("cache", True)
     # Feature analysis on kNN features
     fa_cfg = knn_cfg.get("feature_analysis", {})
-    fa_enabled = fa_cfg.get("enabled", False) if isinstance(fa_cfg, dict) else bool(fa_cfg)
+    fa_enabled = fa_cfg.get("enabled", True) if isinstance(fa_cfg, dict) else bool(fa_cfg)
     if fa_enabled and not isinstance(fa_cfg, dict):
         fa_cfg = {}
     fa_analyses = fa_cfg.get("analyses", None) if isinstance(fa_cfg, dict) else None
