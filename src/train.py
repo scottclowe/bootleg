@@ -299,7 +299,10 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
     fa_enabled = fa_cfg.get("enabled", True) if isinstance(fa_cfg, dict) else bool(fa_cfg)
     if fa_enabled and not isinstance(fa_cfg, dict):
         fa_cfg = {}
-    fa_analyses = fa_cfg.get("analyses", None) if isinstance(fa_cfg, dict) else None
+    # Default analyses exclude feature_norms since kNN features are L2-normalized
+    fa_analyses = (
+        fa_cfg.get("analyses", ["svd", "class_separation", "mahalanobis"]) if isinstance(fa_cfg, dict) else None
+    )
 
     # -- if folder has no subdir, use the config file name to add one
     if folder and (os.path.sep not in folder.strip(os.path.sep)) and args.get("config_file", False):

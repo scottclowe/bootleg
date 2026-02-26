@@ -18,10 +18,20 @@ logger = logging.getLogger(__name__)
 
 
 def _safe_histogram(data, bins):
-    """np.histogram wrapper that handles zero-range data."""
-    if np.ptp(data) == 0:
+    """np.histogram wrapper that handles zero- or near-zero-range data.
+
+    When the data range is too small for the requested number of bins
+    (e.g. L2-normalized features all having norm ~1.0), falls back to
+    a single-bin histogram instead of raising ValueError.
+    """
+    data_range = np.ptp(data)
+    if data_range == 0:
         return np.array([len(data)]), np.array([data.flat[0], data.flat[0]])
-    return np.histogram(data, bins=bins)
+    try:
+        return np.histogram(data, bins=bins)
+    except ValueError:
+        # Range is non-zero but too small for the requested number of bins
+        return np.histogram(data, bins="auto")
 
 
 def _build_faiss_index(features_np):
