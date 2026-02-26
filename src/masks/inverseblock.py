@@ -104,14 +104,37 @@ class MaskCollator:
             raise ValueError(f"Invalid rank {rank}, rank should be in the interval [0, {world_size - 1}]")
         self.world_size = world_size
         self.rank = rank
-        self._itr_counter = Value("i", -1)
+        self._epoch = Value("i", 0)  # Current epoch (shared with workers via multiprocessing)
+        # Per-worker state (each worker gets its own copy after fork)
+        self._worker_step = -1
+        self._worker_epoch = -1
+
+    def set_epoch(self, epoch):
+        """Set the current epoch for reproducible masking across epochs."""
+        self._epoch.value = epoch
 
     def step(self):
-        i = self._itr_counter
-        with i.get_lock():
-            i.value += 1
-            v = i.value
-        return v
+        """Return a deterministic seed offset for this collator call.
+
+        Uses per-worker counters and worker IDs to ensure deterministic
+        batch-to-seed mapping regardless of worker execution order.
+        """
+        current_epoch = self._epoch.value
+        if current_epoch != self._worker_epoch:
+            self._worker_step = -1
+            self._worker_epoch = current_epoch
+        self._worker_step += 1
+
+        worker_info = torch.utils.data.get_worker_info()
+        if worker_info is not None:
+            worker_id = worker_info.id
+            num_workers = worker_info.num_workers
+        else:
+            worker_id = 0
+            num_workers = 1
+
+        batch_index = worker_id + self._worker_step * num_workers
+        return current_epoch * (1 << 22) + batch_index
 
     def _get_num_seeds(self, mask_ratio):
         """

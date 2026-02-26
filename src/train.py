@@ -518,15 +518,6 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
         )
     else:
         raise ValueError(f"Unknown mask strategy: {mask_strategy}")
-    n_step_forward_mask_collator = 0
-    if load_model:
-        _dataset_sizes = {"imagenet1k": 1281167, "galileo": 127155}
-        _ds_size = _dataset_sizes.get(dataset_name.lower(), 1281167)
-        _ipe_estimate = _ds_size // total_batch_size
-        n_step_forward_mask_collator = start_epoch * _ipe_estimate
-        for _ in range(n_step_forward_mask_collator):
-            mask_collator.step()
-
     if dataset_name.lower() == "galileo":
         transform = make_galileo_transforms(
             crop_size=crop_size,
@@ -621,8 +612,6 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
             scheduler.step()
             wd_scheduler.step()
             ema_bias *= momentum_scheduler.step()
-        for _ in range(start_epoch * ipe - n_step_forward_mask_collator):
-            mask_collator.step()
     for p in target_encoder.parameters():
         p.requires_grad = False
 
@@ -962,6 +951,8 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
         unsupervised_sampler.set_epoch(epoch)
         if hasattr(unsupervised_loader.dataset, "set_epoch"):
             unsupervised_loader.dataset.set_epoch(epoch)
+        if hasattr(mask_collator, "set_epoch"):
+            mask_collator.set_epoch(epoch)
         # -- seed each GPU worker's RNG with a seed based on the epoch number
         #    to ensure stability in augmentations even in the event of preemption
         random.seed(global_seed + seed_offset + epoch * world_size)

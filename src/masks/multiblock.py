@@ -316,7 +316,10 @@ class MaskCollator(object):
             raise ValueError(f"Invalid rank {rank}, rank should be in the interval [0, {world_size - 1}]")
         self.world_size = world_size
         self.rank = rank
-        self._itr_counter = Value("i", -1)  # collator is shared across worker processes
+        self._epoch = Value("i", 0)  # Current epoch (shared with workers via multiprocessing)
+        # Per-worker state (each worker gets its own copy after fork)
+        self._worker_step = -1
+        self._worker_epoch = -1
         self.fix_size_bug = fix_size_bug  # whether to correct the bug in block size sampling
         self.fix_place_bug = fix_place_bug  # whether to correct the bug in block placement sampling
         self.decorrelate_rng = decorrelate_rng  # whether to decorrelate rng b/w block size and placement sampling
@@ -326,12 +329,40 @@ class MaskCollator(object):
         self.occurrence_rates_pred = torch.zeros(self.height * self.width, dtype=torch.int32)
         self.occurrence_rates_prior = 10
 
+    def set_epoch(self, epoch):
+        """Set the current epoch for reproducible masking across epochs."""
+        self._epoch.value = epoch
+
     def step(self):
-        i = self._itr_counter
-        with i.get_lock():
-            i.value += 1
-            v = i.value
-        return v
+        """Return a deterministic seed offset for this collator call.
+
+        Uses per-worker counters and worker IDs to ensure deterministic
+        batch-to-seed mapping regardless of worker execution order.
+        The shared ``_itr_counter`` approach was racy because ``collate_fn``
+        runs inside DataLoader worker processes, so workers could call
+        ``step()`` in a non-deterministic order.
+        """
+        # Detect epoch change and reset per-worker counter
+        current_epoch = self._epoch.value
+        if current_epoch != self._worker_epoch:
+            self._worker_step = -1
+            self._worker_epoch = current_epoch
+        self._worker_step += 1
+
+        # Get worker info for deterministic batch indexing
+        worker_info = torch.utils.data.get_worker_info()
+        if worker_info is not None:
+            worker_id = worker_info.id
+            num_workers = worker_info.num_workers
+        else:
+            worker_id = 0
+            num_workers = 1
+
+        # Deterministic batch index within this epoch
+        batch_index = worker_id + self._worker_step * num_workers
+        # Include epoch to ensure different seeds across epochs
+        # _MAX_BATCHES_PER_EPOCH (2^22 ≈ 4M) separates epoch seed spaces
+        return current_epoch * (1 << 22) + batch_index
 
     def _sample_block_size(self, generator, scale, aspect_ratio_scale):
         # -- Sample block scale
