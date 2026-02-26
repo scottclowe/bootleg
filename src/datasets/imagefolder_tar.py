@@ -383,17 +383,39 @@ def _get_local_rank():
     return None
 
 
-def _background_copy_fn(src_tar, src_idx, dst_tar, dst_idx, signal_file):
-    """Copy tar + index to local scratch in a background thread."""
+def _background_copy_fn(src_tar, src_idx, dst_tar, dst_idx, signal_file, lock_path):
+    """Copy tar + index to local scratch in a background thread.
+
+    Uses a file lock to prevent multiple ``ImageFolderTar`` instances (e.g.
+    training dataset and kNN dataset) from running concurrent ``cp`` commands
+    to the same destination, which would corrupt the file.
+    """
+    from filelock import FileLock, Timeout
+
     try:
         start = time.time()
-        logger.info(f"Background copy started: {src_tar} -> {dst_tar}")
-        subprocess.run(["cp", src_tar, dst_tar], check=True)
-        if os.path.exists(src_idx):
-            subprocess.run(["cp", src_idx, dst_idx], check=True)
-        with open(signal_file, "w") as f:
-            f.write("done\n")
-        logger.info(f"Background copy complete ({(time.time() - start) / 60.:.1f} min)")
+        lock = FileLock(lock_path, timeout=0)
+        try:
+            lock.acquire()
+        except Timeout:
+            logger.info(f"Another copy to {dst_tar} is already in progress, waiting...")
+            lock = FileLock(lock_path, timeout=-1)
+            lock.acquire()
+            # After acquiring, check if the first copy already finished.
+            if os.path.exists(signal_file):
+                logger.info(f"Copy was completed by another instance: {dst_tar}")
+                lock.release()
+                return
+        try:
+            logger.info(f"Background copy started: {src_tar} -> {dst_tar}")
+            subprocess.run(["cp", src_tar, dst_tar], check=True)
+            if os.path.exists(src_idx):
+                subprocess.run(["cp", src_idx, dst_idx], check=True)
+            with open(signal_file, "w") as f:
+                f.write("done\n")
+            logger.info(f"Background copy complete ({(time.time() - start) / 60.:.1f} min)")
+        finally:
+            lock.release()
     except Exception:
         logger.exception("Background copy failed, will continue reading from network path")
 
@@ -595,6 +617,7 @@ class ImageFolderTar(torch.utils.data.Dataset):
 
         self._local_tar_path = target_tar
         self._copy_done_signal = signal_file
+        lock_path = os.path.join(target_dir, f"tar_copy_lock_{tar_basename}")
 
         # Already copied (e.g. resumed job or another dataset instance)
         if os.path.exists(signal_file):
@@ -607,7 +630,7 @@ class ImageFolderTar(torch.utils.data.Dataset):
             src_idx = self.tar_path + ".idx"
             thread = threading.Thread(
                 target=_background_copy_fn,
-                args=(self.tar_path, src_idx, target_tar, target_tar + ".idx", signal_file),
+                args=(self.tar_path, src_idx, target_tar, target_tar + ".idx", signal_file, lock_path),
                 daemon=True,
             )
             thread.start()
