@@ -17,6 +17,13 @@ import torch.nn.functional as F
 logger = logging.getLogger(__name__)
 
 
+def _safe_histogram(data, bins):
+    """np.histogram wrapper that handles zero-range data."""
+    if np.ptp(data) == 0:
+        return np.array([len(data)]), np.array([data.flat[0], data.flat[0]])
+    return np.histogram(data, bins=bins)
+
+
 def _build_faiss_index(features_np):
     """Build a FAISS inner-product index from L2-normalized features, or return None."""
     try:
@@ -105,7 +112,7 @@ def compute_knn_distance_analysis(
     id_results = {}
     for k in k_values:
         dists_k = id_dists_all[:, k - 1]  # k-th neighbor distance (0-indexed)
-        hist_counts, hist_edges = np.histogram(dists_k, bins=histogram_bins)
+        hist_counts, hist_edges = _safe_histogram(dists_k, bins=histogram_bins)
         id_results[k] = {
             "histogram": (hist_counts, hist_edges),
             "mean": float(np.mean(dists_k)),
@@ -131,7 +138,7 @@ def compute_knn_distance_analysis(
         ood_per_k = {}
         for k in k_values:
             dists_k = ood_dists_all[:, k - 1]
-            hist_counts, hist_edges = np.histogram(dists_k, bins=histogram_bins)
+            hist_counts, hist_edges = _safe_histogram(dists_k, bins=histogram_bins)
             ood_per_k[k] = {
                 "histogram": (hist_counts, hist_edges),
                 "mean": float(np.mean(dists_k)),
@@ -262,7 +269,7 @@ def compute_hubness_analysis(
         else:
             skewness = 0.0
 
-        hist_counts, hist_edges = np.histogram(counts, bins=histogram_bins)
+        hist_counts, hist_edges = _safe_histogram(counts, bins=histogram_bins)
 
         results[k] = {
             "skewness": skewness,
@@ -404,7 +411,7 @@ def compute_feature_norm_analysis(
     norms = torch.norm(features, p=2, dim=1)
     norms_np = norms.numpy()
 
-    hist_counts, hist_edges = np.histogram(norms_np, bins=histogram_bins)
+    hist_counts, hist_edges = _safe_histogram(norms_np, bins=histogram_bins)
 
     # Uniformity (Wang & Isola 2020): log(mean(exp(-2 * ||zi - zj||^2)))
     # Subsample for computational feasibility
