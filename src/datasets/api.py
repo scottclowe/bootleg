@@ -77,6 +77,11 @@ def image_dataset_sizes(dataset):
         img_size = None
         num_channels = 3
 
+    elif dataset in ["imagenet21k", "in21k", "imagenet21kwinter2021"]:
+        num_classes = 19167  # Winter 2021 whole release
+        img_size = None
+        num_channels = 3
+
     elif dataset == "imageneto":
         num_classes = 200
         img_size = None

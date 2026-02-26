@@ -99,6 +99,25 @@ def make_image_dataset(
             if subset_file is not None:
                 dataset = ImageNetSubset(dataset, subset_file)
             logger.info("ImageNet-1k dataset created")
+    elif u_dataset_name in {"in21k", "imagenet21k", "imagenet21kwinter2021"}:
+        # ImageNet-21k Winter 2021 — single training set with synset subdirs at top level
+        tar_candidates = []
+        if image_folder is not None:
+            tar_candidates.append(os.path.join(root_path, image_folder, "train.tar"))
+            tar_candidates.append(os.path.join(root_path, f"{image_folder}.tar"))
+        tar_candidates.append(os.path.join(root_path, "winter21_whole.tar"))
+        tar_path = next((p for p in tar_candidates if os.path.exists(p)), None)
+
+        if tar_path is not None:
+            from .imagefolder_tar import ImageFolderTar
+
+            dataset = ImageFolderTar(tar_path=tar_path, transform=transform, copy_data=copy_data)
+            logger.info(f"ImageNet-21k dataset created (tar: {tar_path})")
+        else:
+            folder = os.path.join(root_path, image_folder) if image_folder else root_path
+            dataset = torchvision.datasets.ImageFolder(folder, transform=transform)
+            logger.info("ImageNet-21k dataset created")
+
     elif u_dataset_name in {"inat21", "inat2021", "inaturalist2021", "inaturalist"}:
         dataset = torchvision.datasets.INaturalist(
             os.path.join(root_path, image_folder),
