@@ -182,7 +182,7 @@ def compute_svd_analysis(
     Returns
     -------
     dict
-        singular_values, explained_variance_ratio, effective_rank.
+        eigenvalues, explained_variance_ratio, effective_rank.
     """
     t0 = time.time()
     features = id_features.float()
@@ -192,16 +192,18 @@ def compute_svd_analysis(
     # Center features
     features = features - features.mean(dim=0, keepdim=True)
 
-    # SVD (features is N x D, we want D singular values)
-    _, S, _ = torch.linalg.svd(features, full_matrices=False)
+    # Covariance eigendecomposition (much faster than full SVD for N >> D)
+    covariance = features.T @ features / (features.shape[0] - 1)
+    eigenvalues = torch.linalg.eigvalsh(covariance)  # ascending order
+    eigenvalues = eigenvalues.flip(0)  # descending order
+    eigenvalues = eigenvalues.clamp(min=0)  # numerical noise
 
     # Explained variance ratio
-    variance = S**2 / (features.shape[0] - 1)
-    total_variance = variance.sum()
-    explained_variance_ratio = (variance / total_variance).numpy()
+    total_variance = eigenvalues.sum()
+    explained_variance_ratio = (eigenvalues / total_variance).numpy()
 
-    # Effective rank: exp(entropy of normalized squared singular values)
-    p = variance / total_variance
+    # Effective rank: exp(entropy of normalized eigenvalues)
+    p = eigenvalues / total_variance
     p = p[p > 0]  # Avoid log(0)
     entropy = -(p * torch.log(p)).sum()
     effective_rank = float(torch.exp(entropy))
@@ -212,7 +214,7 @@ def compute_svd_analysis(
     )
 
     return {
-        "singular_values": S.numpy(),
+        "eigenvalues": eigenvalues.numpy(),
         "explained_variance_ratio": explained_variance_ratio,
         "effective_rank": effective_rank,
     }
