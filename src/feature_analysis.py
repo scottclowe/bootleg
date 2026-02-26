@@ -528,12 +528,9 @@ def compute_mahalanobis_diagnostics(
     eigenvalues_raw = torch.linalg.eigvalsh(covariance)
     eigenvalues_raw_np = eigenvalues_raw.numpy()
 
-    # Add regularization (matching detector)
+    # Regularized eigenvalues (adding reg*I shifts all eigenvalues by reg)
     d = features.shape[1]
-    covariance_reg = covariance + regularization * torch.eye(d)
-
-    # Eigenvalue analysis AFTER regularization
-    eigenvalues_reg = torch.linalg.eigvalsh(covariance_reg)
+    eigenvalues_reg = eigenvalues_raw + regularization
     eigenvalues_reg_np = eigenvalues_reg.numpy()
 
     # Condition number (ratio of largest to smallest eigenvalue)
