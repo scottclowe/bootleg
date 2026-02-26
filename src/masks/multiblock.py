@@ -334,13 +334,13 @@ class MaskCollator(object):
         self._epoch.value = epoch
 
     def step(self):
-        """Return a deterministic seed offset for this collator call.
+        """Compute a deterministic seed for this collator call.
 
         Uses per-worker counters and worker IDs to ensure deterministic
         batch-to-seed mapping regardless of worker execution order.
-        The shared ``_itr_counter`` approach was racy because ``collate_fn``
-        runs inside DataLoader worker processes, so workers could call
-        ``step()`` in a non-deterministic order.
+        Components are mixed with large coprime multipliers (Knuth-style)
+        so that changing any single input (seed, epoch, batch, rank) by 1
+        produces a vastly different output seed.
         """
         # Detect epoch change and reset per-worker counter
         current_epoch = self._epoch.value
@@ -360,9 +360,16 @@ class MaskCollator(object):
 
         # Deterministic batch index within this epoch
         batch_index = worker_id + self._worker_step * num_workers
-        # Include epoch to ensure different seeds across epochs
-        # _MAX_BATCHES_PER_EPOCH (2^22 ≈ 4M) separates epoch seed spaces
-        return current_epoch * (1 << 22) + batch_index
+
+        # Mix components with large coprime multipliers to decorrelate dimensions.
+        # This ensures changing global_seed by 1 doesn't just shift to the next batch's masks.
+        seed = (
+            self.global_seed * 2654435761
+            + current_epoch * 1640531527
+            + batch_index * 3266489917
+            + self.rank * 668265263
+        )
+        return seed % 0x1_0000_0000_0000_0000
 
     def _sample_block_size(self, generator, scale, aspect_ratio_scale):
         # -- Sample block scale
@@ -560,12 +567,8 @@ class MaskCollator(object):
 
         collated_batch = torch.utils.data.default_collate(batch)
 
-        # We declare the seed_offset depending on the GPU and the worker id for this GPU.
-        # Step is incremented by 1 each call for each worker on this GPU, and scaled by the total number of GPUs.
-        seed = self.global_seed + self.rank + self.step() * self.world_size
-        seed = seed % 0x1_0000_0000_0000_0000  # Don't exceed maximum value of 2**64-1
         g = torch.Generator()
-        g.manual_seed(seed)
+        g.manual_seed(self.step())
         p_size = self._sample_block_size(generator=g, scale=self.pred_mask_scale, aspect_ratio_scale=self.aspect_ratio)
         e_size = self._sample_block_size(generator=g, scale=self.enc_mask_scale, aspect_ratio_scale=(1.0, 1.0))
 

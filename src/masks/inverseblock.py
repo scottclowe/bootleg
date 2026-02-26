@@ -114,10 +114,13 @@ class MaskCollator:
         self._epoch.value = epoch
 
     def step(self):
-        """Return a deterministic seed offset for this collator call.
+        """Compute a deterministic seed for this collator call.
 
         Uses per-worker counters and worker IDs to ensure deterministic
         batch-to-seed mapping regardless of worker execution order.
+        Components are mixed with large coprime multipliers (Knuth-style)
+        so that changing any single input (seed, epoch, batch, rank) by 1
+        produces a vastly different output seed.
         """
         current_epoch = self._epoch.value
         if current_epoch != self._worker_epoch:
@@ -134,7 +137,13 @@ class MaskCollator:
             num_workers = 1
 
         batch_index = worker_id + self._worker_step * num_workers
-        return current_epoch * (1 << 22) + batch_index
+        seed = (
+            self.global_seed * 2654435761
+            + current_epoch * 1640531527
+            + batch_index * 3266489917
+            + self.rank * 668265263
+        )
+        return seed % 0x1_0000_0000_0000_0000
 
     def _get_num_seeds(self, mask_ratio):
         """
@@ -277,11 +286,8 @@ class MaskCollator:
 
         collated_batch = torch.utils.data.default_collate(batch)
 
-        # Set up generator with deterministic seed
-        seed = self.global_seed + self.rank + self.step() * self.world_size
-        seed = seed % 0x1_0000_0000_0000_0000
         g = torch.Generator()
-        g.manual_seed(seed)
+        g.manual_seed(self.step())
 
         # Sample mask ratio (same for all masks in this batch to ensure uniform size)
         if self.mask_ratio_min == self.mask_ratio_max:

@@ -56,10 +56,13 @@ class MaskCollator(object):
         self._epoch.value = epoch
 
     def step(self):
-        """Return a deterministic seed offset for this collator call.
+        """Compute a deterministic seed for this collator call.
 
         Uses per-worker counters and worker IDs to ensure deterministic
         batch-to-seed mapping regardless of worker execution order.
+        Components are mixed with large coprime multipliers (Knuth-style)
+        so that changing any single input (seed, epoch, batch, rank) by 1
+        produces a vastly different output seed.
         """
         current_epoch = self._epoch.value
         if current_epoch != self._worker_epoch:
@@ -76,7 +79,13 @@ class MaskCollator(object):
             num_workers = 1
 
         batch_index = worker_id + self._worker_step * num_workers
-        return current_epoch * (1 << 22) + batch_index
+        seed = (
+            self.global_seed * 2654435761
+            + current_epoch * 1640531527
+            + batch_index * 3266489917
+            + self.rank * 668265263
+        )
+        return seed % 0x1_0000_0000_0000_0000
 
     def __call__(self, batch):
         """
@@ -91,12 +100,8 @@ class MaskCollator(object):
 
         collated_batch = torch.utils.data.default_collate(batch)
 
-        # We declare the seed_offset depending on the GPU and the worker id for this GPU.
-        # Step is incremented by 1 each call for each worker on this GPU, and scaled by the total number of GPUs.
-        seed = self.global_seed + self.rank + self.step() * self.world_size
-        seed = seed % 0x1_0000_0000_0000_0000  # Don't exceed maximum value of 2**64-1
         g = torch.Generator()
-        g.manual_seed(seed)
+        g.manual_seed(self.step())
         ratio = self.ratio
         ratio = ratio[0] + torch.rand(1, generator=g).item() * (ratio[1] - ratio[0])
         num_patches = self.height * self.width
