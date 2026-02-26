@@ -37,7 +37,6 @@ mask:
 meta:
   seed: 3000
   seeding_decorrelated: true
-  copy_data: false
   load_checkpoint: false
   model_name: vit_base
   pred_depth: 10
