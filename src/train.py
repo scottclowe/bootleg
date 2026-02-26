@@ -660,7 +660,7 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
             "project": "bootleg",
             "name": wandb_run_name,
             "id": wandb_run_id,
-            "config": args,
+            "config": dict(args, slurm_cluster=os.environ.get("SLURM_CLUSTER_NAME", "")),
             "dir": folder,
             "job_type": "pretrain",
             "tags": ["pretrain"],

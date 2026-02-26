@@ -498,7 +498,7 @@ def main(
             tags.append(f"{classifier_type}_finetune")
         if classifier_type_sh != "_inconsistent":
             tags.append(f"{classifier_type_sh}_finetune")
-        extra_config = {}
+        extra_config = {"slurm_cluster": os.environ.get("SLURM_CLUSTER_NAME", "")}
         if pretraining_info is not None:
             if "run_id" in pretraining_info:
                 extra_config["pretrain_id"] = pretraining_info["run_id"]

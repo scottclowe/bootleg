@@ -408,7 +408,7 @@ def main(
             project="bootleg",
             name=wandb_run_name,
             id=wandb_run_id,
-            config=args_eval,
+            config=dict(args_eval, slurm_cluster=os.environ.get("SLURM_CLUSTER_NAME", "")),
             dir=folder,
             job_type="domain_generalization",
             tags=["eval", "domain_generalization", dg_dataset, eval_tag],

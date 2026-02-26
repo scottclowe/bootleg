@@ -485,7 +485,7 @@ def main(
                 wandb_run_id = os.environ["SLURM_CLUSTER_NAME"] + "." + wandb_run_id
         tags = ["eval", "semantic_segmentation", "semantic_segmentation_finetune", "finetune", eval_tag]
 
-        extra_config = {}
+        extra_config = {"slurm_cluster": os.environ.get("SLURM_CLUSTER_NAME", "")}
         if pretraining_info is not None:
             if "run_id" in pretraining_info:
                 extra_config["pretrain_id"] = pretraining_info["run_id"]
