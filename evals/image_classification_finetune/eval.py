@@ -21,6 +21,7 @@ except Exception:
     pass
 
 import logging
+import math
 import pprint
 import random
 
@@ -638,6 +639,21 @@ def main(
                     import subprocess
 
                     subprocess.run(["scontrol", "requeue", SLURM_JOB_ID], check=True)
+                    epochs_remaining = num_epochs - (epoch + 1)
+                    new_time_min = math.ceil(time_epoch * (epochs_remaining + 2) * 1.1 / 60)
+                    if new_time_min < timeout:
+                        logger.info(
+                            f"Updating job time limit from {timeout} to {new_time_min} minutes"
+                            f" (est. {time_epoch / 60:.1f} min/epoch x {epochs_remaining + 2} epochs x 1.1)."
+                        )
+                        subprocess.run(
+                            ["scontrol", "update", f"jobid={SLURM_JOB_ID}", f"TimeLimit={new_time_min}"],
+                            check=True,
+                        )
+                    else:
+                        logger.info(
+                            f"Not reducing job time limit" f" (est. {new_time_min} min >= current {timeout} min)."
+                        )
                     logger.info("Waiting for job to be requeued.")
                 for h in logger.handlers:
                     h.flush()

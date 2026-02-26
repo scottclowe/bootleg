@@ -7,6 +7,7 @@
 
 import importlib
 import logging
+import math
 import os
 import sys
 import time
@@ -17,11 +18,19 @@ logger = logging.getLogger()
 _GLOBAL_T0 = time.time()
 
 
-def check_time_and_requeue(timeout, time_step, use_wandb, rank, logger, t0=None):
+def check_time_and_requeue(timeout, time_step, use_wandb, rank, logger, t0=None, steps_remaining=None):
     """Check remaining wall-time and requeue SLURM job if insufficient.
 
     Call after saving a progress checkpoint. Returns True if requeue was
     triggered (caller should exit its loop).
+
+    Parameters
+    ----------
+    steps_remaining : int, optional
+        Number of steps remaining after the current one. If provided, the
+        requeued job's time limit is reduced to
+        ``min(timeout, ceil(time_step * (steps_remaining + 2) * 1.1 / 60))``
+        minutes via ``scontrol update``.
     """
     if timeout is None:
         return False
@@ -56,6 +65,19 @@ def check_time_and_requeue(timeout, time_step, use_wandb, rank, logger, t0=None)
             import subprocess
 
             subprocess.run(["scontrol", "requeue", SLURM_JOB_ID], check=True)
+            if steps_remaining is not None:
+                new_time_min = math.ceil(time_step * (steps_remaining + 2) * 1.1 / 60)
+                if new_time_min < timeout:
+                    logger.info(
+                        f"Updating job time limit from {timeout} to {new_time_min} minutes"
+                        f" (est. {time_step / 60:.1f} min/step x {steps_remaining + 2} steps x 1.1)."
+                    )
+                    subprocess.run(
+                        ["scontrol", "update", f"jobid={SLURM_JOB_ID}", f"TimeLimit={new_time_min}"],
+                        check=True,
+                    )
+                else:
+                    logger.info(f"Not reducing job time limit (est. {new_time_min} min >= current {timeout} min).")
             logger.info("Waiting for job to be requeued.")
         for h in logger.handlers:
             h.flush()
