@@ -14,6 +14,8 @@ ROOT_DIR defaults to the current working directory.
 import glob
 import os
 import re
+import shutil
+import subprocess
 import sys
 from datetime import datetime
 
@@ -41,7 +43,7 @@ def load_checkpoint_metadata(path):
     or None if loading fails.
     """
     try:
-        ckpt = torch.load(path, map_location="cpu", weights_only=False)
+        ckpt = torch.load(path, map_location="cpu", weights_only=False, mmap=True)
     except Exception as e:
         return {"error": str(e)}
 
@@ -82,11 +84,91 @@ def find_epoch_checkpoints(directory, write_tag=None):
     return sorted(epochs)
 
 
+def get_squeue_jobs():
+    """Query squeue for the current user's jobs.
+
+    Returns a dict mapping job_name -> list of {job_id, state, time, nodes, nodelist}.
+    SLURM job names match the config filename (without extension), which is also
+    the checkpoint directory basename (see main_distributed.py:165).
+    Returns an empty dict if squeue is not available.
+    """
+    if not shutil.which("squeue"):
+        return {}
+    try:
+        result = subprocess.run(
+            ["squeue", "-u", os.environ.get("USER", ""), "-o", "%j|%i|%T|%M|%D|%R", "--noheader"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        if result.returncode != 0:
+            return {}
+    except (subprocess.TimeoutExpired, OSError):
+        return {}
+
+    jobs = {}
+    for line in result.stdout.strip().splitlines():
+        parts = line.strip().split("|", 5)
+        if len(parts) < 6:
+            continue
+        name, job_id, state, elapsed, nodes, nodelist = parts
+        jobs.setdefault(name, []).append(
+            {
+                "job_id": job_id,
+                "state": state,
+                "time": elapsed,
+                "nodes": nodes,
+                "nodelist": nodelist,
+            }
+        )
+    return jobs
+
+
+SLURM_STATE_PRIORITY = {
+    "RUNNING": 0,
+    "COMPLETING": 1,
+    "CONFIGURING": 2,
+    "PENDING": 3,
+    "REQUEUED": 4,
+    "SUSPENDED": 5,
+}
+
+
+def lookup_slurm_status(dir_basename, squeue_jobs):
+    """Look up SLURM status for a checkpoint directory.
+
+    The SLURM job name matches the config filename (= checkpoint dir basename).
+    When multiple jobs match (e.g. same config queued with different resources),
+    the status is determined by the highest-priority state (RUNNING > PENDING).
+    Returns (status_str, details_list) where status_str is one of:
+      "RUNNING", "PENDING", "NOT RUNNING", or None if squeue unavailable.
+    """
+    if squeue_jobs is None:
+        return None, []
+
+    matching = squeue_jobs.get(dir_basename, [])
+    if not matching:
+        return "NOT RUNNING", []
+    # Pick the most important state: RUNNING > COMPLETING > PENDING > etc.
+    best = min(matching, key=lambda j: SLURM_STATE_PRIORITY.get(j["state"], 99))
+    return best["state"], matching
+
+
 def main():
     root = sys.argv[1] if len(sys.argv) > 1 else os.getcwd()
     root = os.path.abspath(root)
 
     print(f"Scanning for training checkpoints under: {root}")
+    print()
+
+    # Query SLURM for running/queued jobs
+    squeue_jobs = get_squeue_jobs()
+    has_squeue = bool(squeue_jobs) or shutil.which("squeue") is not None
+    if has_squeue:
+        total_jobs = sum(len(v) for v in squeue_jobs.values())
+        print(f"SLURM: found {total_jobs} job(s) for current user")
+    else:
+        print("SLURM: squeue not available, skipping job status checks")
     print()
 
     latest_files = find_latest_checkpoints(root)
@@ -120,15 +202,24 @@ def main():
         # Find periodic epoch checkpoints in same directory
         saved_epochs = find_epoch_checkpoints(directory, write_tag)
 
+        dir_rel = os.path.relpath(directory, root)
+        dir_basename = os.path.basename(directory)
+
+        # Look up SLURM job status
+        slurm_status, slurm_jobs_list = lookup_slurm_status(dir_basename, squeue_jobs if has_squeue else None)
+
         entry = {
             "relpath": relpath,
-            "dir": os.path.relpath(directory, root),
+            "dir": dir_rel,
+            "dir_basename": dir_basename,
             "mtime": mtime,
             "size": size,
             "epoch": epoch,
             "total": total,
             "loss": loss,
             "saved_epochs": saved_epochs,
+            "slurm_status": slurm_status,
+            "slurm_jobs": slurm_jobs_list,
         }
 
         if total is not None and epoch is not None and epoch >= total:
@@ -136,36 +227,80 @@ def main():
         else:
             in_progress.append(entry)
 
-    # Print in-progress / incomplete first (most useful)
-    if in_progress:
+    def format_progress(e):
+        epoch = e["epoch"]
+        total = e["total"]
+        if epoch is not None and total is not None and total > 0:
+            pct = epoch / total * 100
+            bar_len = 30
+            filled = int(bar_len * epoch / total)
+            bar = "#" * filled + "-" * (bar_len - filled)
+            return f"{epoch}/{total} ({pct:.0f}%) [{bar}]"
+        elif epoch is not None and total is not None:
+            return f"{epoch}/{total}"
+        elif epoch is not None:
+            return f"{epoch}/? epochs"
+        return "unknown"
+
+    def print_entry(e, show_slurm=True):
+        print(f"  {e['dir']}/")
+        print(f"    Progress:  {format_progress(e)}")
+        if e["loss"] is not None:
+            print(f"    Last loss: {e['loss']:.4f}")
+        if e["saved_epochs"]:
+            print(f"    Saved epochs: {e['saved_epochs']}")
+        if show_slurm and e.get("slurm_jobs"):
+            for job in e["slurm_jobs"]:
+                j = job
+                print(
+                    f"    SLURM:     {j['state']} (job {j['job_id']}, {j['time']},"
+                    f" {j['nodes']} node(s), {j['nodelist']})"
+                )
+        print(f"    Modified:  {e['mtime']}    Size: {e['size']}")
+        print()
+
+    # Sub-categorise incomplete checkpoints by SLURM status
+    running = [e for e in in_progress if e["slurm_status"] in ("RUNNING", "COMPLETING", "CONFIGURING")]
+    queued = [e for e in in_progress if e["slurm_status"] in ("PENDING", "REQUEUED", "SUSPENDED")]
+    not_running = [e for e in in_progress if e["slurm_status"] == "NOT RUNNING"]
+    other_slurm = [
+        e
+        for e in in_progress
+        if e["slurm_status"] is not None and e not in running and e not in queued and e not in not_running
+    ]
+    not_running.extend(other_slurm)  # Treat unexpected states as not-running
+
+    if has_squeue and (running or queued or not_running):
+        if not_running:
+            print(f"{'='*80}")
+            print(f"  NOT RUNNING — incomplete and no SLURM job found ({len(not_running)})")
+            print(f"{'='*80}")
+            print()
+            for e in not_running:
+                print_entry(e, show_slurm=False)
+
+        if queued:
+            print(f"{'='*80}")
+            print(f"  QUEUED — waiting in SLURM queue ({len(queued)})")
+            print(f"{'='*80}")
+            print()
+            for e in queued:
+                print_entry(e)
+
+        if running:
+            print(f"{'='*80}")
+            print(f"  RUNNING — active SLURM job ({len(running)})")
+            print(f"{'='*80}")
+            print()
+            for e in running:
+                print_entry(e)
+    elif in_progress:
         print(f"{'='*80}")
         print(f"  IN PROGRESS / INCOMPLETE ({len(in_progress)})")
         print(f"{'='*80}")
         print()
         for e in in_progress:
-            epoch = e["epoch"]
-            total = e["total"]
-            if epoch is not None and total is not None and total > 0:
-                pct = epoch / total * 100
-                bar_len = 30
-                filled = int(bar_len * epoch / total)
-                bar = "#" * filled + "-" * (bar_len - filled)
-                progress = f"{epoch}/{total} ({pct:.0f}%) [{bar}]"
-            elif epoch is not None and total is not None:
-                progress = f"{epoch}/{total}"
-            elif epoch is not None:
-                progress = f"{epoch}/? epochs"
-            else:
-                progress = "unknown"
-
-            print(f"  {e['dir']}/")
-            print(f"    Progress:  {progress}")
-            if e["loss"] is not None:
-                print(f"    Last loss: {e['loss']:.4f}")
-            if e["saved_epochs"]:
-                print(f"    Saved epochs: {e['saved_epochs']}")
-            print(f"    Modified:  {e['mtime']}    Size: {e['size']}")
-            print()
+            print_entry(e, show_slurm=False)
 
     # Print completed
     if completed:
@@ -174,14 +309,7 @@ def main():
         print(f"{'='*80}")
         print()
         for e in completed:
-            print(f"  {e['dir']}/")
-            print(f"    Progress:  {e['epoch']}/{e['total']} (done)")
-            if e["loss"] is not None:
-                print(f"    Last loss: {e['loss']:.4f}")
-            if e["saved_epochs"]:
-                print(f"    Saved epochs: {e['saved_epochs']}")
-            print(f"    Modified:  {e['mtime']}    Size: {e['size']}")
-            print()
+            print_entry(e, show_slurm=False)
 
     # Print errors
     if errors:
@@ -198,11 +326,16 @@ def main():
     # Summary
     print(f"{'='*80}")
     print("SUMMARY")
-    print(f"  Completed:   {len(completed)}")
-    print(f"  In progress: {len(in_progress)}")
+    print(f"  Completed:    {len(completed)}")
+    if has_squeue and in_progress:
+        print(f"  Running:      {len(running)}")
+        print(f"  Queued:       {len(queued)}")
+        print(f"  Not running:  {len(not_running)}")
+    else:
+        print(f"  Incomplete:   {len(in_progress)}")
     if errors:
-        print(f"  Errors:      {len(errors)}")
-    print(f"  Total:       {len(latest_files)}")
+        print(f"  Errors:       {len(errors)}")
+    print(f"  Total:        {len(latest_files)}")
 
 
 if __name__ == "__main__":
