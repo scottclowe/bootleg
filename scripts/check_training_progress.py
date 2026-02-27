@@ -13,6 +13,7 @@ ROOT_DIR defaults to the current working directory.
 
 import glob
 import os
+import platform
 import re
 import shutil
 import subprocess
@@ -154,10 +155,22 @@ def lookup_slurm_status(dir_basename, squeue_jobs):
     return best["state"], matching
 
 
+def get_cluster_name():
+    """Detect the current cluster name from environment or hostname."""
+    # CC_CLUSTER is set on DRAC clusters (available on login and compute nodes)
+    cluster = os.environ.get("CC_CLUSTER")
+    if cluster:
+        return cluster
+    # Fall back to hostname
+    return platform.node()
+
+
 def main():
     root = sys.argv[1] if len(sys.argv) > 1 else os.getcwd()
     root = os.path.abspath(root)
 
+    cluster = get_cluster_name()
+    print(f"Cluster: {cluster}")
     print(f"Scanning for training checkpoints under: {root}")
     print()
 
@@ -242,14 +255,16 @@ def main():
             return f"{epoch}/? epochs"
         return "unknown"
 
-    def print_entry(e, show_slurm=True):
+    def print_entry(e, status=None):
         print(f"  {e['dir']}/")
+        if status:
+            print(f"    Status:    {status} on {cluster}")
         print(f"    Progress:  {format_progress(e)}")
         if e["loss"] is not None:
             print(f"    Last loss: {e['loss']:.4f}")
         if e["saved_epochs"]:
             print(f"    Saved epochs: {e['saved_epochs']}")
-        if show_slurm and e.get("slurm_jobs"):
+        if e.get("slurm_jobs"):
             for job in e["slurm_jobs"]:
                 j = job
                 print(
@@ -277,7 +292,7 @@ def main():
             print(f"{'='*80}")
             print()
             for e in not_running:
-                print_entry(e, show_slurm=False)
+                print_entry(e, status="NOT RUNNING")
 
         if queued:
             print(f"{'='*80}")
@@ -285,7 +300,7 @@ def main():
             print(f"{'='*80}")
             print()
             for e in queued:
-                print_entry(e)
+                print_entry(e, status="QUEUED")
 
         if running:
             print(f"{'='*80}")
@@ -293,14 +308,14 @@ def main():
             print(f"{'='*80}")
             print()
             for e in running:
-                print_entry(e)
+                print_entry(e, status="RUNNING")
     elif in_progress:
         print(f"{'='*80}")
         print(f"  IN PROGRESS / INCOMPLETE ({len(in_progress)})")
         print(f"{'='*80}")
         print()
         for e in in_progress:
-            print_entry(e, show_slurm=False)
+            print_entry(e, status="INCOMPLETE")
 
     # Print completed
     if completed:
@@ -309,7 +324,7 @@ def main():
         print(f"{'='*80}")
         print()
         for e in completed:
-            print_entry(e, show_slurm=False)
+            print_entry(e, status="COMPLETED")
 
     # Print errors
     if errors:
