@@ -67,6 +67,7 @@ def make_image_dataset(
         copy_data = bool(os.environ.get("SLURM_TMPDIR"))
     root_path = os.path.expanduser(root_path)
     u_dataset_name = dataset_name.lower().replace("-", "")
+
     if u_dataset_name in {"in1k", "imagenet1k", "imagenet"}:
         suffix = "train" if training else "val"
         # Check for tar file (multiple naming conventions)
@@ -99,6 +100,7 @@ def make_image_dataset(
             if subset_file is not None:
                 dataset = ImageNetSubset(dataset, subset_file)
             logger.info("ImageNet-1k dataset created")
+
     elif u_dataset_name in {"in21k", "imagenet21k", "imagenet21kwinter2021"}:
         # ImageNet-21k Winter 2021 — single training set with synset subdirs at top level
         tar_candidates = []
@@ -126,6 +128,7 @@ def make_image_dataset(
             transform=transform,
         )
         logger.info("iNaturalist-2021 dataset created")
+
     elif u_dataset_name in {"eurosat"}:
         full_dataset = torchvision.datasets.EuroSAT(
             root=os.path.join(root_path, image_folder),
@@ -142,6 +145,7 @@ def make_image_dataset(
         )
         dataset = train_set if training else val_set
         logger.info(f"EuroSAT dataset created (split={'train' if training else 'val'}, n={len(dataset)})")
+
     elif u_dataset_name.startswith("imagenetc"):
         # ImageNet-C corruption robustness benchmark
         # Supports: imagenetc, imagenetc{corruption}, imagenetc{corruption}{severity}
@@ -279,8 +283,10 @@ def make_image_dataset(
             transform=transform,
         )
         logger.info("Galileo dataset created")
+
     else:
         raise ValueError(f"Unrecognized dataset name: {dataset_name}")
+
     return dataset
 
 
