@@ -398,22 +398,22 @@ def _background_copy_fn(src_tar, src_idx, dst_tar, dst_idx, signal_file, lock_pa
         try:
             lock.acquire()
         except Timeout:
-            logger.info(f"Another copy to {dst_tar} is already in progress, waiting...")
+            logger.warning(f"Another copy to {dst_tar} is already in progress, waiting...")
             lock = FileLock(lock_path, timeout=-1)
             lock.acquire()
             # After acquiring, check if the first copy already finished.
             if os.path.exists(signal_file):
-                logger.info(f"Copy was completed by another instance: {dst_tar}")
+                logger.warning(f"Copy was completed by another instance: {dst_tar}")
                 lock.release()
                 return
         try:
-            logger.info(f"Background copy started: {src_tar} -> {dst_tar}")
+            logger.warning(f"Background copy started: {src_tar} -> {dst_tar}")
             subprocess.run(["cp", src_tar, dst_tar], check=True)
             if os.path.exists(src_idx):
                 subprocess.run(["cp", src_idx, dst_idx], check=True)
             with open(signal_file, "w") as f:
                 f.write("done\n")
-            logger.info(f"Background copy complete ({(time.time() - start) / 60.:.1f} min)")
+            logger.warning(f"Background copy complete ({(time.time() - start) / 60.:.1f} min)")
         finally:
             lock.release()
     except Exception:
@@ -518,7 +518,7 @@ class ImageFolderTar(torch.utils.data.Dataset):
         # The signal file lives on local NVMe so this stat() is ~free.
         if self._local_tar_path is not None and not self._copy_switched:
             if os.path.exists(self._copy_done_signal):
-                logger.info(f"Switching to local tar: {self._local_tar_path}")
+                logger.warning(f"Switching to local tar: {self._local_tar_path}")
                 self.tar_path = self._local_tar_path
                 self._copy_switched = True
                 if self._fh is not None:
