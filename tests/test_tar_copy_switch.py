@@ -1,0 +1,374 @@
+"""
+Tests for ImageFolderTar background-copy switching with DataLoader workers.
+
+Verifies that after a background copy completes, DataLoader workers
+(created via the "spawn" multiprocessing start method) detect the signal
+file and transparently switch to reading from the local tar copy.
+
+The dataset contains only plain strings and bools (no multiprocessing.Value
+or other unpicklable objects), so it serialises cleanly for any
+multiprocessing context.  Workers poll ``os.path.exists()`` on the signal
+file inside ``_get_fh()`` on every ``__getitem__`` call and switch when
+the signal appears.
+
+Test strategy
+-------------
+To verify which tar file DataLoader workers actually read from, we
+**delete one of the two tar files** and check whether iteration succeeds
+or fails.  This avoids needing wrapper classes (which can't survive spawn
+pickling) or cross-process communication.
+"""
+
+import io
+import os
+import shutil
+import tarfile
+
+import numpy as np
+import pytest
+import torch
+import torch.utils.data
+from PIL import Image
+from torchvision import transforms
+
+from src.datasets.imagefolder_tar import ImageFolderTar, build_tar_index
+
+# ---------------------------------------------------------------------------
+# Constants
+# ---------------------------------------------------------------------------
+NUM_CLASSES = 3
+IMAGES_PER_CLASS = 4
+NUM_IMAGES = NUM_CLASSES * IMAGES_PER_CLASS
+IMAGE_SIZE = 8  # tiny images — just need valid JPEGs
+BATCH_SIZE = 4
+NUM_WORKERS = 2
+
+
+# ---------------------------------------------------------------------------
+# Fixtures
+# ---------------------------------------------------------------------------
+@pytest.fixture()
+def dummy_tar(tmp_path):
+    """Create a small uncompressed tar with synthetic JPEG images.
+
+    Layout mirrors ImageNet: ``class_NNN/img_MMM.JPEG`` inside the tar.
+    Returns the path to the tar file.
+    """
+    tar_path = str(tmp_path / "dummy_dataset.tar")
+    with tarfile.open(tar_path, "w:") as tf:
+        for cls_idx in range(NUM_CLASSES):
+            cls_name = f"class_{cls_idx:03d}"
+            for img_idx in range(IMAGES_PER_CLASS):
+                # Create a tiny JPEG in memory
+                arr = np.random.RandomState(cls_idx * 1000 + img_idx).randint(
+                    0, 255, (IMAGE_SIZE, IMAGE_SIZE, 3), dtype=np.uint8
+                )
+                img = Image.fromarray(arr)
+                buf = io.BytesIO()
+                img.save(buf, format="JPEG")
+                buf.seek(0)
+                data = buf.read()
+
+                info = tarfile.TarInfo(name=f"{cls_name}/img_{img_idx:03d}.JPEG")
+                info.size = len(data)
+                tf.addfile(info, io.BytesIO(data))
+    # Pre-build the index so workers don't race to build it
+    build_tar_index(tar_path)
+    return tar_path
+
+
+@pytest.fixture()
+def local_copy_env(dummy_tar, tmp_path):
+    """Set up a "local scratch" copy of the dummy tar.
+
+    Returns a dict with paths needed by the tests:
+    - ``tar_path``: original ("network") tar
+    - ``local_tar_path``: copy in a separate directory (simulates SLURM_TMPDIR)
+    - ``signal_file``: the copy-done signal file path
+    """
+    local_dir = str(tmp_path / "local_scratch")
+    os.makedirs(local_dir, exist_ok=True)
+
+    tar_basename = os.path.basename(dummy_tar)
+    local_tar = os.path.join(local_dir, tar_basename)
+    signal_file = os.path.join(local_dir, f"tar_copy_done_{tar_basename}")
+
+    # Copy tar + index to local dir
+    shutil.copy2(dummy_tar, local_tar)
+    shutil.copy2(dummy_tar + ".idx", local_tar + ".idx")
+
+    return {
+        "tar_path": dummy_tar,
+        "local_tar_path": local_tar,
+        "signal_file": signal_file,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+def _setup_dataset_for_copy_switch(env, create_signal=False):
+    """Create an ImageFolderTar and configure it as if a background copy
+    has been initiated (without actually using _init_background_copy,
+    since we don't have real SLURM_TMPDIR).
+
+    Manually sets the internal attributes that _init_background_copy
+    would set.
+
+    If *create_signal* is True, also writes the signal file (simulating
+    that the copy has already finished).
+    """
+    ds = ImageFolderTar(tar_path=env["tar_path"], transform=transforms.ToTensor(), copy_data=False)
+    ds._local_tar_path = env["local_tar_path"]
+    ds._copy_done_signal = env["signal_file"]
+    ds._copy_switched = False
+
+    if create_signal:
+        with open(env["signal_file"], "w") as f:
+            f.write("done\n")
+
+    return ds
+
+
+def _make_spawn_loader(dataset, persistent_workers=False):
+    """Create a DataLoader with spawn workers for testing."""
+    return torch.utils.data.DataLoader(
+        dataset,
+        batch_size=BATCH_SIZE,
+        num_workers=NUM_WORKERS,
+        persistent_workers=persistent_workers,
+        shuffle=False,
+        multiprocessing_context="spawn",
+    )
+
+
+def _consume_all(loader):
+    """Iterate through a DataLoader, collecting all (img, label) batches."""
+    batches = []
+    for batch in loader:
+        batches.append(batch)
+    return batches
+
+
+# ---------------------------------------------------------------------------
+# Unit tests for _get_fh() worker-side signal detection
+# ---------------------------------------------------------------------------
+class TestGetFhSignalDetection:
+    """Tests that _get_fh() detects the signal file and switches in-process.
+
+    These test the mechanism that DataLoader workers use to detect the
+    background copy completion.  The tests run in the main process but
+    exercise the same code path that workers would.
+    """
+
+    def test_get_fh_switches_when_signal_exists(self, local_copy_env):
+        """_get_fh() should detect the signal file and switch tar_path."""
+        ds = _setup_dataset_for_copy_switch(local_copy_env, create_signal=True)
+        assert ds._copy_switched is False
+
+        # Trigger _get_fh() via __getitem__
+        _ = ds[0]
+
+        assert ds._copy_switched is True
+        assert ds.tar_path == local_copy_env["local_tar_path"]
+        assert ds._fh.name == local_copy_env["local_tar_path"]
+
+    def test_get_fh_no_switch_without_signal(self, local_copy_env):
+        """_get_fh() should NOT switch when signal file doesn't exist."""
+        ds = _setup_dataset_for_copy_switch(local_copy_env, create_signal=False)
+
+        _ = ds[0]
+
+        assert ds._copy_switched is False
+        assert ds.tar_path == local_copy_env["tar_path"]
+        assert ds._fh.name == local_copy_env["tar_path"]
+
+    def test_get_fh_late_signal_switches_on_next_call(self, local_copy_env):
+        """If signal appears between __getitem__ calls, the next call switches."""
+        ds = _setup_dataset_for_copy_switch(local_copy_env, create_signal=False)
+
+        # First read: no signal, uses network tar
+        _ = ds[0]
+        assert ds.tar_path == local_copy_env["tar_path"]
+
+        # Signal arrives
+        with open(local_copy_env["signal_file"], "w") as f:
+            f.write("done\n")
+
+        # Second read: detects signal, switches to local tar
+        _ = ds[1]
+        assert ds._copy_switched is True
+        assert ds.tar_path == local_copy_env["local_tar_path"]
+        assert ds._fh.name == local_copy_env["local_tar_path"]
+
+    def test_get_fh_skips_check_after_switch(self, local_copy_env):
+        """After switching, _get_fh() should not re-check the signal file."""
+        ds = _setup_dataset_for_copy_switch(local_copy_env, create_signal=True)
+
+        _ = ds[0]
+        assert ds._copy_switched is True
+
+        # Delete signal file — shouldn't matter, _copy_switched is True
+        os.remove(local_copy_env["signal_file"])
+        _ = ds[1]  # should not crash
+        assert ds.tar_path == local_copy_env["local_tar_path"]
+
+
+# ---------------------------------------------------------------------------
+# Pickle compatibility tests
+# ---------------------------------------------------------------------------
+class TestPickleCompat:
+    """Verify the dataset can be pickled for spawn-based DataLoader workers."""
+
+    def test_dataset_picklable_for_spawn(self, local_copy_env):
+        """Dataset with pending background copy should be picklable.
+
+        This was broken when the dataset contained a multiprocessing.Value
+        whose SemLock context didn't match the DataLoader's spawn context.
+        """
+        import pickle
+
+        ds = _setup_dataset_for_copy_switch(local_copy_env, create_signal=False)
+        # Regular pickle (as used by spawn ForkingPickler for the dataset
+        # attributes).  This would fail with multiprocessing.Value due to
+        # SemLock context mismatch.
+        data = pickle.dumps(ds)
+        ds2 = pickle.loads(data)
+
+        assert ds2.tar_path == local_copy_env["tar_path"]
+        assert ds2._local_tar_path == local_copy_env["local_tar_path"]
+        assert ds2._copy_done_signal == local_copy_env["signal_file"]
+        assert ds2._copy_switched is False
+
+    def test_pickled_dataset_detects_signal(self, local_copy_env):
+        """After unpickling, the dataset should still detect the signal file."""
+        import pickle
+
+        ds = _setup_dataset_for_copy_switch(local_copy_env, create_signal=False)
+        data = pickle.dumps(ds)
+        ds2 = pickle.loads(data)
+
+        # Signal appears after unpickling (simulates worker lifecycle)
+        with open(local_copy_env["signal_file"], "w") as f:
+            f.write("done\n")
+
+        _ = ds2[0]
+        assert ds2._copy_switched is True
+        assert ds2.tar_path == local_copy_env["local_tar_path"]
+
+
+# ---------------------------------------------------------------------------
+# Integration tests: DataLoader with spawn workers
+# ---------------------------------------------------------------------------
+class TestSpawnDataLoaderIntegration:
+    """Integration tests with real DataLoader and spawn workers.
+
+    Workers detect the signal file themselves via _get_fh() — no
+    DataLoader recreation needed.
+    """
+
+    def test_workers_switch_when_signal_exists_before_start(self, local_copy_env):
+        """When the signal exists before workers start, they switch on
+        their first __getitem__ and read from the local tar.
+
+        Verified by deleting the network tar before creating the loader.
+        """
+        ds = _setup_dataset_for_copy_switch(local_copy_env, create_signal=True)
+
+        # Remove network tar — workers must use local copy
+        os.remove(local_copy_env["tar_path"])
+
+        loader = _make_spawn_loader(ds)
+        batches = _consume_all(loader)
+        assert len(batches) > 0
+        total_samples = sum(b[0].shape[0] for b in batches)
+        assert total_samples == NUM_IMAGES
+
+    def test_workers_use_network_when_no_signal(self, local_copy_env):
+        """Without a signal file, workers read from the network tar.
+
+        Verified by deleting the local tar.
+        """
+        ds = _setup_dataset_for_copy_switch(local_copy_env, create_signal=False)
+
+        # Remove local tar — workers should use network
+        os.remove(local_copy_env["local_tar_path"])
+
+        loader = _make_spawn_loader(ds)
+        batches = _consume_all(loader)
+        assert len(batches) > 0
+        total_samples = sum(b[0].shape[0] for b in batches)
+        assert total_samples == NUM_IMAGES
+
+    def test_full_switch_sequence(self, local_copy_env):
+        """End-to-end: workers start with network, then switch to local.
+
+        1. Workers start reading from network tar (no signal)
+        2. Signal file appears (copy finishes)
+        3. Workers detect on next _get_fh() and switch
+        4. Network tar removed — workers still read from local
+        """
+        env = local_copy_env
+        ds = _setup_dataset_for_copy_switch(env, create_signal=False)
+
+        # Phase 1: workers read from network (verify by deleting local)
+        os.remove(env["local_tar_path"])
+        loader = _make_spawn_loader(ds)
+        batches1 = _consume_all(loader)
+        assert len(batches1) > 0
+        del loader
+
+        # Restore local tar for the switch
+        shutil.copy2(env["tar_path"], env["local_tar_path"])
+        shutil.copy2(env["tar_path"] + ".idx", env["local_tar_path"] + ".idx")
+
+        # Phase 2: signal appears
+        with open(env["signal_file"], "w") as f:
+            f.write("done\n")
+
+        # Phase 3+4: new workers detect signal and use local tar
+        # Delete network tar to prove workers switch
+        os.remove(env["tar_path"])
+        loader2 = _make_spawn_loader(ds)
+        batches2 = _consume_all(loader2)
+        assert len(batches2) > 0
+
+    def test_persistent_workers_switch_on_late_signal(self, local_copy_env):
+        """With persistent_workers=True, workers detect a late signal.
+
+        Workers start without signal, then the signal appears mid-iteration.
+        On the next __getitem__ call, _get_fh() detects the signal and
+        switches.  We verify by checking that iteration continues to
+        produce valid data.
+        """
+        env = local_copy_env
+        ds = _setup_dataset_for_copy_switch(env, create_signal=False)
+
+        loader = _make_spawn_loader(ds, persistent_workers=True)
+
+        # First epoch: no signal, workers read from network tar
+        batches1 = _consume_all(loader)
+        assert len(batches1) > 0
+
+        # Signal appears between epochs (simulates background copy completing)
+        with open(env["signal_file"], "w") as f:
+            f.write("done\n")
+
+        # Second epoch: persistent workers detect signal on next _get_fh()
+        # and switch to local tar.  Verify data is still valid.
+        batches2 = _consume_all(loader)
+        assert len(batches2) > 0
+        total_samples = sum(b[0].shape[0] for b in batches2)
+        assert total_samples == NUM_IMAGES
+
+    def test_data_integrity_after_switch(self, local_copy_env):
+        """Samples should be identical whether read from network or local tar."""
+        env = local_copy_env
+        ds_network = ImageFolderTar(tar_path=env["tar_path"], copy_data=False)
+        ds_local = ImageFolderTar(tar_path=env["local_tar_path"], copy_data=False)
+
+        for i in range(len(ds_network)):
+            img_net, label_net = ds_network[i]
+            img_loc, label_loc = ds_local[i]
+            assert label_net == label_loc
+            assert np.array_equal(np.array(img_net), np.array(img_loc))

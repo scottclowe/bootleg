@@ -444,7 +444,10 @@ class ImageFolderTar(torch.utils.data.Dataset):
         self.transform = transform
         self.target_transform = target_transform
 
-        # Background copy state (set before fork, read by workers)
+        # Background copy state (set before fork/spawn, read by workers).
+        # Workers detect copy completion by polling os.path.exists() on the
+        # signal file in _get_fh().  All attributes are plain strings/bools
+        # so they survive pickle serialization for any multiprocessing context.
         self._local_tar_path = None
         self._copy_done_signal = None
         self._copy_switched = False
@@ -515,9 +518,10 @@ class ImageFolderTar(torch.utils.data.Dataset):
         pid = os.getpid()
 
         # Check if background copy completed and switch to local path.
-        # The signal file lives on local NVMe so this stat() is ~free.
+        # The signal file lives on local scratch so the stat() is cheap.
+        # Once _copy_switched is True this block is skipped entirely.
         if self._local_tar_path is not None and not self._copy_switched:
-            if os.path.exists(self._copy_done_signal):
+            if self._copy_done_signal is not None and os.path.exists(self._copy_done_signal):
                 logger.warning(f"Switching to local tar: {self._local_tar_path}")
                 self.tar_path = self._local_tar_path
                 self._copy_switched = True
