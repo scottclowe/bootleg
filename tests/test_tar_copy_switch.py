@@ -361,6 +361,32 @@ class TestSpawnDataLoaderIntegration:
         total_samples = sum(b[0].shape[0] for b in batches2)
         assert total_samples == NUM_IMAGES
 
+    def test_persistent_workers_prove_switch_by_tar_deletion(self, local_copy_env):
+        """Persistent workers detect late signal and provably switch.
+
+        Like test_persistent_workers_switch_on_late_signal, but deletes the
+        network tar after the signal appears to *prove* workers read from
+        the local copy (not just that iteration succeeds).
+        """
+        env = local_copy_env
+        ds = _setup_dataset_for_copy_switch(env, create_signal=False)
+
+        loader = _make_spawn_loader(ds, persistent_workers=True)
+
+        # Epoch 1: no signal, workers read from network
+        batches1 = _consume_all(loader)
+        assert len(batches1) > 0
+
+        # Signal appears + delete network tar
+        with open(env["signal_file"], "w") as f:
+            f.write("done\n")
+        os.remove(env["tar_path"])
+
+        # Epoch 2: workers must switch to local — network tar is gone
+        batches2 = _consume_all(loader)
+        total = sum(b[0].shape[0] for b in batches2)
+        assert total == NUM_IMAGES
+
     def test_data_integrity_after_switch(self, local_copy_env):
         """Samples should be identical whether read from network or local tar."""
         env = local_copy_env
@@ -372,3 +398,236 @@ class TestSpawnDataLoaderIntegration:
             img_loc, label_loc = ds_local[i]
             assert label_net == label_loc
             assert np.array_equal(np.array(img_net), np.array(img_loc))
+
+
+# ---------------------------------------------------------------------------
+# Pickle compatibility: _SeedableDatasetWrapper
+# ---------------------------------------------------------------------------
+class TestSeedableWrapperCompat:
+    """Verify signal detection works through _SeedableDatasetWrapper.
+
+    In production, MultiEpochsDataLoaderDDP wraps the dataset in
+    _SeedableDatasetWrapper before workers are spawned.  The wrapper
+    must not interfere with signal-file detection or pickling.
+    """
+
+    def test_wrapped_dataset_picklable(self, local_copy_env):
+        """_SeedableDatasetWrapper(ImageFolderTar) pickles cleanly."""
+        import pickle
+
+        from src.utils.samplers import _SeedableDatasetWrapper
+
+        ds = _setup_dataset_for_copy_switch(local_copy_env, create_signal=False)
+        wrapped = _SeedableDatasetWrapper(ds, global_seed=42)
+
+        data = pickle.dumps(wrapped)
+        wrapped2 = pickle.loads(data)
+
+        inner = wrapped2.dataset
+        assert inner.tar_path == local_copy_env["tar_path"]
+        assert inner._local_tar_path == local_copy_env["local_tar_path"]
+        assert inner._copy_done_signal == local_copy_env["signal_file"]
+        assert inner._copy_switched is False
+
+    def test_wrapped_dataset_detects_signal_after_unpickle(self, local_copy_env):
+        """Signal detection works on an unpickled wrapped dataset."""
+        import pickle
+
+        from src.utils.samplers import _SeedableDatasetWrapper
+
+        ds = _setup_dataset_for_copy_switch(local_copy_env, create_signal=False)
+        wrapped = _SeedableDatasetWrapper(ds, global_seed=42)
+
+        data = pickle.dumps(wrapped)
+        wrapped2 = pickle.loads(data)
+
+        # Signal appears after unpickling
+        with open(local_copy_env["signal_file"], "w") as f:
+            f.write("done\n")
+
+        _ = wrapped2[0]
+        assert wrapped2.dataset._copy_switched is True
+        assert wrapped2.dataset.tar_path == local_copy_env["local_tar_path"]
+
+    def test_wrapped_spawn_loader_switches(self, local_copy_env):
+        """Spawn DataLoader with wrapped dataset detects signal."""
+        from src.utils.samplers import _SeedableDatasetWrapper
+
+        ds = _setup_dataset_for_copy_switch(local_copy_env, create_signal=True)
+        wrapped = _SeedableDatasetWrapper(ds, global_seed=42)
+
+        # Delete network tar — workers must use local
+        os.remove(local_copy_env["tar_path"])
+
+        loader = torch.utils.data.DataLoader(
+            wrapped,
+            batch_size=BATCH_SIZE,
+            num_workers=NUM_WORKERS,
+            shuffle=False,
+            multiprocessing_context="spawn",
+        )
+        batches = _consume_all(loader)
+        total = sum(b[0].shape[0] for b in batches)
+        assert total == NUM_IMAGES
+
+
+# ---------------------------------------------------------------------------
+# Integration tests: MultiEpochsDataLoaderDDP (production stack)
+# ---------------------------------------------------------------------------
+class TestMultiEpochsDataLoaderDDP:
+    """Integration tests using the actual production DataLoader.
+
+    MultiEpochsDataLoaderDDP wraps the dataset in _SeedableDatasetWrapper,
+    uses _RepeatSamplerDDP for infinite iteration, and creates a single
+    persistent iterator in __init__.  This is the exact stack used in
+    training.
+    """
+
+    @staticmethod
+    def _make_production_loader(dataset, persistent_workers=True):
+        """Create a MultiEpochsDataLoaderDDP matching the production config."""
+        from src.utils.samplers import MultiEpochsDataLoaderDDP
+
+        sampler = torch.utils.data.distributed.DistributedSampler(
+            dataset,
+            num_replicas=1,
+            rank=0,
+            shuffle=False,
+            drop_last=False,
+        )
+        return MultiEpochsDataLoaderDDP(
+            dataset,
+            batch_size=BATCH_SIZE,
+            sampler=sampler,
+            num_workers=NUM_WORKERS,
+            persistent_workers=persistent_workers,
+            multiprocessing_context="spawn",
+            seed=42,
+            epoch=0,
+        )
+
+    def test_production_loader_basic(self, local_copy_env):
+        """MultiEpochsDataLoaderDDP works with no background copy."""
+        ds = ImageFolderTar(
+            tar_path=local_copy_env["tar_path"],
+            transform=transforms.ToTensor(),
+            copy_data=False,
+        )
+        loader = self._make_production_loader(ds)
+        batches = _consume_all(loader)
+        total = sum(b[0].shape[0] for b in batches)
+        assert total == NUM_IMAGES
+
+    def test_production_loader_switches_on_signal(self, local_copy_env):
+        """Workers in MultiEpochsDataLoaderDDP detect signal and switch.
+
+        Verified by deleting the network tar after signal.
+        """
+        ds = _setup_dataset_for_copy_switch(local_copy_env, create_signal=True)
+
+        # Delete network tar — workers must read from local
+        os.remove(local_copy_env["tar_path"])
+
+        loader = self._make_production_loader(ds)
+        batches = _consume_all(loader)
+        total = sum(b[0].shape[0] for b in batches)
+        assert total == NUM_IMAGES
+
+    def test_production_loader_persistent_late_signal(self, local_copy_env):
+        """Persistent workers in MultiEpochsDataLoaderDDP detect late signal.
+
+        This is the closest reproduction of the production scenario:
+        1. Epoch 1: workers read from network (no signal)
+        2. Signal appears between epochs
+        3. Epoch 2: workers detect signal and switch
+        4. Network tar deleted — proves workers use local copy
+        """
+        env = local_copy_env
+        ds = _setup_dataset_for_copy_switch(env, create_signal=False)
+
+        loader = self._make_production_loader(ds, persistent_workers=True)
+
+        # Epoch 1: no signal, read from network
+        batches1 = _consume_all(loader)
+        assert sum(b[0].shape[0] for b in batches1) == NUM_IMAGES
+
+        # Signal appears + delete network tar
+        with open(env["signal_file"], "w") as f:
+            f.write("done\n")
+        os.remove(env["tar_path"])
+
+        # Epoch 2: persistent workers must switch to local
+        batches2 = _consume_all(loader)
+        total = sum(b[0].shape[0] for b in batches2)
+        assert total == NUM_IMAGES
+
+    def test_production_loader_multi_epoch_stability(self, local_copy_env):
+        """Workers remain stable across multiple epochs after switching.
+
+        Runs 4 epochs: 2 before signal, 2 after.
+        """
+        env = local_copy_env
+        ds = _setup_dataset_for_copy_switch(env, create_signal=False)
+
+        loader = self._make_production_loader(ds, persistent_workers=True)
+
+        # Epochs 1-2: no signal
+        for _ in range(2):
+            batches = _consume_all(loader)
+            assert sum(b[0].shape[0] for b in batches) == NUM_IMAGES
+
+        # Signal appears
+        with open(env["signal_file"], "w") as f:
+            f.write("done\n")
+
+        # Epochs 3-4: after signal
+        for _ in range(2):
+            batches = _consume_all(loader)
+            assert sum(b[0].shape[0] for b in batches) == NUM_IMAGES
+
+
+# ---------------------------------------------------------------------------
+# Background copy thread simulation
+# ---------------------------------------------------------------------------
+class TestBackgroundCopyThread:
+    """Test signal detection when a real background thread writes the signal.
+
+    Simulates the production scenario where a daemon thread copies the tar
+    and writes the signal file while workers are actively iterating.
+    """
+
+    def test_concurrent_copy_and_iteration(self, local_copy_env):
+        """Workers detect a signal written by a concurrent thread.
+
+        A background thread writes the signal file after a short delay
+        while persistent workers are iterating.  After enough epochs,
+        the workers should have switched.
+        """
+        import threading
+        import time
+
+        env = local_copy_env
+        ds = _setup_dataset_for_copy_switch(env, create_signal=False)
+
+        loader = _make_spawn_loader(ds, persistent_workers=True)
+
+        # Start thread that writes signal after a brief delay
+        def write_signal_delayed():
+            time.sleep(0.5)
+            with open(env["signal_file"], "w") as f:
+                f.write("done\n")
+
+        t = threading.Thread(target=write_signal_delayed, daemon=True)
+        t.start()
+
+        # Iterate for several epochs — signal should appear during iteration
+        for _ in range(5):
+            _consume_all(loader)
+
+        t.join(timeout=5)
+
+        # Delete network tar and iterate once more to prove switch happened
+        os.remove(env["tar_path"])
+        batches = _consume_all(loader)
+        total = sum(b[0].shape[0] for b in batches)
+        assert total == NUM_IMAGES
