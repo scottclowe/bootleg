@@ -122,7 +122,7 @@ class Trainer:
         # -- overwrite number of data workers
         args_eval["data"]["num_workers"] = min(args_eval["data"]["num_workers"], self.cpus_per_task)
 
-        with slurm_error_handler(logger=logger, node_tracker=self.node_tracker):
+        with slurm_error_handler(node_tracker=self.node_tracker):
             # Run training
             eval_main(
                 eval_name,

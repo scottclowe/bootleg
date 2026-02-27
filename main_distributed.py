@@ -127,7 +127,7 @@ class Trainer:
 
         resume_preempt = False if load_model is None else load_model
 
-        with slurm_error_handler(logger=logger, node_tracker=self.node_tracker):
+        with slurm_error_handler(node_tracker=self.node_tracker):
             # Run training
             app_main(args=params, resume_preempt=resume_preempt, timeout=self.timeout, fork_path=self.fork_path)
             # Success!
