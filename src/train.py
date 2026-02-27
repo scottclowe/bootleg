@@ -345,6 +345,11 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
     batch_size = total_batch_size // world_size
     args["data"]["world_size"] = world_size
     logger.info(f"Initialized (rank/world-size) {rank}/{world_size}")
+
+    from src.utils.logging import log_git_info
+
+    log_git_info()
+
     if rank > 0:
         logger.info("Reducing logging level to ERROR")
         logger.setLevel(logging.WARNING)

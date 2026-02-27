@@ -175,6 +175,10 @@ def main(
 ):
     logger.info(f"Running evaluation: {eval_name}")
 
+    from src.utils.logging import log_git_info
+
+    log_git_info()
+
     # Resolve third_party_checkpoint (infer model type if True)
     third_party_checkpoint = resolve_third_party_checkpoint(third_party_checkpoint, pretrained_checkpoint)
 

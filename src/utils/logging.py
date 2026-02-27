@@ -8,6 +8,7 @@
 import functools
 import logging
 import math
+import subprocess
 import sys
 from collections import defaultdict
 
@@ -15,6 +16,22 @@ import torch
 
 logging.basicConfig(stream=sys.stdout, level=logging.INFO)
 logger = logging.getLogger()
+
+
+def log_git_info():
+    """Log the current git commit, branch, and dirty status."""
+    try:
+        commit = subprocess.check_output(
+            ["git", "rev-parse", "--short", "HEAD"], text=True, stderr=subprocess.DEVNULL
+        ).strip()
+        branch = subprocess.check_output(
+            ["git", "rev-parse", "--abbrev-ref", "HEAD"], text=True, stderr=subprocess.DEVNULL
+        ).strip()
+        dirty = subprocess.check_output(["git", "status", "--porcelain"], text=True, stderr=subprocess.DEVNULL).strip()
+        dirty_flag = " (dirty)" if dirty else ""
+        logger.info(f"Git: {commit} on {branch}{dirty_flag}")
+    except Exception:
+        pass
 
 
 def gpu_timer(closure, log_timings=True):
