@@ -598,7 +598,9 @@ def run_knn_probe(
 
         if rank == 0:
             for k, metrics in sorted((k, m) for k, m in pool_results.items() if k != "best"):
-                logger.info(f"kNN probe [{pool_name}]: k={k}, top1={metrics['top1']:.2f}%, top5={metrics['top5']:.2f}%")
+                logger.info(
+                    f"kNN probe [{pool_name}]: k={k:3d}, top1={metrics['top1']:.2f}%, top5={metrics['top5']:.2f}%"
+                )
             logger.info(f"kNN probe [{pool_name}]: best top1={best_top1:.2f}%, best top5={best_top5:.2f}%")
 
     durations["classify"] = time.time() - t_classify_start
