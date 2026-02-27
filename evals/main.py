@@ -42,7 +42,7 @@ def process_main(rank, fname, world_size, devices, pretrained_checkpoint=None, t
     if rank == 0:
         logger.setLevel(logging.INFO)
     else:
-        logger.setLevel(logging.ERROR)
+        logger.setLevel(logging.WARNING)
 
     logger.info(f"called-params {fname}")
 

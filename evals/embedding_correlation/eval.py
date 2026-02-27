@@ -142,7 +142,7 @@ def main(
     world_size, rank = init_distributed()
     logger.info(f"Initialized (rank/world-size) {rank}/{world_size}")
     if rank > 0:
-        logger.setLevel(logging.ERROR)
+        logger.setLevel(logging.WARNING)
         use_wandb = False
 
     # ----------------------------------------------------------------------- #

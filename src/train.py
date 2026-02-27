@@ -64,7 +64,7 @@ from src.utils.schedulers import update_ema_decoupled
 from src.utils.standardization import apply_standardization
 from src.utils.tensors import repeat_interleave_batch
 
-logging.basicConfig(stream=sys.stdout, level=logging.INFO)
+logging.basicConfig(stream=sys.stdout, level=logging.WARNING)
 logger = logging.getLogger()
 
 
@@ -347,7 +347,7 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
     logger.info(f"Initialized (rank/world-size) {rank}/{world_size}")
     if rank > 0:
         logger.info("Reducing logging level to ERROR")
-        logger.setLevel(logging.ERROR)
+        logger.setLevel(logging.WARNING)
         use_wandb = False
 
     # -- log/checkpointing paths

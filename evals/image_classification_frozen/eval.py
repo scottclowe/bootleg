@@ -188,7 +188,7 @@ def main(
     logger.info(f"Initialized (rank/world-size) {rank}/{world_size}")
     if rank > 0:
         logger.info("Reducing logging level to ERROR")
-        logger.setLevel(logging.ERROR)
+        logger.setLevel(logging.WARNING)
         use_wandb = False
 
     # Initialize model

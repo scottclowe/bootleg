@@ -139,7 +139,7 @@ def main(
     batch_size = knn_batch_size
     logger.info(f"Initialized (rank/world-size) {rank}/{world_size}")
     if rank > 0:
-        logger.setLevel(logging.ERROR)
+        logger.setLevel(logging.WARNING)
         use_wandb = False
 
     # -- Initialize encoder
