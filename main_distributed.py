@@ -59,6 +59,12 @@ parser.add_argument(
 parser.add_argument("--resume-from", type=str, help="path to checkpoint to resume from")
 parser.add_argument("--fork-from", type=str, help="path to checkpoint to resume from")
 parser.add_argument("--replace", type=str, help="ID of job(s) to replace in the queue")
+parser.add_argument(
+    "--sbatch",
+    action="append",
+    default=None,
+    help="Additional sbatch parameters as key=value pairs, e.g. --sbatch switches=1",
+)
 
 
 class Trainer:
@@ -166,6 +172,10 @@ def launch():
     add_params = {"requeue": True}
     if args.nodelist is not None:
         add_params["nodelist"] = args.nodelist
+    if args.sbatch is not None:
+        for item in args.sbatch:
+            key, _, value = item.partition("=")
+            add_params[key] = value if value else True
     executor.update_parameters(
         name=job_name,
         slurm_partition=args.partition,

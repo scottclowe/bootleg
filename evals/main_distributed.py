@@ -60,6 +60,12 @@ parser.add_argument(
     help="job id to depend on, e.g. afterok:1234",
 )
 parser.add_argument("--replace", type=str, help="ID of job(s) to replace in the queue")
+parser.add_argument(
+    "--sbatch",
+    action="append",
+    default=None,
+    help="Additional sbatch parameters as key=value pairs, e.g. --sbatch switches=1",
+)
 
 
 class Trainer:
@@ -159,6 +165,7 @@ def launch_evals_with_parsed_args(
     delay_seconds=0,
     mem_per_node=None,
     mem_per_gpu=None,
+    slurm_additional_parameters=None,
     **kwargs,
 ):
     if not isinstance(args_for_evals, list):
@@ -167,10 +174,13 @@ def launch_evals_with_parsed_args(
 
     time.sleep(delay_seconds)
     logger.info("Launching evaluations in separate jobs...")
+    add_params = {"requeue": True}
+    if slurm_additional_parameters is not None:
+        add_params.update(slurm_additional_parameters)
     executor = submitit.AutoExecutor(folder=os.path.join(submitit_folder, "job_%j"), slurm_max_num_timeout=20)
     executor.update_parameters(
         timeout_min=timeout,
-        slurm_additional_parameters={"requeue": True},
+        slurm_additional_parameters=add_params,
         **kwargs,
     )
     if mem_per_node is not None and mem_per_node != "0":
@@ -245,6 +255,13 @@ def launch_evals():
     # 3. Launch evals with parsed config files
     # ---------------------------------------------------------------------- #
     job_name = f"{os.path.splitext(os.path.basename(args.fname))[0]}"
+    sbatch_params = None
+    if args.sbatch is not None:
+        sbatch_params = {}
+        for item in args.sbatch:
+            key, _, value = item.partition("=")
+            sbatch_params[key] = value if value else True
+
     launch_evals_with_parsed_args(
         args_for_evals=configs,
         submitit_folder=args.folder,
@@ -264,6 +281,7 @@ def launch_evals():
         slurm_account=args.account,
         slurm_exclude=args.exclude,
         slurm_dependency=args.dependency,
+        slurm_additional_parameters=sbatch_params,
     )
     # ---------------------------------------------------------------------- #
 
