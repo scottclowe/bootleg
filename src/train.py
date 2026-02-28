@@ -69,7 +69,16 @@ logging.basicConfig(stream=sys.stdout, level=logging.WARNING)
 logger = logging.getLogger()
 
 
+def _redirect_tmpdir():
+    """Point TMPDIR at SLURM_TMPDIR so tempfile avoids small /tmp on shared nodes."""
+    slurm_tmpdir = os.environ.get("SLURM_TMPDIR")
+    if slurm_tmpdir and os.path.isdir(slurm_tmpdir):
+        os.environ["TMPDIR"] = slurm_tmpdir
+        logger.info(f"Set TMPDIR={slurm_tmpdir} (from SLURM_TMPDIR)")
+
+
 def main(args, resume_preempt=False, timeout=None, fork_path=None):
+    _redirect_tmpdir()
 
     # ----------------------------------------------------------------------- #
     #  PASSED IN PARAMS FROM CONFIG FILE
@@ -1366,8 +1375,11 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
                     for k in u_target_names:
                         log_dict[f"Pretraining/stepwise/{loss_name_sh}/{k}"] = loss_component_meters[k].val
                     if itr <= log_freq and in_chans <= 3:
-                        grid = torchvision.utils.make_grid(imgs_cpu[:8], normalize=True)
-                        log_dict["Pretraining/stepwise/stimuli"] = wandb.Image(grid.permute(1, 2, 0).numpy())
+                        try:
+                            grid = torchvision.utils.make_grid(imgs_cpu[:8], normalize=True)
+                            log_dict["Pretraining/stepwise/stimuli"] = wandb.Image(grid.permute(1, 2, 0).numpy())
+                        except OSError:
+                            logger.warning("Failed to create wandb.Image (disk full?), skipping stimuli logging")
                     etime_logging = time.time() - t_start_logging + etime_log_stats
                     time_logging_meter.update(etime_logging)
                     log_dict["Pretraining/stepwise/duration/logging"] = etime_logging

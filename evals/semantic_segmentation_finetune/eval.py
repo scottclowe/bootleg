@@ -956,36 +956,42 @@ def run_one_epoch(
                     log_dict[f"{wandb_prefix}/stepwise/{partition}{maybe_code}/top1"] = t1m.val
                     log_dict[f"{wandb_prefix}/stepwise/{partition}{maybe_code}/iou"] = ioum.val
                 if itr <= log_freq:
-                    log_dict[f"{wandb_prefix}/stepwise/{partition}/stimuli"] = wandb.Image(imgs_cpu[:8])
+                    try:
+                        log_dict[f"{wandb_prefix}/stepwise/{partition}/stimuli"] = wandb.Image(imgs_cpu[:8])
+                    except OSError:
+                        logger.warning("Failed to create wandb.Image (disk full?), skipping stimuli logging")
                 # Send to wandb
                 wandb.log(log_dict, step=total_batches)
 
             # Visualize some segmentation examples
             if use_wandb and ((training and itr <= log_freq) or itr == 0):
-                visuals = []
-                num_vis = 8  # Log 8 examples
+                try:
+                    visuals = []
+                    num_vis = 8  # Log 8 examples
 
-                # Get data
-                vis_imgs = imgs_cpu[:num_vis]
-                vis_labels = labels_cpu[:num_vis].numpy()
-                vis_preds = logits[0][:num_vis].argmax(dim=1).detach().cpu().numpy()
+                    # Get data
+                    vis_imgs = imgs_cpu[:num_vis]
+                    vis_labels = labels_cpu[:num_vis].numpy()
+                    vis_preds = logits[0][:num_vis].argmax(dim=1).detach().cpu().numpy()
 
-                for i in range(len(vis_imgs)):
-                    # Un-normalize
-                    img_tensor = inv_normalize(vis_imgs[i])
-                    img_np = img_tensor.permute(1, 2, 0).numpy()
-                    img_np = np.clip(img_np, 0, 1)
-                    img_np = (img_np * 255).astype(np.uint8)
-                    # Create mask dict
-                    masks_dict = {
-                        "ground_truth": {"mask_data": vis_labels[i], "class_labels": ADE20K_CLASSES},
-                        "prediction": {"mask_data": vis_preds[i], "class_labels": ADE20K_CLASSES},
-                    }
-                    caption = f"{partition}_iter_{itr}"
-                    visuals.append(wandb.Image(img_np, masks=masks_dict, caption=caption))
+                    for i in range(len(vis_imgs)):
+                        # Un-normalize
+                        img_tensor = inv_normalize(vis_imgs[i])
+                        img_np = img_tensor.permute(1, 2, 0).numpy()
+                        img_np = np.clip(img_np, 0, 1)
+                        img_np = (img_np * 255).astype(np.uint8)
+                        # Create mask dict
+                        masks_dict = {
+                            "ground_truth": {"mask_data": vis_labels[i], "class_labels": ADE20K_CLASSES},
+                            "prediction": {"mask_data": vis_preds[i], "class_labels": ADE20K_CLASSES},
+                        }
+                        caption = f"{partition}_iter_{itr}"
+                        visuals.append(wandb.Image(img_np, masks=masks_dict, caption=caption))
 
-                # Send to wandb
-                wandb.log({f"{wandb_prefix}/stepwise/{partition}/segments": visuals}, step=total_batches)
+                    # Send to wandb
+                    wandb.log({f"{wandb_prefix}/stepwise/{partition}/segments": visuals}, step=total_batches)
+                except OSError:
+                    logger.warning("Failed to create wandb.Image (disk full?), skipping segmentation visuals")
 
         # Record the time when we finished this batch
         t_end_batch = time.time()

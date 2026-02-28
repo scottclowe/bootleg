@@ -626,7 +626,10 @@ def log_to_wandb(spatial_correlations, layer_correlations, target_layers, summar
         ax.set_title(f"Spatial Correlation: {layer_name}")
         plt.colorbar(im)
         plt.tight_layout()
-        wandb.log({f"EmbCorr/spatial/{layer_name}/heatmap": wandb.Image(fig)})
+        try:
+            wandb.log({f"EmbCorr/spatial/{layer_name}/heatmap": wandb.Image(fig)})
+        except OSError:
+            logger.warning(f"Failed to log spatial heatmap for {layer_name} (disk full?)")
         plt.close(fig)
 
     # Log layer correlation matrix
@@ -647,7 +650,10 @@ def log_to_wandb(spatial_correlations, layer_correlations, target_layers, summar
     ax.set_title("Layer Correlation Matrix")
     plt.colorbar(im)
     plt.tight_layout()
-    wandb.log({"EmbCorr/layer/heatmap": wandb.Image(fig)})
+    try:
+        wandb.log({"EmbCorr/layer/heatmap": wandb.Image(fig)})
+    except OSError:
+        logger.warning("Failed to log layer correlation heatmap (disk full?)")
     plt.close(fig)
 
     # Log summary statistics

@@ -868,7 +868,10 @@ def run_one_epoch(
                     if mixup_fn is None:
                         log_dict[f"{wandb_prefix}/stepwise/{partition}{maybe_code}/top1"] = t1m.val
                 if itr <= log_freq:
-                    log_dict[f"{wandb_prefix}/stepwise/{partition}/stimuli"] = wandb.Image(imgs_cpu[:8])
+                    try:
+                        log_dict[f"{wandb_prefix}/stepwise/{partition}/stimuli"] = wandb.Image(imgs_cpu[:8])
+                    except OSError:
+                        logger.warning("Failed to create wandb.Image (disk full?), skipping stimuli logging")
                 # Send to wandb
                 wandb.log(log_dict, step=total_batches)
 

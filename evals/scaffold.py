@@ -165,6 +165,14 @@ def resolve_third_party_checkpoint(third_party_checkpoint, pretrained_checkpoint
     return third_party_checkpoint
 
 
+def _redirect_tmpdir():
+    """Point TMPDIR at SLURM_TMPDIR so tempfile avoids small /tmp on shared nodes."""
+    slurm_tmpdir = os.environ.get("SLURM_TMPDIR")
+    if slurm_tmpdir and os.path.isdir(slurm_tmpdir):
+        os.environ["TMPDIR"] = slurm_tmpdir
+        logger.info(f"Set TMPDIR={slurm_tmpdir} (from SLURM_TMPDIR)")
+
+
 def main(
     eval_name,
     args_eval,
@@ -173,6 +181,7 @@ def main(
     pretrained_checkpoint=None,
     **kwargs,
 ):
+    _redirect_tmpdir()
     logger.info(f"Running evaluation: {eval_name}")
 
     from src.utils.logging import log_git_info
