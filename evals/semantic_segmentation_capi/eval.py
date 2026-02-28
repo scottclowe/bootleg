@@ -37,6 +37,7 @@ from evals._common.helper import init_model
 from evals._common.third_party import load_pretrained_model as load_third_party_model
 from evals._common.utils import resample_abs_pos_embed
 from evals.semantic_segmentation_finetune.ade20k import IGNORE_CLASS_INDEX, get_ADE
+from src.utils.checkpoint import safe_torch_save
 from src.utils.distributed import init_distributed
 
 logging.basicConfig()
@@ -211,13 +212,13 @@ class Classifier:
                         torch.distributed.all_gather_object(gathered_results, rank_results)
                         combined_results = reduce(lambda x, y: {**x, **y}, gathered_results)
                         if r == 0:
-                            torch.save(
+                            safe_torch_save(
                                 {"hparam_grid": hparam_grid, "rank_results": combined_results},
                                 checkpoint_path,
                             )
                             logger.info(f"Saved checkpoint with {len(combined_results)} completed hparam sets")
                     else:
-                        torch.save(
+                        safe_torch_save(
                             {"hparam_grid": hparam_grid, "rank_results": rank_results},
                             checkpoint_path,
                         )
@@ -608,7 +609,7 @@ def save_features(
         save_dict["train_indices"] = train_indices
     if val_indices is not None:
         save_dict["val_indices"] = val_indices
-    torch.save(save_dict, features_path)
+    safe_torch_save(save_dict, features_path)
     logger.info(f"Features saved to {features_path}")
 
 

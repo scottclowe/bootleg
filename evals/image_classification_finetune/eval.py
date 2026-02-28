@@ -37,6 +37,7 @@ from evals._common.helper import init_model, load_checkpoint
 from evals._common.third_party import load_pretrained_model as load_third_party_model
 from evals.image_classification_frozen.eval import make_dataloader, run_one_epoch
 from src.models.classifiers import make_classifier_head
+from src.utils.checkpoint import safe_torch_save
 from src.utils.distributed import init_distributed
 from src.utils.logging import CSVLogger
 from src.utils.schedulers import CosineWDSchedule, WarmupCosineSchedule
@@ -547,7 +548,7 @@ def main(
             "run_id": wandb_run_id,
         }
         if rank == 0:
-            torch.save(save_dict, latest_path)
+            safe_torch_save(save_dict, latest_path)
 
     # TRAIN LOOP
     for epoch in range(start_epoch, num_epochs):

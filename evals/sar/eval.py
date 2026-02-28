@@ -53,6 +53,7 @@ from evals.scaffold import check_time_and_requeue, verify_checkpoint_complete
 from src.datasets.api import IMAGENET_C_CORRUPTION_TYPES
 from src.datasets.image_dataset import make_image_dataloader
 from src.models.classifiers import make_classifier_head
+from src.utils.checkpoint import safe_torch_save
 from src.utils.distributed import concat_all_gather, init_distributed
 
 logging.basicConfig()
@@ -1074,7 +1075,7 @@ def main(
     def save_progress_checkpoint(state):
         if rank == 0:
             state = {**state, "run_id": wandb_run_id}
-            torch.save(state, progress_checkpoint_path)
+            safe_torch_save(state, progress_checkpoint_path)
             logger.info(f"Progress checkpoint saved to {progress_checkpoint_path}")
 
     # Initialize state
@@ -1443,7 +1444,7 @@ def main(
         logger.info(f"Results written to {results_csv_file}")
 
         # Save full results checkpoint
-        torch.save(
+        safe_torch_save(
             {"sar_results": sar_results, "config": args_eval},
             os.path.join(folder, "sar_results.pth.tar"),
         )

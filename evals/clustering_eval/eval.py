@@ -34,6 +34,7 @@ from evals._common.third_party import load_pretrained_model as load_third_party_
 from evals.ood_detection.eval import make_eval_transform
 from evals.ood_detection.feature_extraction import extract_features_single_layer
 from src.datasets.image_dataset import make_image_dataloader
+from src.utils.checkpoint import safe_torch_save
 from src.utils.distributed import init_distributed
 
 from .clustering import cluster_and_evaluate
@@ -124,7 +125,7 @@ def _save_clustering_labels(folder, dataset_name, method, label_name, pred_label
 def _save_clustering_features(features_path, save_dict):
     """Save extracted features and labels to disk."""
     os.makedirs(os.path.dirname(features_path), exist_ok=True)
-    torch.save(save_dict, features_path)
+    safe_torch_save(save_dict, features_path)
     logger.info(f"Features saved to {features_path}")
 
 

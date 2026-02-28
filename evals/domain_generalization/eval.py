@@ -34,6 +34,7 @@ from evals.image_classification_frozen.eval import (
 )
 from src.datasets.api import DOMAINBED_DATASETS, fetch_domainbed_datasets
 from src.models.classifiers import make_classifier_head
+from src.utils.checkpoint import safe_torch_save
 from src.utils.distributed import concat_all_gather, init_distributed
 
 logging.basicConfig()
@@ -497,7 +498,7 @@ def main(
             "average_acc": avg_acc,
             "config": args_eval,
         }
-        torch.save(save_dict, os.path.join(folder, f"domain_gen_{dg_dataset}_results.pth.tar"))
+        safe_torch_save(save_dict, os.path.join(folder, f"domain_gen_{dg_dataset}_results.pth.tar"))
 
     if use_wandb:
         log_dict = {

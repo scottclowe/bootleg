@@ -54,6 +54,7 @@ from src.masks.multiblock import MaskCollator
 from src.masks.utils import apply_masks
 from src.models import vision_transformer as vit
 from src.models.classifiers import make_classifier_head
+from src.utils.checkpoint import safe_torch_save
 from src.utils.distributed import concat_all_gather, init_distributed
 from src.utils.standardization import apply_standardization
 from src.utils.tensors import repeat_interleave_batch
@@ -1489,7 +1490,7 @@ def main(
     def save_progress_checkpoint(state):
         if rank == 0:
             state = {**state, "run_id": wandb_run_id}
-            torch.save(state, progress_checkpoint_path)
+            safe_torch_save(state, progress_checkpoint_path)
             logger.info(f"Progress checkpoint saved to {progress_checkpoint_path}")
 
     # Initialize state
@@ -1810,7 +1811,7 @@ def main(
         logger.info(f"Results written to {results_csv_file}")
 
         # Save full results checkpoint
-        torch.save(
+        safe_torch_save(
             {"ttt_results": ttt_results, "config": args_eval},
             os.path.join(folder, "ttt_results.pth.tar"),
         )

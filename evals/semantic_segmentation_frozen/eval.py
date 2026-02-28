@@ -40,6 +40,7 @@ from evals.image_classification_frozen.eval import (
 from evals.semantic_segmentation_finetune import segmentation
 from evals.semantic_segmentation_finetune.ade20k import IGNORE_CLASS_INDEX, get_ADE
 from evals.semantic_segmentation_finetune.eval import run_one_epoch
+from src.utils.checkpoint import safe_torch_save
 from src.utils.distributed import init_distributed
 from src.utils.logging import CSVLogger
 
@@ -512,7 +513,7 @@ def main(
             "run_id": wandb_run_id,
         }
         if rank == 0:
-            torch.save(save_dict, latest_path)
+            safe_torch_save(save_dict, latest_path)
 
     # TRAIN LOOP
     for epoch in range(start_epoch, num_epochs):

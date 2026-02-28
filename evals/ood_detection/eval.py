@@ -70,6 +70,7 @@ class FlatImageFolder(Dataset):
 
 from evals._common.third_party import load_pretrained_model as load_third_party_model
 from src.datasets.image_dataset import make_image_dataloader
+from src.utils.checkpoint import safe_torch_save
 from src.utils.distributed import init_distributed
 
 from .feature_extraction import (
@@ -743,7 +744,7 @@ def main(
 
     def save_ood_progress(results_dict, completed_set):
         if rank == 0:
-            torch.save(
+            safe_torch_save(
                 {
                     "results": results_dict,
                     "completed_datasets": sorted(completed_set),

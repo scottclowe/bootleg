@@ -50,6 +50,7 @@ from src.masks.multiblock import MaskCollator as MBMaskCollator
 from src.masks.random import MaskCollator as RandomMaskCollator
 from src.masks.utils import apply_masks
 from src.transforms import make_galileo_transforms, make_transforms
+from src.utils.checkpoint import safe_torch_save
 from src.utils.distributed import AllReduce, init_distributed
 from src.utils.logging import (
     AverageMeter,
@@ -707,9 +708,9 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
             "grad_history": grad_history,
         }
         if rank == 0:
-            torch.save(save_dict, latest_path)
+            safe_torch_save(save_dict, latest_path)
             if epoch % checkpoint_freq == 0:
-                torch.save(save_dict, save_path.format(epoch=f"{epoch}"))
+                safe_torch_save(save_dict, save_path.format(epoch=f"{epoch}"))
 
     @torch.no_grad()
     def prepare_targets(
