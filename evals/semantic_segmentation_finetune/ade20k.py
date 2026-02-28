@@ -192,8 +192,6 @@ def get_ADE(
         loader_kwargs.update(
             seed=seed,
             epoch=epoch if epoch is not None else 0,
-            rank=rank,
-            world_size=world_size,
         )
     else:
         loader_class = MultiEpochsDataLoader
