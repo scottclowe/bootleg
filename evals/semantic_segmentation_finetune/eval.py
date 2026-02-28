@@ -957,7 +957,10 @@ def run_one_epoch(
                     log_dict[f"{wandb_prefix}/stepwise/{partition}{maybe_code}/iou"] = ioum.val
                 if itr <= log_freq:
                     try:
-                        log_dict[f"{wandb_prefix}/stepwise/{partition}/stimuli"] = wandb.Image(imgs_cpu[:8])
+                        grid = torchvision.utils.make_grid(imgs_cpu[:8], normalize=True)
+                        log_dict[f"{wandb_prefix}/stepwise/{partition}/stimuli"] = wandb.Image(
+                            grid.permute(1, 2, 0).numpy()
+                        )
                     except OSError:
                         logger.warning("Failed to create wandb.Image (disk full?), skipping stimuli logging")
                 # Send to wandb

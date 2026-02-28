@@ -31,6 +31,7 @@ import numpy as np
 import torch
 import torch.multiprocessing as mp
 import torchvision.transforms as transforms
+import torchvision.utils
 from timm.data import create_transform as timm_make_transforms
 from timm.data.mixup import Mixup
 from timm.loss import LabelSmoothingCrossEntropy, SoftTargetCrossEntropy
@@ -869,7 +870,10 @@ def run_one_epoch(
                         log_dict[f"{wandb_prefix}/stepwise/{partition}{maybe_code}/top1"] = t1m.val
                 if itr <= log_freq:
                     try:
-                        log_dict[f"{wandb_prefix}/stepwise/{partition}/stimuli"] = wandb.Image(imgs_cpu[:8])
+                        grid = torchvision.utils.make_grid(imgs_cpu[:8], normalize=True)
+                        log_dict[f"{wandb_prefix}/stepwise/{partition}/stimuli"] = wandb.Image(
+                            grid.permute(1, 2, 0).numpy()
+                        )
                     except OSError:
                         logger.warning("Failed to create wandb.Image (disk full?), skipping stimuli logging")
                 # Send to wandb
