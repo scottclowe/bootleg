@@ -31,6 +31,18 @@ _DEFAULT_STATE_FILE = Path.home() / ".slurm_node_failures.tsv"
 _TSV_COLUMNS = ["timestamp", "status", "node", "job_id", "error_type"]
 
 
+def _parse_naive_timestamp(ts_str: str) -> datetime:
+    """Parse an ISO timestamp string, stripping any timezone info.
+
+    The TSV file may contain timezone-aware timestamps (e.g. from manual
+    entries) or naive ones (from ``datetime.now().isoformat()``).  Since all
+    comparisons use ``datetime.now()`` (naive local time), we strip tzinfo to
+    avoid ``TypeError: can't compare offset-naive and offset-aware datetimes``.
+    """
+    dt = datetime.fromisoformat(ts_str)
+    return dt.replace(tzinfo=None)
+
+
 class NodeFailureTracker:
     """Track and manage SLURM node failures with automatic expiration and exponential backoff."""
 
@@ -411,7 +423,7 @@ class NodeFailureTracker:
         tracked = set()
         for row in rows:
             try:
-                ts = datetime.fromisoformat(row["timestamp"])
+                ts = _parse_naive_timestamp(row["timestamp"])
                 if ts > cutoff and row.get("status", "failure") == "failure":
                     tracked.add(row["node"])
             except (ValueError, TypeError, KeyError):
@@ -452,7 +464,7 @@ class NodeFailureTracker:
                     # Skip rows where timestamp doesn't parse (e.g., duplicate headers)
                     ts = row.get("timestamp", "")
                     try:
-                        datetime.fromisoformat(ts)
+                        _parse_naive_timestamp(ts)
                     except (ValueError, TypeError):
                         continue
                     rows.append(row)
@@ -540,7 +552,7 @@ class NodeFailureTracker:
         filtered = []
         for row in rows:
             try:
-                ts = datetime.fromisoformat(row["timestamp"])
+                ts = _parse_naive_timestamp(row["timestamp"])
                 if ts > cutoff:
                     filtered.append(row)
             except (ValueError, TypeError, KeyError):
@@ -569,7 +581,7 @@ class NodeFailureTracker:
                 status = row.get("status", "failure")
                 if status != "failure":
                     continue
-                ts = datetime.fromisoformat(row["timestamp"])
+                ts = _parse_naive_timestamp(row["timestamp"])
                 node = row["node"]
                 job_id = row.get("job_id", "unknown")
                 error_type = row.get("error_type", "unknown")
