@@ -118,7 +118,7 @@ def main(
     num_epochs = args_opt["num_epochs"]
     amp_dtype = args_opt["use_bfloat16"]
     use_grad_scaler_default = False
-    if amp_dtype == "float16":
+    if amp_dtype == "float16" or amp_dtype is torch.float16:
         amp_dtype = args_opt["use_bfloat16"] = torch.float16
         use_grad_scaler_default = True
     elif amp_dtype:

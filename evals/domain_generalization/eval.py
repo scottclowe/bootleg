@@ -302,7 +302,7 @@ def main(
     total_batch_size = args_opt["batch_size"]
     num_epochs = args_opt["num_epochs"]
     use_bfloat16 = args_opt["use_bfloat16"]
-    if use_bfloat16 == "bfloat16":
+    if use_bfloat16 == "bfloat16" or use_bfloat16 is torch.bfloat16:
         amp_dtype = torch.bfloat16
     elif use_bfloat16:
         amp_dtype = torch.float16

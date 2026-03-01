@@ -116,17 +116,21 @@ def main(
     num_epochs = args_opt["num_epochs"]
     use_bfloat16 = args_opt["use_bfloat16"]
     use_grad_scaler_default = False
-    if use_bfloat16 == "bfloat16":
+    if use_bfloat16 == "bfloat16" or use_bfloat16 is torch.bfloat16:
         # Do actually use bfloat16
         amp_dtype = args_opt["use_bfloat16"] = torch.bfloat16
+    elif use_bfloat16 == "float16" or use_bfloat16 is torch.float16:
+        # Use float16, to match V-JEPA-2 implementation.
+        # https://github.com/facebookresearch/vjepa2/blob/c2963a4/evals/image_classification_frozen/eval.py#L286
+        amp_dtype = args_opt["use_bfloat16"] = torch.float16
+        use_grad_scaler_default = True
     elif use_bfloat16:
-        if use_bfloat16 != "float16":
-            msg = (
-                "Defaulting to using AMP with float16 for legacy reasons."
-                " Set use_bfloat16 to 'bfloat16' to actually train using bfloat16 precision.",
-            )
-            logger.warning(msg)
-            warnings.warn(msg, UserWarning, stacklevel=2)
+        msg = (
+            "Defaulting to using AMP with float16 for legacy reasons."
+            " Set use_bfloat16 to 'bfloat16' to actually train using bfloat16 precision."
+        )
+        logger.warning(msg)
+        warnings.warn(msg, UserWarning, stacklevel=2)
         # Use float16 instead of bfloat16, to match V-JEPA-2 implementation.
         # https://github.com/facebookresearch/vjepa2/blob/c2963a4/evals/image_classification_frozen/eval.py#L286
         amp_dtype = args_opt["use_bfloat16"] = torch.float16
