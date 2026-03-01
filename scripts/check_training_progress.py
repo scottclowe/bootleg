@@ -7,17 +7,19 @@ total requested epochs from the embedded config, and reports progress.
 
 Usage:
     python scripts/check_training_progress.py [ROOT_DIR]
+    python scripts/check_training_progress.py --type pretrain [ROOT_DIR]
+    python scripts/check_training_progress.py --type eval [ROOT_DIR]
 
 ROOT_DIR defaults to the current working directory.
 """
 
+import argparse
 import glob
 import os
 import platform
 import re
 import shutil
 import subprocess
-import sys
 from datetime import datetime
 
 import torch
@@ -60,6 +62,8 @@ def load_checkpoint_metadata(path):
 
     logging_cfg = config.get("logging", {})
     result["write_tag"] = logging_cfg.get("write_tag")
+
+    result["is_eval"] = "eval_name" in config
 
     return result
 
@@ -165,9 +169,23 @@ def get_cluster_name():
     return platform.node()
 
 
+def parse_args():
+    parser = argparse.ArgumentParser(description="Check training progress across checkpoint directories.")
+    parser.add_argument("root", nargs="?", default=os.getcwd(), help="Root directory to scan (default: cwd)")
+    parser.add_argument(
+        "--type",
+        "-t",
+        choices=["all", "pretrain", "eval"],
+        default="all",
+        help="Show only pretrain runs, only eval runs, or all (default: all)",
+    )
+    return parser.parse_args()
+
+
 def main():
-    root = sys.argv[1] if len(sys.argv) > 1 else os.getcwd()
-    root = os.path.abspath(root)
+    args = parse_args()
+    root = os.path.abspath(args.root)
+    run_filter = args.type
 
     cluster = get_cluster_name()
     print(f"Cluster: {cluster}")
@@ -205,6 +223,13 @@ def main():
 
         if "error" in meta:
             errors.append((relpath, mtime, size, meta["error"]))
+            continue
+
+        # Filter by run type
+        is_eval = meta["is_eval"]
+        if run_filter == "pretrain" and is_eval:
+            continue
+        if run_filter == "eval" and not is_eval:
             continue
 
         epoch = meta["epoch"]
