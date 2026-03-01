@@ -56,7 +56,7 @@ def load_checkpoint_metadata(path):
 
     config = ckpt.get("config", {})
     opt = config.get("optimization", {})
-    result["total_epochs"] = opt.get("epochs")
+    result["total_epochs"] = opt.get("epochs") or opt.get("num_epochs")
 
     logging_cfg = config.get("logging", {})
     result["write_tag"] = logging_cfg.get("write_tag")
