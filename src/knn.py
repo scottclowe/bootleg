@@ -312,6 +312,7 @@ def make_knn_dataloaders(dataset, train_per_class, test_per_class, batch_size, s
             pin_memory=True,
             drop_last=False,
             persistent_workers=not cache and num_workers > 0,
+            timeout=300 if num_workers > 0 else 0,
         )
         loaders.append(loader)
 

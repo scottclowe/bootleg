@@ -664,12 +664,20 @@ def is_recoverable_error(exception: Exception) -> bool:
         "error communicating",
         "wandb sync failed",
         "run initialization has timed out",
+        # DataLoader worker crashes (e.g. CVMFS/filesystem errors in workers)
+        "dataloader worker",
+        "exited unexpectedly",
+        # Filesystem errors indicating node-level issues
+        "transport endpoint is not connected",
+        "software caused connection abort",
+        "no space left on device",
     ]
 
     # Recoverable error types
     recoverable_types = [
         "BrokenPipeError",
         "ConnectionError",
+        "ConnectionAbortedError",
         "TimeoutError",
         "wandb.errors.CommError",
     ]

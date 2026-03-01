@@ -311,6 +311,7 @@ def make_image_dataloader(
     epoch=None,
     seed=0,
     galileo_bands=None,
+    timeout=300,
 ):
     if drop_last is None:
         drop_last = training
@@ -358,6 +359,7 @@ def make_image_dataloader(
         num_workers=num_workers,
         persistent_workers=persistent_workers,
         worker_init_fn=worker_seed_fn,
+        timeout=timeout if num_workers > 0 else 0,
         **loader_kwargs,
     )
     logger.info("ImageNet unsupervised data loader created")
