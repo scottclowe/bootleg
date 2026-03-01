@@ -535,6 +535,7 @@ class ImageFolderTar(torch.utils.data.Dataset):
         if self._local_tar_path is not None and not self._copy_switched:
             if self._copy_done_signal is not None and os.path.exists(self._copy_done_signal):
                 logger.warning(f"Switching to local tar: {self._local_tar_path}")
+                print(f"PID {pid}: Switching to local tar: {self._local_tar_path}", flush=True)
                 self.tar_path = self._local_tar_path
                 self._copy_switched = True
                 if self._fh is not None:
