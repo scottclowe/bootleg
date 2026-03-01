@@ -587,6 +587,244 @@ class TestMultiEpochsDataLoaderDDP:
 
 
 # ---------------------------------------------------------------------------
+# Post-copy original deletion tests
+# ---------------------------------------------------------------------------
+class TestOriginalDeletedAfterCopy:
+    """Tests that the dataloader continues working after the original tar
+    is deleted, once the local copy is complete.
+
+    In production, the original tar lives on a network filesystem and could
+    become unavailable (e.g. quota cleanup, preemption). After the background
+    copy completes and workers switch to the local copy, the original tar
+    should no longer be needed.
+    """
+
+    def test_single_process_survives_original_deletion(self, local_copy_env):
+        """Direct dataset access works after deleting the original tar."""
+        env = local_copy_env
+        ds = _setup_dataset_for_copy_switch(env, create_signal=True)
+
+        # Trigger the switch
+        _ = ds[0]
+        assert ds._copy_switched is True
+
+        # Delete the original tar
+        os.remove(env["tar_path"])
+
+        # All items should still be readable
+        for i in range(len(ds)):
+            img, label = ds[i]
+            assert img is not None
+            assert 0 <= label < NUM_CLASSES
+
+    def test_single_process_multiple_passes_after_deletion(self, local_copy_env):
+        """Multiple full passes over the dataset work after original deletion."""
+        env = local_copy_env
+        ds = _setup_dataset_for_copy_switch(env, create_signal=True)
+
+        # Trigger switch and delete original
+        _ = ds[0]
+        os.remove(env["tar_path"])
+
+        # Three full passes
+        for pass_num in range(3):
+            for i in range(len(ds)):
+                img, label = ds[i]
+                assert img is not None, f"Failed on pass {pass_num}, item {i}"
+
+    def test_spawn_workers_survive_original_deletion(self, local_copy_env):
+        """Spawn workers continue across multiple epochs after original deletion.
+
+        Signal exists before workers start, original deleted immediately,
+        then iterate for several epochs.
+        """
+        env = local_copy_env
+        ds = _setup_dataset_for_copy_switch(env, create_signal=True)
+        os.remove(env["tar_path"])
+
+        loader = _make_spawn_loader(ds)
+        for epoch in range(3):
+            batches = _consume_all(loader)
+            total = sum(b[0].shape[0] for b in batches)
+            assert total == NUM_IMAGES, f"Failed on epoch {epoch}"
+
+    def test_persistent_workers_survive_original_deletion_multi_epoch(self, local_copy_env):
+        """Persistent workers remain stable across many epochs after original deletion.
+
+        1. Start with both tars present, signal exists
+        2. Workers switch on first iteration
+        3. Delete original tar
+        4. Iterate for several more epochs
+        """
+        env = local_copy_env
+        ds = _setup_dataset_for_copy_switch(env, create_signal=True)
+
+        loader = _make_spawn_loader(ds, persistent_workers=True)
+
+        # Epoch 1: workers switch to local (signal pre-exists)
+        batches = _consume_all(loader)
+        assert sum(b[0].shape[0] for b in batches) == NUM_IMAGES
+
+        # Delete original tar
+        os.remove(env["tar_path"])
+
+        # Epochs 2-5: persistent workers should still work from local copy
+        for epoch in range(4):
+            batches = _consume_all(loader)
+            total = sum(b[0].shape[0] for b in batches)
+            assert total == NUM_IMAGES, f"Failed on epoch {epoch + 2}"
+
+    def test_mid_epoch_original_deletion(self, local_copy_env):
+        """Deleting the original tar mid-epoch doesn't break iteration.
+
+        Uses persistent workers so the same workers see both states
+        (original present, then absent) within a single loader lifetime.
+        """
+        env = local_copy_env
+        ds = _setup_dataset_for_copy_switch(env, create_signal=True)
+
+        loader = _make_spawn_loader(ds, persistent_workers=True)
+
+        # Epoch 1: workers switch, both tars present
+        batches = _consume_all(loader)
+        assert sum(b[0].shape[0] for b in batches) == NUM_IMAGES
+
+        # Delete original between epochs (workers already switched)
+        os.remove(env["tar_path"])
+
+        # Epoch 2: verify continued operation
+        batches = _consume_all(loader)
+        total = sum(b[0].shape[0] for b in batches)
+        assert total == NUM_IMAGES
+
+    def test_original_deletion_with_late_signal(self, local_copy_env):
+        """Signal arrives late, workers switch, then original is deleted.
+
+        Full lifecycle:
+        1. Workers start reading from original (no signal)
+        2. Signal appears
+        3. Workers switch on next iteration
+        4. Original tar deleted
+        5. Subsequent iterations succeed from local copy
+        """
+        env = local_copy_env
+        ds = _setup_dataset_for_copy_switch(env, create_signal=False)
+
+        loader = _make_spawn_loader(ds, persistent_workers=True)
+
+        # Epoch 1: no signal, workers read from original
+        batches = _consume_all(loader)
+        assert sum(b[0].shape[0] for b in batches) == NUM_IMAGES
+
+        # Signal appears
+        with open(env["signal_file"], "w") as f:
+            f.write("done\n")
+
+        # Epoch 2: workers detect signal and switch
+        batches = _consume_all(loader)
+        assert sum(b[0].shape[0] for b in batches) == NUM_IMAGES
+
+        # Delete original tar
+        os.remove(env["tar_path"])
+
+        # Epochs 3-5: workers continue from local copy
+        for epoch in range(3):
+            batches = _consume_all(loader)
+            total = sum(b[0].shape[0] for b in batches)
+            assert total == NUM_IMAGES, f"Failed on epoch {epoch + 3}"
+
+    def test_data_integrity_after_original_deletion(self, local_copy_env):
+        """Data read after original deletion matches data read before.
+
+        Collects all (image, label) pairs before deletion, then again after,
+        and verifies they're identical.
+        """
+        env = local_copy_env
+        ds = _setup_dataset_for_copy_switch(env, create_signal=True)
+
+        # Collect all samples before deletion (switch happens on first access)
+        samples_before = []
+        for i in range(len(ds)):
+            img, label = ds[i]
+            samples_before.append((np.array(img), label))
+
+        # Delete original
+        os.remove(env["tar_path"])
+
+        # Collect all samples after deletion
+        for i in range(len(ds)):
+            img, label = ds[i]
+            arr = np.array(img)
+            assert label == samples_before[i][1], f"Label mismatch at index {i}"
+            assert np.array_equal(arr, samples_before[i][0]), f"Image mismatch at index {i}"
+
+    def test_production_loader_survives_original_deletion(self, local_copy_env):
+        """MultiEpochsDataLoaderDDP continues after original tar deletion.
+
+        Uses the full production stack: _SeedableDatasetWrapper, persistent
+        workers, DistributedSampler.
+        """
+        from src.utils.samplers import MultiEpochsDataLoaderDDP
+
+        env = local_copy_env
+        ds = _setup_dataset_for_copy_switch(env, create_signal=True)
+
+        sampler = torch.utils.data.distributed.DistributedSampler(
+            ds,
+            num_replicas=1,
+            rank=0,
+            shuffle=False,
+            drop_last=False,
+        )
+        loader = MultiEpochsDataLoaderDDP(
+            ds,
+            batch_size=BATCH_SIZE,
+            sampler=sampler,
+            num_workers=NUM_WORKERS,
+            persistent_workers=True,
+            multiprocessing_context="spawn",
+            seed=42,
+            epoch=0,
+        )
+
+        # Epoch 1: workers switch (signal pre-exists)
+        batches = _consume_all(loader)
+        assert sum(b[0].shape[0] for b in batches) == NUM_IMAGES
+
+        # Delete original
+        os.remove(env["tar_path"])
+
+        # Epochs 2-4: production stack continues from local copy
+        for epoch in range(3):
+            batches = _consume_all(loader)
+            total = sum(b[0].shape[0] for b in batches)
+            assert total == NUM_IMAGES, f"Failed on epoch {epoch + 2}"
+
+    def test_original_and_index_deleted(self, local_copy_env):
+        """Dataloader works when both original tar and its index are deleted.
+
+        The index is only needed at dataset construction time; after that,
+        samples are accessed by offset. Deleting the original index shouldn't
+        affect iteration from the local copy.
+        """
+        env = local_copy_env
+        ds = _setup_dataset_for_copy_switch(env, create_signal=True)
+
+        # Trigger switch
+        _ = ds[0]
+        assert ds._copy_switched is True
+
+        # Delete both original tar and its index
+        os.remove(env["tar_path"])
+        os.remove(env["tar_path"] + ".idx")
+
+        # All items should still be readable from local copy
+        for i in range(len(ds)):
+            img, label = ds[i]
+            assert img is not None
+
+
+# ---------------------------------------------------------------------------
 # Background copy thread simulation
 # ---------------------------------------------------------------------------
 class TestBackgroundCopyThread:
