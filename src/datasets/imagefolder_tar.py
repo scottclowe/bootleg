@@ -383,7 +383,30 @@ def _get_local_rank():
     return None
 
 
-def _background_copy_fn(src_tar, src_idx, dst_tar, dst_idx, signal_file, lock_path):
+# -- Concurrent copy space tracking ------------------------------------------
+# Tracks bytes reserved by in-progress background copies so that when
+# multiple datasets (train + val) are created in the same process, the
+# second space check accounts for the first copy that is already underway.
+_copy_space_lock = threading.Lock()
+_copy_reserved = {}  # target_dir -> total bytes reserved
+_COPY_SPACE_MARGIN = 2 * (1 << 30)  # 2 GiB headroom for other temp files
+
+
+def _reserve_copy_space(target_dir, nbytes):
+    with _copy_space_lock:
+        _copy_reserved[target_dir] = _copy_reserved.get(target_dir, 0) + nbytes
+
+
+def _release_copy_space(target_dir, nbytes):
+    with _copy_space_lock:
+        remaining = _copy_reserved.get(target_dir, 0) - nbytes
+        if remaining <= 0:
+            _copy_reserved.pop(target_dir, None)
+        else:
+            _copy_reserved[target_dir] = remaining
+
+
+def _background_copy_fn(src_tar, src_idx, dst_tar, dst_idx, signal_file, lock_path, reserved_bytes):
     """Copy tar + index to local scratch in a background thread.
 
     Uses a file lock to prevent multiple ``ImageFolderTar`` instances (e.g.
@@ -392,6 +415,7 @@ def _background_copy_fn(src_tar, src_idx, dst_tar, dst_idx, signal_file, lock_pa
     """
     from filelock import FileLock, Timeout
 
+    target_dir = os.path.dirname(dst_tar)
     try:
         start = time.time()
         lock = FileLock(lock_path, timeout=0)
@@ -418,6 +442,16 @@ def _background_copy_fn(src_tar, src_idx, dst_tar, dst_idx, signal_file, lock_pa
             lock.release()
     except Exception:
         logger.exception("Background copy failed, will continue reading from network path")
+        # Clean up partial files so they don't consume space
+        for f in (dst_tar, dst_idx):
+            try:
+                if os.path.exists(f):
+                    os.remove(f)
+                    logger.info(f"Cleaned up partial copy: {f}")
+            except OSError:
+                pass
+    finally:
+        _release_copy_space(target_dir, reserved_bytes)
 
 
 class ImageFolderTar(torch.utils.data.Dataset):
@@ -612,29 +646,15 @@ class ImageFolderTar(torch.utils.data.Dataset):
             logger.info("No local scratch directory found, reading from network path")
             return
 
-        # Check that there is enough free space for the tar (+ index)
-        tar_size = os.path.getsize(self.tar_path)
-        idx_path = self.tar_path + ".idx"
-        idx_size = os.path.getsize(idx_path) if os.path.exists(idx_path) else 0
-        needed = tar_size + idx_size
-        free = shutil.disk_usage(target_dir).free
-        if free < needed:
-            logger.info(
-                f"Not enough space on {target_dir} for local copy "
-                f"({free / 1e9:.1f} GB free, {needed / 1e9:.1f} GB needed), "
-                f"reading from network path"
-            )
-            return
-
         local_rank = _get_local_rank()
 
         tar_basename = os.path.basename(self.tar_path)
         target_tar = os.path.join(target_dir, tar_basename)
         signal_file = os.path.join(target_dir, f"tar_copy_done_{tar_basename}")
+        lock_path = os.path.join(target_dir, f"tar_copy_lock_{tar_basename}")
 
         self._local_tar_path = target_tar
         self._copy_done_signal = signal_file
-        lock_path = os.path.join(target_dir, f"tar_copy_lock_{tar_basename}")
 
         # Already copied (e.g. resumed job or another dataset instance)
         if os.path.exists(signal_file):
@@ -643,16 +663,43 @@ class ImageFolderTar(torch.utils.data.Dataset):
             self._copy_switched = True
             return
 
-        if local_rank is None or local_rank == 0:
-            src_idx = self.tar_path + ".idx"
-            thread = threading.Thread(
-                target=_background_copy_fn,
-                args=(self.tar_path, src_idx, target_tar, target_tar + ".idx", signal_file, lock_path),
-                daemon=True,
-            )
-            thread.start()
-        else:
+        # Non-rank-0 processes don't copy; they just wait for the signal file.
+        if local_rank is not None and local_rank != 0:
             logger.info(f"Rank {local_rank}: will switch to local tar when copy completes")
+            return
+
+        # Check that there is enough free space for the tar (+ index),
+        # accounting for other in-progress copies and a safety margin.
+        tar_size = os.path.getsize(self.tar_path)
+        idx_path = self.tar_path + ".idx"
+        idx_size = os.path.getsize(idx_path) if os.path.exists(idx_path) else 0
+        needed = tar_size + idx_size
+        free = shutil.disk_usage(target_dir).free
+        with _copy_space_lock:
+            reserved = _copy_reserved.get(target_dir, 0)
+        available = free - reserved
+        if available < needed + _COPY_SPACE_MARGIN:
+            logger.info(
+                f"Not enough space on {target_dir} for local copy "
+                f"({free / 1e9:.1f} GB free, {reserved / 1e9:.1f} GB reserved by other copies, "
+                f"{_COPY_SPACE_MARGIN / 1e9:.1f} GB margin, {needed / 1e9:.1f} GB needed), "
+                f"reading from network path"
+            )
+            self._local_tar_path = None
+            self._copy_done_signal = None
+            return
+
+        # Reserve space before starting the copy so subsequent dataset inits
+        # (e.g. val dataset) see an accurate picture of available space.
+        _reserve_copy_space(target_dir, needed)
+
+        src_idx = self.tar_path + ".idx"
+        thread = threading.Thread(
+            target=_background_copy_fn,
+            args=(self.tar_path, src_idx, target_tar, target_tar + ".idx", signal_file, lock_path, needed),
+            daemon=True,
+        )
+        thread.start()
 
     def __del__(self):
         if self._fh is not None:
