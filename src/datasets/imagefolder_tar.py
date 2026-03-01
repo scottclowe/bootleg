@@ -486,7 +486,17 @@ class ImageFolderTar(torch.utils.data.Dataset):
 
         lock_path = idx_path + ".lock"
         logger.info(f"Index not found at {idx_path}, acquiring lock to build...")
-        with FileLock(lock_path, timeout=-1):
+        try:
+            lock = FileLock(lock_path, timeout=-1)
+            lock.acquire()
+        except OSError:
+            # On NFS, lock file creation can fail with ENOENT if another
+            # process just deleted it.  Re-check whether the index now exists.
+            if os.path.exists(idx_path):
+                logger.info(f"Index was built by another process: {idx_path}")
+                return
+            raise
+        try:
             # Double-check after acquiring lock — another process may have
             # built the index while we were waiting.
             if not os.path.exists(idx_path):
@@ -494,6 +504,8 @@ class ImageFolderTar(torch.utils.data.Dataset):
                 build_tar_index(self.tar_path, idx_path)
             else:
                 logger.info(f"Index was built by another process: {idx_path}")
+        finally:
+            lock.release()
         # Clean up the lock file now that the index exists.
         try:
             os.remove(lock_path)
