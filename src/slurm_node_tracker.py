@@ -776,6 +776,41 @@ def _query_scontrol_job(job_id: str) -> Optional[str]:
     return None
 
 
+def _expand_hostlist(hostlist: str) -> str:
+    """
+    Expand a SLURM compressed hostlist into a comma-separated list of individual hostnames.
+
+    SLURM compresses node lists like ``kn057,kn064,kn112`` into ``kn[057,064,112]``.
+    Splitting compressed notation on commas produces broken fragments, so this function
+    expands via ``scontrol show hostnames``. Falls back to the original string if
+    scontrol is unavailable or fails.
+
+    Parameters
+    ----------
+    hostlist : str
+        A SLURM hostlist string, possibly in compressed notation.
+
+    Returns
+    -------
+    str
+        Comma-separated list of individual hostnames.
+    """
+    if "[" not in hostlist:
+        return hostlist
+    try:
+        result = subprocess.run(
+            ["scontrol", "show", "hostnames", hostlist],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        if result.returncode == 0 and result.stdout.strip():
+            return ",".join(result.stdout.strip().split("\n"))
+    except Exception:
+        pass
+    return hostlist
+
+
 def _get_job_exc_node_list(job_id: str, scontrol_output: Optional[str] = None) -> Optional[str]:
     """
     Parse ExcNodeList from a SLURM job's scontrol output.
@@ -790,7 +825,8 @@ def _get_job_exc_node_list(job_id: str, scontrol_output: Optional[str] = None) -
     Returns
     -------
     str or None
-        Comma-separated node list, or None if empty/unset.
+        Comma-separated node list (expanded from any compressed hostlist notation),
+        or None if empty/unset.
     """
     if scontrol_output is None:
         scontrol_output = _query_scontrol_job(job_id)
@@ -799,7 +835,7 @@ def _get_job_exc_node_list(job_id: str, scontrol_output: Optional[str] = None) -
         if match:
             value = match.group(1)
             if value and value != "(null)":
-                return value
+                return _expand_hostlist(value)
     return None
 
 
@@ -1314,8 +1350,10 @@ def slurm_error_handler(logger=None, node_tracker=None, merge_exc_node_list="dyn
                             break
                         # scontrol may return 0 but print an error/warning.
                         # Verify the update by querying the job.
+                        # Compare expanded node sets since SLURM may compress the hostlist.
                         verify = _query_scontrol_job(SLURM_JOB_ID)
-                        if verify and f"ExcNodeList={effective_param}" in verify:
+                        verify_excl = _get_job_exc_node_list(SLURM_JOB_ID, scontrol_output=verify) if verify else None
+                        if verify_excl and set(verify_excl.split(",")) == set(effective_param.split(",")):
                             _log.info(
                                 f"Updated ExcNodeList={effective_param} for job {SLURM_JOB_ID}"
                                 f" (scontrol output: {upd_output!r})"
