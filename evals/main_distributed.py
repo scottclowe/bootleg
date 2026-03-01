@@ -6,6 +6,7 @@
 #
 
 import argparse
+import copy
 import logging
 import os
 import pprint
@@ -94,7 +95,9 @@ class Trainer:
 
     def __call__(self):
         eval_name = self.eval_name
-        args_eval = self.args_eval
+        # Deep copy so in-place mutations by eval code don't affect
+        # self.args_eval, which checkpoint() passes to the requeued job.
+        args_eval = copy.deepcopy(self.args_eval)
         resume_preempt = self.resume_preempt
 
         # Log current node info
