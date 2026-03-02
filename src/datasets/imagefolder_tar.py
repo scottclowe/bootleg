@@ -11,12 +11,14 @@ if it does not already exist.  It can also be pre-built with
 ``scripts/create_tar_index.py``.
 """
 
+import errno
 import io
 import os
 import pickle
 import shutil
 import subprocess
 import tarfile
+import tempfile
 import threading
 import time
 from logging import getLogger
@@ -491,7 +493,17 @@ class ImageFolderTar(torch.utils.data.Dataset):
 
         idx_path = self.tar_path + ".idx"
         if not os.path.exists(idx_path):
-            self._ensure_index(idx_path)
+            # If the tar's directory isn't writable (e.g. read-only home dir
+            # on compute nodes), redirect the index to a temp directory.
+            tar_dir = os.path.dirname(idx_path) or "."
+            if not os.access(tar_dir, os.W_OK):
+                import hashlib
+
+                digest = hashlib.md5(self.tar_path.encode()).hexdigest()
+                idx_path = os.path.join(tempfile.gettempdir(), f"tar_idx_{digest}.idx")
+                logger.info(f"Tar directory is read-only, using fallback index at {idx_path}")
+            if not os.path.exists(idx_path):
+                self._ensure_index(idx_path)
 
         with open(idx_path, "rb") as f:
             index = pickle.load(f)
@@ -523,13 +535,23 @@ class ImageFolderTar(torch.utils.data.Dataset):
         try:
             lock = FileLock(lock_path, timeout=-1)
             lock.acquire()
-        except OSError:
+        except OSError as e:
             # On NFS, lock file creation can fail with ENOENT if another
             # process just deleted it.  Re-check whether the index now exists.
             if os.path.exists(idx_path):
                 logger.info(f"Index was built by another process: {idx_path}")
                 return
-            raise
+            # Read-only filesystem (errno 30) — fall back to a lock in /tmp.
+            if e.errno == errno.EROFS:
+                import hashlib
+
+                digest = hashlib.md5(idx_path.encode()).hexdigest()
+                lock_path = os.path.join(tempfile.gettempdir(), f"tar_idx_{digest}.lock")
+                logger.info(f"Read-only filesystem, using fallback lock at {lock_path}")
+                lock = FileLock(lock_path, timeout=-1)
+                lock.acquire()
+            else:
+                raise
         try:
             # Double-check after acquiring lock — another process may have
             # built the index while we were waiting.
