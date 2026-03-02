@@ -29,6 +29,8 @@ import copy
 import logging
 import math
 import random
+import socket
+import subprocess
 import sys
 from functools import partial
 
@@ -702,6 +704,56 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
                 wandb_args["resume"] = "allow"
                 logger.info(f"Reinitializing wandb using arguments: {wandb_args}")
             wandb.init(**wandb_args)
+
+        # -- Log GPU/node diagnostics to wandb config
+        _hostname = socket.gethostname()
+        gpu_info = {"node/hostname": _hostname}
+        try:
+            props = torch.cuda.get_device_properties(device)
+            gpu_info.update(
+                {
+                    "gpu/name": props.name,
+                    "gpu/total_memory_gb": round(props.total_mem / 1024**3, 2),
+                    "gpu/sm_count": props.multi_processor_count,
+                    "gpu/compute_capability": f"{props.major}.{props.minor}",
+                }
+            )
+        except Exception:
+            pass
+        try:
+            gpu_info["nccl/version"] = ".".join(str(x) for x in torch.cuda.nccl.version())
+        except Exception:
+            pass
+        for _nccl_key in [
+            "NCCL_MIN_NCHANNELS",
+            "NCCL_MAX_NCHANNELS",
+            "NCCL_ALGO",
+            "NCCL_BUFFSIZE",
+            "NCCL_NET_GDR_LEVEL",
+            "NCCL_DEBUG",
+        ]:
+            gpu_info[f"nccl/{_nccl_key}"] = os.environ.get(_nccl_key, "unset")
+        gpu_info["node/slurm_nodelist"] = os.environ.get("SLURM_NODELIST", "")
+        gpu_info["node/slurm_localid"] = os.environ.get("SLURM_LOCALID", "")
+        gpu_info["node/slurm_job_id"] = os.environ.get("SLURM_JOB_ID", "")
+        gpu_info["node/slurm_cluster"] = os.environ.get("SLURM_CLUSTER_NAME", "")
+        try:
+            _smi = subprocess.run(
+                [
+                    "nvidia-smi",
+                    "--query-gpu=clocks.max.sm,clocks.max.mem,power.limit,temperature.gpu",
+                    "--format=csv,noheader",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            if _smi.returncode == 0:
+                gpu_info["gpu/nvidia_smi_startup"] = _smi.stdout.strip()
+        except Exception:
+            pass
+        logger.info(f"GPU/node diagnostics: {gpu_info}")
+        wandb.config.update(gpu_info, allow_val_change=True)
 
     def save_checkpoint(epoch):
         save_dict = {
@@ -1382,6 +1434,74 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
                             log_dict["Pretraining/stepwise/stimuli"] = wandb.Image(grid.permute(1, 2, 0).numpy())
                         except OSError:
                             logger.warning("Failed to create wandb.Image (disk full?), skipping stimuli logging")
+                    # -- Node identity per step (detect migrations/requeues)
+                    log_dict["Pretraining/stepwise/node/hostname"] = _hostname
+                    log_dict["Pretraining/stepwise/node/slurm_job_id"] = os.environ.get("SLURM_JOB_ID", "")
+                    log_dict["Pretraining/stepwise/node/slurm_cluster"] = os.environ.get("SLURM_CLUSTER_NAME", "")
+
+                    # -- Per-rank timing: separate compute vs. communication
+                    if world_size > 1 and log_timings:
+                        # Compute-only time: forward through loss (no NCCL)
+                        _etime_compute = event_start_forward.elapsed_time(event_end_loss)  # ms
+                        # Wall-clock iteration time (data + compute + NCCL)
+                        _etime_iter = (time.time() - t_end_batch) * 1000  # ms
+                        _timing_tensor = torch.tensor([_etime_compute, _etime_iter], device=device)
+                        _timing_all = [torch.zeros(2, device=device) for _ in range(world_size)]
+                        dist.all_gather(_timing_all, _timing_tensor)
+                        _compute_times = [t[0].item() for t in _timing_all]
+                        _iter_times = [t[1].item() for t in _timing_all]
+                        log_dict["Pretraining/stepwise/duration/compute_rank_max"] = max(_compute_times) / 1000
+                        log_dict["Pretraining/stepwise/duration/compute_rank_min"] = min(_compute_times) / 1000
+                        log_dict["Pretraining/stepwise/duration/compute_rank_spread"] = (
+                            max(_compute_times) - min(_compute_times)
+                        ) / 1000
+                        log_dict["Pretraining/stepwise/duration/iter_rank_max"] = max(_iter_times) / 1000
+                        log_dict["Pretraining/stepwise/duration/iter_rank_min"] = min(_iter_times) / 1000
+                        log_dict["Pretraining/stepwise/duration/iter_rank_spread"] = (
+                            max(_iter_times) - min(_iter_times)
+                        ) / 1000
+
+                    # -- GPU metrics at training cadence (temperature, clock)
+                    try:
+                        import pynvml
+
+                        if not hasattr(pynvml, "_nvml_initialized"):
+                            pynvml.nvmlInit()
+                            pynvml._nvml_initialized = True
+                        _gpu_handle = pynvml.nvmlDeviceGetHandleByIndex(int(os.environ.get("SLURM_LOCALID", "0")))
+                        log_dict["Pretraining/stepwise/gpu/temperature"] = pynvml.nvmlDeviceGetTemperature(
+                            _gpu_handle, pynvml.NVML_TEMPERATURE_GPU
+                        )
+                        log_dict["Pretraining/stepwise/gpu/clock_sm_mhz"] = pynvml.nvmlDeviceGetClockInfo(
+                            _gpu_handle, pynvml.NVML_CLOCK_SM
+                        )
+                    except Exception:
+                        try:
+                            _smi_step = subprocess.run(
+                                [
+                                    "nvidia-smi",
+                                    "--query-gpu=temperature.gpu,clocks.sm",
+                                    "--format=csv,noheader,nounits",
+                                ],
+                                capture_output=True,
+                                text=True,
+                                timeout=5,
+                            )
+                            if _smi_step.returncode == 0:
+                                _vals = _smi_step.stdout.strip().split(", ")
+                                if len(_vals) >= 2:
+                                    log_dict["Pretraining/stepwise/gpu/temperature"] = int(_vals[0])
+                                    log_dict["Pretraining/stepwise/gpu/clock_sm_mhz"] = int(_vals[1])
+                        except Exception:
+                            pass
+
+                    # -- CUDA memory tracking
+                    log_dict["Pretraining/stepwise/gpu/memory_allocated_mb"] = torch.cuda.memory_allocated() / 1024**2
+                    log_dict["Pretraining/stepwise/gpu/memory_reserved_mb"] = torch.cuda.memory_reserved() / 1024**2
+                    log_dict["Pretraining/stepwise/gpu/max_memory_allocated_mb"] = (
+                        torch.cuda.max_memory_allocated() / 1024**2
+                    )
+
                     etime_logging = time.time() - t_start_logging + etime_log_stats
                     time_logging_meter.update(etime_logging)
                     log_dict["Pretraining/stepwise/duration/logging"] = etime_logging
