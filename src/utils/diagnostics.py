@@ -40,13 +40,13 @@ def log_gpu_diagnostics(device=None):
         gpu_info.update(
             {
                 "gpu/name": props.name,
-                "gpu/total_memory_gb": round(props.total_mem / 1024**3, 2),
+                "gpu/total_memory_gb": round(props.total_memory / 1024**3, 2),
                 "gpu/sm_count": props.multi_processor_count,
                 "gpu/compute_capability": f"{props.major}.{props.minor}",
             }
         )
-    except Exception:
-        pass
+    except Exception as e:
+        logger.warning("Failed to get CUDA device properties: %s", e)
     try:
         gpu_info["nccl/version"] = ".".join(str(x) for x in torch.cuda.nccl.version())
     except Exception:
