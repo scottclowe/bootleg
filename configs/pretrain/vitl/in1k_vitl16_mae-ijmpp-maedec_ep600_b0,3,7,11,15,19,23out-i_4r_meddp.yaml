@@ -35,7 +35,7 @@ mask:
   alternating_orientation: true
   truncation_method: side-random-flip
 meta:
-  seed: 200000
+  seed: 4000
   seeding_decorrelated: true
   load_checkpoint: false
   model_name: vit_large
