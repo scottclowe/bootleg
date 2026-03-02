@@ -1,0 +1,33 @@
+eval_name: reconstruction_eval
+resume_checkpoint: true
+
+logging:
+  use_wandb: true
+  write_tag: decoder
+  log_freq: 50
+
+data:
+  root_path: ~/datasets/
+  image_folder: imagenet/
+  resolution: 224
+  num_workers: 8
+
+reconstruction:
+  decoder_embed_dim: 512
+  decoder_depth: 6
+  decoder_num_heads: 16
+  decoder_mlp_ratio: 4.0
+  alpha_mse: 1.0
+  beta_lpips: 0.1
+  lpips_net: alex
+
+optimization:
+  batch_size: 256
+  num_epochs: 30
+  lr: 1.0e-4
+  weight_decay: 0.05
+  warmup_epochs: 5
+  use_bfloat16: true
+
+pretrain:
+  checkpoint_key: target_encoder
