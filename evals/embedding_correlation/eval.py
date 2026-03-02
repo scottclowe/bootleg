@@ -13,6 +13,7 @@ import torchvision.transforms as transforms
 from evals._common.helper import init_model
 from evals._common.third_party import load_pretrained_model as load_third_party_model
 from src.datasets.image_dataset import make_image_dataloader
+from src.utils.diagnostics import log_gpu_diagnostics
 from src.utils.distributed import init_distributed
 from src.utils.standardization import apply_standardization
 
@@ -234,6 +235,8 @@ def main(
         except Exception as e:
             logger.warning(f"Failed to initialize wandb: {e}")
             use_wandb = False
+        if use_wandb:
+            log_gpu_diagnostics()
 
     # ----------------------------------------------------------------------- #
     # Create dataloader

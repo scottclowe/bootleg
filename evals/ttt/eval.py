@@ -55,6 +55,7 @@ from src.masks.utils import apply_masks
 from src.models import vision_transformer as vit
 from src.models.classifiers import make_classifier_head
 from src.utils.checkpoint import safe_torch_save
+from src.utils.diagnostics import log_gpu_diagnostics
 from src.utils.distributed import concat_all_gather, init_distributed
 from src.utils.standardization import apply_standardization
 from src.utils.tensors import repeat_interleave_batch
@@ -1535,6 +1536,7 @@ def main(
             resume="allow" if resume_checkpoint else "never",
             settings=wandb.Settings(init_timeout=120),
         )
+        log_gpu_diagnostics()
 
     # ===================================================================== #
     # Step 1: Evaluate on clean IN-1k val (baseline)

@@ -38,6 +38,7 @@ from evals._common.third_party import load_pretrained_model as load_third_party_
 from evals.image_classification_frozen.eval import make_dataloader, run_one_epoch
 from src.models.classifiers import make_classifier_head
 from src.utils.checkpoint import safe_torch_save
+from src.utils.diagnostics import log_gpu_diagnostics
 from src.utils.distributed import init_distributed
 from src.utils.logging import CSVLogger
 from src.utils.schedulers import CosineWDSchedule, WarmupCosineSchedule
@@ -531,6 +532,7 @@ def main(
                 wandb_args["resume"] = "allow"
                 logger.info(f"Reinitializing wandb using arguments: {wandb_args}")
             wandb.init(**wandb_args)
+        log_gpu_diagnostics()
 
     def save_checkpoint(epoch):
         all_classifier_dicts = [c.state_dict() for c in classifiers]

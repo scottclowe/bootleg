@@ -41,6 +41,7 @@ from evals.semantic_segmentation_finetune import segmentation
 from evals.semantic_segmentation_finetune.ade20k import IGNORE_CLASS_INDEX, get_ADE
 from evals.semantic_segmentation_finetune.eval import run_one_epoch
 from src.utils.checkpoint import safe_torch_save
+from src.utils.diagnostics import log_gpu_diagnostics
 from src.utils.distributed import init_distributed
 from src.utils.logging import CSVLogger
 
@@ -496,6 +497,7 @@ def main(
                 wandb_args["resume"] = "allow"
                 logger.info(f"Reinitializing wandb using arguments: {wandb_args}")
             wandb.init(**wandb_args)
+        log_gpu_diagnostics()
 
     def save_checkpoint(epoch):
         all_classifier_dicts = [c.state_dict() for c in classifiers]

@@ -43,6 +43,7 @@ from src.feature_analysis import (
     compute_mahalanobis_diagnostics,
     compute_svd_analysis,
 )
+from src.utils.diagnostics import log_gpu_diagnostics
 from src.utils.distributed import init_distributed
 
 logging.basicConfig()
@@ -289,6 +290,7 @@ def main(
             "settings": wandb.Settings(init_timeout=120),
         }
         wandb.init(**wandb_args)
+        log_gpu_diagnostics()
 
     # ===================================================================== #
     # FEATURE EXTRACTION

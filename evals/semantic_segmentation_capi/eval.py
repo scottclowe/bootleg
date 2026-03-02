@@ -38,6 +38,7 @@ from evals._common.third_party import load_pretrained_model as load_third_party_
 from evals._common.utils import resample_abs_pos_embed
 from evals.semantic_segmentation_finetune.ade20k import IGNORE_CLASS_INDEX, get_ADE
 from src.utils.checkpoint import safe_torch_save
+from src.utils.diagnostics import log_gpu_diagnostics
 from src.utils.distributed import init_distributed
 
 logging.basicConfig()
@@ -1086,6 +1087,7 @@ def main(
             "settings": wandb.Settings(init_timeout=120),
         }
         wandb.init(**wandb_args)
+        log_gpu_diagnostics()
 
     # Run evaluation
     start_time = time.time()

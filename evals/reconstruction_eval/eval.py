@@ -41,6 +41,7 @@ from evals._common.third_party import load_pretrained_model as load_third_party_
 from evals.reconstruction_eval.decoder import ViTDecoder
 from src.datasets.image_dataset import make_image_dataloader
 from src.utils.checkpoint import safe_torch_save
+from src.utils.diagnostics import log_gpu_diagnostics
 from src.utils.distributed import init_distributed
 from src.utils.logging import AverageMeter
 
@@ -557,6 +558,7 @@ def main(
             "settings": wandb.Settings(init_timeout=120),
         }
         wandb.init(**wandb_args)
+        log_gpu_diagnostics()
 
     # ----------------------------------------------------------------------- #
     #  SAVE CHECKPOINT HELPER

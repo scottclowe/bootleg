@@ -29,7 +29,6 @@ import copy
 import logging
 import math
 import random
-import socket
 import subprocess
 import sys
 from functools import partial
@@ -53,6 +52,7 @@ from src.masks.random import MaskCollator as RandomMaskCollator
 from src.masks.utils import apply_masks
 from src.transforms import make_galileo_transforms, make_transforms
 from src.utils.checkpoint import safe_torch_save
+from src.utils.diagnostics import log_gpu_diagnostics
 from src.utils.distributed import AllReduce, init_distributed
 from src.utils.logging import (
     AverageMeter,
@@ -706,54 +706,7 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
             wandb.init(**wandb_args)
 
         # -- Log GPU/node diagnostics to wandb config
-        _hostname = socket.gethostname()
-        gpu_info = {"node/hostname": _hostname}
-        try:
-            props = torch.cuda.get_device_properties(device)
-            gpu_info.update(
-                {
-                    "gpu/name": props.name,
-                    "gpu/total_memory_gb": round(props.total_mem / 1024**3, 2),
-                    "gpu/sm_count": props.multi_processor_count,
-                    "gpu/compute_capability": f"{props.major}.{props.minor}",
-                }
-            )
-        except Exception:
-            pass
-        try:
-            gpu_info["nccl/version"] = ".".join(str(x) for x in torch.cuda.nccl.version())
-        except Exception:
-            pass
-        for _nccl_key in [
-            "NCCL_MIN_NCHANNELS",
-            "NCCL_MAX_NCHANNELS",
-            "NCCL_ALGO",
-            "NCCL_BUFFSIZE",
-            "NCCL_NET_GDR_LEVEL",
-            "NCCL_DEBUG",
-        ]:
-            gpu_info[f"nccl/{_nccl_key}"] = os.environ.get(_nccl_key, "unset")
-        gpu_info["node/slurm_nodelist"] = os.environ.get("SLURM_NODELIST", "")
-        gpu_info["node/slurm_localid"] = os.environ.get("SLURM_LOCALID", "")
-        gpu_info["node/slurm_job_id"] = os.environ.get("SLURM_JOB_ID", "")
-        gpu_info["node/slurm_cluster"] = os.environ.get("SLURM_CLUSTER_NAME", "")
-        try:
-            _smi = subprocess.run(
-                [
-                    "nvidia-smi",
-                    "--query-gpu=clocks.max.sm,clocks.max.mem,power.limit,temperature.gpu",
-                    "--format=csv,noheader",
-                ],
-                capture_output=True,
-                text=True,
-                timeout=10,
-            )
-            if _smi.returncode == 0:
-                gpu_info["gpu/nvidia_smi_startup"] = _smi.stdout.strip()
-        except Exception:
-            pass
-        logger.info(f"GPU/node diagnostics: {gpu_info}")
-        wandb.config.update(gpu_info, allow_val_change=True)
+        _hostname = log_gpu_diagnostics(device=device)
 
     def save_checkpoint(epoch):
         save_dict = {

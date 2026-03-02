@@ -50,6 +50,7 @@ from src.datasets.image_dataset import make_image_dataloader
 from src.models.attentive_pooler import AttentiveClassifier
 from src.models.classifiers import CLSClassifier, make_classifier_head
 from src.utils.checkpoint import safe_torch_save
+from src.utils.diagnostics import log_gpu_diagnostics
 from src.utils.distributed import concat_all_gather, init_distributed
 
 logging.basicConfig()
@@ -945,6 +946,7 @@ def main(
             resume="allow" if resume_checkpoint else "never",
             settings=wandb.Settings(init_timeout=120),
         )
+        log_gpu_diagnostics()
 
     # ===================================================================== #
     # Step 1: Evaluate on clean IN-1k val to find best head per type

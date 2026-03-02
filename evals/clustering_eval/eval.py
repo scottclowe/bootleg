@@ -35,6 +35,7 @@ from evals.ood_detection.eval import make_eval_transform
 from evals.ood_detection.feature_extraction import extract_features_single_layer
 from src.datasets.image_dataset import make_image_dataloader
 from src.utils.checkpoint import safe_torch_save
+from src.utils.diagnostics import log_gpu_diagnostics
 from src.utils.distributed import init_distributed
 
 from .clustering import cluster_and_evaluate
@@ -336,6 +337,7 @@ def main(
             resume="never",
             settings=wandb.Settings(init_timeout=120),
         )
+        log_gpu_diagnostics()
 
     # ===================================================================== #
     # CLUSTERING EVALUATION

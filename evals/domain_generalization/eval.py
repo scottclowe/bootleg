@@ -35,6 +35,7 @@ from evals.image_classification_frozen.eval import (
 from src.datasets.api import DOMAINBED_DATASETS, fetch_domainbed_datasets
 from src.models.classifiers import make_classifier_head
 from src.utils.checkpoint import safe_torch_save
+from src.utils.diagnostics import log_gpu_diagnostics
 from src.utils.distributed import concat_all_gather, init_distributed
 
 logging.basicConfig()
@@ -416,6 +417,7 @@ def main(
             resume="never",
             settings=wandb.Settings(init_timeout=120),
         )
+        log_gpu_diagnostics()
 
     # -- Load per-domain datasets
     train_transform = make_transforms(resolution, training=True, normalization=normalization, crop_scale=crop_scale)

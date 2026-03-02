@@ -29,6 +29,7 @@ from evals._common.helper import init_model
 from evals._common.third_party import load_pretrained_model as load_third_party_model
 from src.datasets.image_dataset import make_image_dataloader
 from src.knn import make_knn_eval_transform, run_knn_probe
+from src.utils.diagnostics import log_gpu_diagnostics
 from src.utils.distributed import init_distributed
 
 logging.basicConfig()
@@ -248,6 +249,7 @@ def main(
             "settings": wandb.Settings(init_timeout=120),
         }
         wandb.init(**wandb_args)
+        log_gpu_diagnostics()
 
     # ===================================================================== #
     # KNN EVALUATION

@@ -45,6 +45,7 @@ from src.datasets.api import IMAGENET_C_CORRUPTION_TYPES
 from src.datasets.image_dataset import make_image_dataloader
 from src.models.classifiers import make_classifier_head
 from src.utils.checkpoint import safe_torch_save
+from src.utils.diagnostics import log_gpu_diagnostics
 from src.utils.distributed import concat_all_gather, init_distributed
 
 logging.basicConfig()
@@ -768,6 +769,7 @@ def main(
             "settings": wandb.Settings(init_timeout=120),
         }
         wandb.init(**wandb_args)
+        log_gpu_diagnostics()
 
     # ===================================================================== #
     # ROBUSTNESS EVALUATION

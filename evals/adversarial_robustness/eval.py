@@ -42,6 +42,7 @@ from evals.scaffold import check_time_and_requeue, verify_checkpoint_complete
 from src.datasets.image_dataset import make_image_dataloader
 from src.models.classifiers import make_classifier_head
 from src.utils.checkpoint import safe_torch_save
+from src.utils.diagnostics import log_gpu_diagnostics
 from src.utils.distributed import init_distributed
 
 logging.basicConfig()
@@ -859,6 +860,7 @@ def main(
             "settings": wandb.Settings(init_timeout=120),
         }
         wandb.init(**wandb_args)
+        log_gpu_diagnostics()
 
     # ===================================================================== #
     # ADVERSARIAL ROBUSTNESS EVALUATION
