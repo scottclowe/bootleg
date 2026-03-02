@@ -101,6 +101,7 @@ def main(
     resolution = args_data["resolution"] = args_data.get("resolution", args_data.get("crop_size", 512))
     persistent_workers = args_data["persistent_workers"] = args_data.get("persistent_workers", True)
     use_multi_epochs_loader = args_data["use_multi_epochs_loader"] = args_data.get("use_multi_epochs_loader", False)
+    copy_data = args_data.get("copy_data", None)
     augmentation_args = {}
     augmentation_args["scale_limit"] = args_data["scale_limit"] = args_data.get("scale_limit", (0.5, 2.0))
     augmentation_args["brightness_shift"] = args_data["brightness_shift"] = args_data.get("brightness_shift", 0.125)
@@ -398,6 +399,7 @@ def main(
         use_multi_epochs_loader=use_multi_epochs_loader,
         epoch=start_epoch,
         seed=global_seed,
+        copy_data=copy_data,
     )
     val_loader = get_ADE(
         is_train=False,
@@ -409,6 +411,7 @@ def main(
         world_size=world_size,
         rank=rank,
         use_multi_epochs_loader=use_multi_epochs_loader,
+        copy_data=copy_data,
     )
     ipe = len(train_loader)
     logger.info(f"Dataloader created... iterations per epoch: {ipe}")

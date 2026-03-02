@@ -826,6 +826,7 @@ def main(
     resolution = args_data["resolution"] = args_data.get("resolution", args_data.get("crop_size", 224))
     batch_size = args_data.get("batch_size", 128)
     persistent_workers = args_data.get("persistent_workers", True)
+    copy_data = args_data.get("copy_data", None)
 
     # -- OPTIMIZATION / CLASSIFIERS
     args_opt = args_eval.get("optimization", {})
@@ -992,6 +993,7 @@ def main(
             world_size=world_size,
             rank=rank,
             augmentation_args={"scale_limit": (1.0, 1.0), "hflip_prob": 0.0},  # No augmentation for feature extraction
+            copy_data=copy_data,
         )
 
         # Split training data: 90% train, 10% val (for hparam search)
@@ -1050,6 +1052,7 @@ def main(
             persistent_workers=persistent_workers,
             world_size=world_size,
             rank=rank,
+            copy_data=copy_data,
         )
 
         logger.info(

@@ -1,3 +1,7 @@
+import logging
+import os
+import time
+
 import albumentations as A
 import cv2
 import numpy as np
@@ -6,11 +10,13 @@ from albumentations.pytorch import ToTensorV2
 from timm.data.loader import MultiEpochsDataLoader
 from torch.utils.data import Dataset
 
-from datasets import load_dataset
+from datasets import load_dataset, load_from_disk
 from src.datasets.image_dataset import worker_seed_fn
 from src.utils.samplers import MultiEpochsDataLoaderDDP
 
 from .ade20k_labels import ADE20K_CLASSES
+
+logger = logging.getLogger(__name__)
 
 IGNORE_CLASS_INDEX = 255
 ADE20K_CLASSES[IGNORE_CLASS_INDEX] = "Ignore"  # Add ignore label
@@ -19,6 +25,88 @@ ADE20K_CLASSES[IGNORE_CLASS_INDEX] = "Ignore"  # Add ignore label
 IMAGENET_MEAN = [0.485, 0.456, 0.406]
 IMAGENET_STD = [0.229, 0.224, 0.225]
 DEFAULT_NORMALIZATION = (IMAGENET_MEAN, IMAGENET_STD)
+
+
+def _find_local_scratch():
+    """Find a node-local scratch directory for the current job.
+
+    Checks, in order:
+
+    1. ``SLURM_TMPDIR`` — the standard Slurm per-job local scratch
+    2. ``TMPDIR`` — only if it differs from ``/tmp`` (to avoid small tmpfs)
+
+    Returns the path if a writable directory is found, otherwise ``None``.
+    """
+    slurm_tmpdir = os.environ.get("SLURM_TMPDIR")
+    if slurm_tmpdir and os.path.isdir(slurm_tmpdir):
+        return slurm_tmpdir
+
+    tmpdir = os.environ.get("TMPDIR")
+    if tmpdir and tmpdir != "/tmp" and os.path.isdir(tmpdir):
+        return tmpdir
+
+    return None
+
+
+def _get_local_rank():
+    """Return the local rank within this node, or ``None`` if unavailable.
+
+    Checks ``SLURM_LOCALID`` (Slurm) then ``LOCAL_RANK`` (torchrun).
+    """
+    for var in ("SLURM_LOCALID", "LOCAL_RANK"):
+        val = os.environ.get(var)
+        if val is not None:
+            return int(val)
+    return None
+
+
+def _load_ade20k_local(split, local_scratch):
+    """Copy an ADE20K split to local scratch and load from there.
+
+    Local rank 0 loads from HF cache, saves to local scratch, and writes
+    a signal file.  Other local ranks poll for the signal file, then load
+    from local scratch.  If the signal already exists (resumed job), all
+    ranks load directly.
+
+    Parameters
+    ----------
+    split : str
+        Dataset split (``"train"`` or ``"validation"``).
+    local_scratch : str
+        Path to node-local scratch directory.
+
+    Returns
+    -------
+    datasets.Dataset
+        The loaded HF dataset split.
+    """
+    target_dir = os.path.join(local_scratch, "ade20k", split)
+    signal_path = os.path.join(local_scratch, "ade20k", f"{split}.done")
+
+    local_rank = _get_local_rank()
+
+    if os.path.exists(signal_path):
+        logger.info(f"ADE20K {split}: signal file exists, loading from local scratch {target_dir}")
+        return load_from_disk(target_dir)
+
+    if local_rank == 0 or local_rank is None:
+        logger.info(f"ADE20K {split}: copying to local scratch {target_dir}")
+        t0 = time.time()
+        ds = load_dataset("dankyr/ade20k", split=split, trust_remote_code=True)
+        os.makedirs(os.path.dirname(target_dir), exist_ok=True)
+        ds.save_to_disk(target_dir)
+        # Write signal file to indicate copy is complete
+        with open(signal_path, "w") as f:
+            f.write("done\n")
+        elapsed = time.time() - t0
+        logger.info(f"ADE20K {split}: copy complete in {elapsed:.1f}s, loading from local scratch")
+        return load_from_disk(target_dir)
+    else:
+        logger.info(f"ADE20K {split}: waiting for local rank 0 to copy data...")
+        while not os.path.exists(signal_path):
+            time.sleep(1)
+        logger.info(f"ADE20K {split}: signal file found, loading from local scratch {target_dir}")
+        return load_from_disk(target_dir)
 
 
 class ADE(Dataset):
@@ -36,8 +124,17 @@ class ADE(Dataset):
         grid_distort_prob=0.0,
         cutout_holes=(1, 1),
         cutout_prob=0.0,
+        copy_data=None,
     ):
-        self.dataset = load_dataset("dankyr/ade20k", split=split, trust_remote_code=True)
+        # Determine whether to copy data to local scratch
+        if copy_data is None:
+            copy_data = os.environ.get("SLURM_TMPDIR") is not None
+        local_scratch = _find_local_scratch() if copy_data else None
+
+        if local_scratch is not None:
+            self.dataset = _load_ade20k_local(split, local_scratch)
+        else:
+            self.dataset = load_dataset("dankyr/ade20k", split=split, trust_remote_code=True)
         self.split = split
         self.ignore_index = IGNORE_CLASS_INDEX
 
@@ -163,6 +260,7 @@ def get_ADE(
     use_multi_epochs_loader=False,
     epoch=None,
     seed=0,
+    copy_data=None,
 ):
     if drop_last is None:
         drop_last = is_train
@@ -171,7 +269,7 @@ def get_ADE(
 
     if augmentation_args is None:
         augmentation_args = {}
-    dataset = ADE(split, img_size=img_size, **augmentation_args)
+    dataset = ADE(split, img_size=img_size, copy_data=copy_data, **augmentation_args)
 
     dist_sampler = torch.utils.data.distributed.DistributedSampler(
         dataset=dataset,
