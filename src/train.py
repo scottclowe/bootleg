@@ -79,8 +79,16 @@ def _redirect_tmpdir():
         logger.info(f"Set TMPDIR={slurm_tmpdir} (from SLURM_TMPDIR)")
 
 
+def _report_node_config():
+    """Run the node configuration report script, if it exists."""
+    script = os.path.join(os.path.dirname(__file__), "utils", "report_node_config.sh")
+    if os.path.isfile(script):
+        subprocess.run(["bash", script], check=False)
+
+
 def main(args, resume_preempt=False, timeout=None, fork_path=None):
     _redirect_tmpdir()
+    _report_node_config()
 
     # ----------------------------------------------------------------------- #
     #  PASSED IN PARAMS FROM CONFIG FILE

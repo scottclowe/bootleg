@@ -9,6 +9,7 @@ import importlib
 import logging
 import math
 import os
+import subprocess
 import sys
 import time
 
@@ -173,6 +174,14 @@ def _redirect_tmpdir():
         logger.info(f"Set TMPDIR={slurm_tmpdir} (from SLURM_TMPDIR)")
 
 
+def _report_node_config():
+    """Run the node configuration report script, if it exists."""
+    script = os.path.join(os.path.dirname(__file__), os.pardir, "src", "utils", "report_node_config.sh")
+    script = os.path.normpath(script)
+    if os.path.isfile(script):
+        subprocess.run(["bash", script], check=False)
+
+
 def main(
     eval_name,
     args_eval,
@@ -182,6 +191,7 @@ def main(
     **kwargs,
 ):
     _redirect_tmpdir()
+    _report_node_config()
     logger.info(f"Running evaluation: {eval_name}")
 
     from src.utils.logging import log_git_info
