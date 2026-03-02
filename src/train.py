@@ -108,8 +108,13 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
     pred_attn_heads = args["meta"].get("pred_attn_heads", None)
     pred_cross_attention = args["meta"]["pred_cross_attention"] = args["meta"].get("pred_cross_attention", False)
     pred_self_attn = args["meta"]["pred_self_attn"] = args["meta"].get("pred_self_attn", "none")
+    pred_type = args["meta"]["pred_type"] = args["meta"].get("pred_type", None)
     pred_weight_fm = args["meta"]["pred_weight_fm"] = args["meta"].get("pred_weight_fm", False)
     pred_weight_fm_use_tok = args["meta"]["pred_weight_fm_use_tok"] = args["meta"].get("pred_weight_fm_use_tok", False)
+    pred_kernel_size = args["meta"]["pred_kernel_size"] = args["meta"].get("pred_kernel_size", 5)
+    pred_groups = args["meta"]["pred_groups"] = args["meta"].get("pred_groups", 16)
+    pred_residual = args["meta"]["pred_residual"] = args["meta"].get("pred_residual", True)
+    pred_input_dropout = args["meta"]["pred_input_dropout"] = args["meta"].get("pred_input_dropout", 0.1)
     zero_init_mask_tokens = args["meta"]["zero_init_mask_tokens"] = args["meta"].get("zero_init_mask_tokens", False)
     zero_init_teacher = args["meta"]["zero_init_teacher"] = args["meta"].get("zero_init_teacher", False)
     use_rope = args["meta"]["use_rope"] = args["meta"].get("use_rope", False)
@@ -423,7 +428,8 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
     # -- init model
     input_dim = (patch_size**2) * in_chans
     num_global_targets = reg_tokens if target_reg_tokens else 0
-    stack_pred_masks = pred_cross_attention
+    _resolved_pred_type = pred_type or ("cross_attention" if pred_cross_attention else "transformer")
+    stack_pred_masks = _resolved_pred_type == "cross_attention"
     encoder, predictor = init_model(
         device=device,
         patch_size=patch_size,
@@ -432,9 +438,14 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
         pred_emb_dim=pred_emb_dim,
         pred_attn_heads=pred_attn_heads,
         pred_cross_attention=pred_cross_attention,
+        pred_type=pred_type,
         pred_self_attn=pred_self_attn,
         pred_weight_fm=pred_weight_fm,
         pred_weight_fm_use_tok=pred_weight_fm_use_tok,
+        pred_kernel_size=pred_kernel_size,
+        pred_groups=pred_groups,
+        pred_residual=pred_residual,
+        pred_input_dropout=pred_input_dropout,
         model_name=model_name,
         cls_tokens=cls_tokens,
         reg_tokens=reg_tokens,

@@ -11,6 +11,7 @@ import sys
 import torch
 
 import src.models.vision_transformer as vit
+from src.models.convolutional_decoder import conv_predictor_2d
 from src.utils.schedulers import (
     CosineWDSchedule,
     MomentumSchedule,
@@ -165,9 +166,14 @@ def init_model(
     pred_emb_dim=384,
     pred_attn_heads=None,
     pred_cross_attention=False,
+    pred_type=None,
     pred_self_attn="none",
     pred_weight_fm=False,
     pred_weight_fm_use_tok=False,
+    pred_kernel_size=5,
+    pred_groups=16,
+    pred_residual=True,
+    pred_input_dropout=0.1,
     cls_tokens=0,
     reg_tokens=0,
     pred_reg_tokens=None,
@@ -234,9 +240,20 @@ def init_model(
             raise NotImplementedError("Target groups that have different dimensions are not yet supported.")
 
     if use_predictor:
-        pred_name = "vit_predictor_cross_attention" if pred_cross_attention else "vit_predictor"
+        # Resolve pred_type from backward-compatible options
+        if pred_type is None:
+            pred_type = "cross_attention" if pred_cross_attention else "transformer"
+        pred_factory_map = {
+            "transformer": vit.vit_predictor,
+            "cross_attention": vit.vit_predictor_cross_attention,
+            "conv2d": conv_predictor_2d,
+        }
+        if pred_type not in pred_factory_map:
+            raise ValueError(f"Unknown pred_type: {pred_type!r}. Must be one of {list(pred_factory_map.keys())}")
+        pred_factory = pred_factory_map[pred_type]
+
         predictor_kwargs = {}
-        if pred_cross_attention:
+        if pred_type == "cross_attention":
             predictor_kwargs["self_attn"] = pred_self_attn
             if not pred_weight_fm:
                 predictor_kwargs["weight_fm"] = pred_weight_fm
@@ -244,7 +261,13 @@ def init_model(
                 predictor_kwargs["weight_fm"] = len(encoder.blocks)
                 if pred_weight_fm_use_tok:
                     predictor_kwargs["weight_fm"] += 1
-        predictor = vit.__dict__[pred_name](
+        elif pred_type == "conv2d":
+            predictor_kwargs["kernel_size"] = pred_kernel_size
+            predictor_kwargs["groups"] = pred_groups
+            predictor_kwargs["residual"] = pred_residual
+            predictor_kwargs["input_dropout"] = pred_input_dropout
+
+        predictor = pred_factory(
             grid_size=encoder.grid_size,
             embed_dim=encoder.embed_dim,
             predictor_embed_dim=pred_emb_dim,
@@ -275,6 +298,10 @@ def init_model(
         elif isinstance(m, torch.nn.LayerNorm):
             torch.nn.init.constant_(m.bias, 0)
             torch.nn.init.constant_(m.weight, 1.0)
+        elif isinstance(m, torch.nn.Conv2d):
+            trunc_normal_(m.weight, std=0.02)
+            if m.bias is not None:
+                torch.nn.init.constant_(m.bias, 0)
 
     for m in encoder.modules():
         init_weights(m)
