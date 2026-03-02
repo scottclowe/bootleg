@@ -702,7 +702,7 @@ class ImageFolderTar(torch.utils.data.Dataset):
         thread.start()
 
     def __del__(self):
-        if self._fh is not None:
+        if getattr(self, "_fh", None) is not None:
             self._fh.close()
 
     def __repr__(self):
