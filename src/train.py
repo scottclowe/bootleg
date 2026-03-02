@@ -1306,6 +1306,17 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
                                         activation_stat_meters[_key] = AverageMeter()
                                     activation_stat_meters[_key].update(_sv)
 
+                # -- Per-rank timing: separate compute vs. communication
+                # This all_gather is a collective and MUST run on all ranks
+                # (not inside use_wandb which is rank-0 only).
+                _timing_all = None
+                if world_size > 1 and log_timings:
+                    _etime_compute = event_start_forward.elapsed_time(event_end_loss)  # ms
+                    _etime_iter = (time.time() - t_end_batch) * 1000  # ms
+                    _timing_tensor = torch.tensor([_etime_compute, _etime_iter], device=device)
+                    _timing_all = [torch.zeros(2, device=device) for _ in range(world_size)]
+                    dist.all_gather(_timing_all, _timing_tensor)
+
                 if use_wandb:
                     # Epoch progress interpolates smoothly between epochs
                     epoch_progress = epoch + (itr + 1) / ipe
@@ -1393,14 +1404,7 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
                     log_dict["Pretraining/stepwise/node/slurm_cluster"] = os.environ.get("SLURM_CLUSTER_NAME", "")
 
                     # -- Per-rank timing: separate compute vs. communication
-                    if world_size > 1 and log_timings:
-                        # Compute-only time: forward through loss (no NCCL)
-                        _etime_compute = event_start_forward.elapsed_time(event_end_loss)  # ms
-                        # Wall-clock iteration time (data + compute + NCCL)
-                        _etime_iter = (time.time() - t_end_batch) * 1000  # ms
-                        _timing_tensor = torch.tensor([_etime_compute, _etime_iter], device=device)
-                        _timing_all = [torch.zeros(2, device=device) for _ in range(world_size)]
-                        dist.all_gather(_timing_all, _timing_tensor)
+                    if _timing_all is not None:
                         _compute_times = [t[0].item() for t in _timing_all]
                         _iter_times = [t[1].item() for t in _timing_all]
                         log_dict["Pretraining/stepwise/duration/compute_rank_max"] = max(_compute_times) / 1000
