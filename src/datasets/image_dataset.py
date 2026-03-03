@@ -121,13 +121,27 @@ def make_image_dataset(
             logger.info("ImageNet-21k dataset created")
 
     elif u_dataset_name in {"inat21", "inat2021", "inaturalist2021", "inaturalist"}:
-        dataset = torchvision.datasets.INaturalist(
-            os.path.join(root_path, image_folder),
-            version="2021_train" if training else "2021_valid",
-            target_type="full",
-            transform=transform,
-        )
-        logger.info("iNaturalist-2021 dataset created")
+        suffix = "train" if training else "val"
+        version = "2021_train" if training else "2021_valid"
+        tar_candidates = []
+        if image_folder is not None:
+            tar_candidates.append(os.path.join(root_path, image_folder, f"{suffix}.tar"))
+            tar_candidates.append(os.path.join(root_path, image_folder, f"{version}.tar"))
+        tar_path = next((p for p in tar_candidates if os.path.exists(p)), None)
+
+        if tar_path is not None:
+            from .imagefolder_tar import ImageFolderTar
+
+            dataset = ImageFolderTar(tar_path=tar_path, transform=transform, copy_data=copy_data)
+            logger.info(f"iNaturalist-2021 dataset created (tar: {tar_path})")
+        else:
+            dataset = torchvision.datasets.INaturalist(
+                os.path.join(root_path, image_folder),
+                version=version,
+                target_type="full",
+                transform=transform,
+            )
+            logger.info("iNaturalist-2021 dataset created")
 
     elif u_dataset_name in {"eurosat"}:
         full_dataset = torchvision.datasets.EuroSAT(
