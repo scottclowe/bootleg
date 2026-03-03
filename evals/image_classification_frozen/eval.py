@@ -110,6 +110,8 @@ def main(
     persistent_workers = args_data["persistent_workers"] = args_data.get("persistent_workers", True)
     use_multi_epochs_loader = args_data["use_multi_epochs_loader"] = args_data.get("use_multi_epochs_loader", False)
     random_rotation_90 = args_data["random_rotation_90"] = args_data.get("random_rotation_90", False)
+    copy_data = args_data.get("copy_data", None)
+    dataloader_timeout = args_data.get("timeout", 300)
 
     # -- OPTIMIZATION
     args_opt = args_eval["optimization"]
@@ -407,6 +409,8 @@ def main(
         epoch=start_epoch,
         seed=global_seed,
         random_rotation_90=random_rotation_90,
+        copy_data=copy_data,
+        timeout=dataloader_timeout,
     )
     val_loader = make_dataloader(
         dataset_name=dataset_name,
@@ -421,6 +425,8 @@ def main(
         training=False,
         normalization=normalization,
         use_multi_epochs_loader=use_multi_epochs_loader,
+        copy_data=copy_data,
+        timeout=dataloader_timeout,
     )
     ipe = len(train_loader)
     logger.info(f"Dataloader created... iterations per epoch: {ipe}")
@@ -967,6 +973,8 @@ def make_dataloader(
     epoch=None,
     seed=0,
     random_rotation_90=False,
+    copy_data=None,
+    timeout=300,
 ):
     if normalization is None:
         normalization = DEFAULT_NORMALIZATION
@@ -1020,12 +1028,14 @@ def make_dataloader(
         root_path=root_path,
         image_folder=image_folder,
         training=training,
+        copy_data=copy_data,
         drop_last=None,
         subset_file=subset_file,
         persistent_workers=persistent_workers,
         use_multi_epochs_loader=use_multi_epochs_loader,
         epoch=epoch,
         seed=seed,
+        timeout=timeout,
     )
     return data_loader
 
