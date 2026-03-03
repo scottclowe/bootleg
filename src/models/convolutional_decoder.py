@@ -51,6 +51,7 @@ class ConvolutionalDecoder2d(nn.Module):
         target_dim=None,
         num_target_groups=1,
         num_global_targets=0,
+        mask_noise_std=0.0,
         # Accepted but ignored (for interface compatibility with init_model):
         num_heads=None,
         use_rope=False,
@@ -66,6 +67,7 @@ class ConvolutionalDecoder2d(nn.Module):
         self.target_dim = target_dim = target_dim or embed_dim
         # Mask token lives in encoder dim space (placed into grid before projection)
         self.mask_token = nn.Parameter(torch.zeros(num_target_groups, 1, embed_dim))
+        self.mask_noise_std = mask_noise_std
         self.num_global_targets = num_global_targets
         if num_global_targets > 0:
             self.mask_tokens_global = nn.Parameter(torch.zeros(1, num_global_targets, embed_dim))
@@ -161,6 +163,9 @@ class ConvolutionalDecoder2d(nn.Module):
             for tg in range(num_target_groups):
                 # Initialize grid with mask tokens
                 grid = self.mask_token[tg].expand(B * num_enc_masks, self.num_patches, -1).clone()
+                # Add noise to mask tokens (visible positions will be overwritten by scatter)
+                if self.training and self.mask_noise_std > 0:
+                    grid = grid + torch.randn_like(grid) * self.mask_noise_std
                 # Scatter visible (encoder) tokens into their positions
                 for e_idx in range(num_enc_masks):
                     mx = masks_x[e_idx]  # (B, Nx)

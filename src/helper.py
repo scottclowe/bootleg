@@ -174,6 +174,7 @@ def init_model(
     pred_groups=16,
     pred_residual=True,
     pred_input_dropout=0.1,
+    pred_mask_noise_std=0.0,
     cls_tokens=0,
     reg_tokens=0,
     pred_reg_tokens=None,
@@ -284,6 +285,7 @@ def init_model(
             use_sdpa=use_sdpa,
             use_layer_scale=use_layer_scale_pred,
             layer_scale_init_values=layer_scale_init_values,
+            mask_noise_std=pred_mask_noise_std,
             **predictor_kwargs,
         )
     else:
@@ -336,12 +338,15 @@ def init_opt(
     ema=(0.996, 1.0),
     ema_scale_bs=False,
     ema_interpolation="linear",
+    ema_warmup=None,
     use_grad_scaler=False,
     ipe_scale=1.25,
     total_batch_size=2048,
     opt_betas_scale_bs=False,
 ):
     warmup_mode_wd = warmup_mode_lr if warmup_mode_wd is None else warmup_mode_wd
+    if ema_warmup is None:
+        ema_warmup = warmup
 
     # Potentially scale schedules by ipe_scale
     T_max = int(ipe_scale * num_epochs * iterations_per_epoch)
@@ -428,7 +433,7 @@ def init_opt(
         mom_warmup_steps = 0
     elif len(ema) == 3:
         mom_start, mom_ref, mom_final = ema
-        mom_warmup_steps = warmup_steps
+        mom_warmup_steps = int(ema_warmup * iterations_per_epoch)
     else:
         raise ValueError(f"Momentum schedule (ema) needs to have 1 to 3 values, but len(ema) = {len(ema)}")
     momentum_scheduler = MomentumSchedule(

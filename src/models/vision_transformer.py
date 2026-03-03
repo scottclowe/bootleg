@@ -72,11 +72,13 @@ class VisionTransformerPredictor(nn.Module):
         use_layer_scale=False,
         layer_scale_init_values=1e-5,
         use_sdpa=True,
+        mask_noise_std=0.0,
     ):
         super().__init__()
         self.embed_dim = embed_dim
         self.predictor_embed_dim = predictor_embed_dim
         self.target_dim = target_dim = target_dim or embed_dim
+        self.mask_noise_std = mask_noise_std
         self.predictor_embed = nn.Linear(embed_dim, predictor_embed_dim, bias=True)
         self.mask_token = nn.Parameter(torch.zeros(num_target_groups, 1, predictor_embed_dim))
         self.num_global_targets = num_global_targets
@@ -233,6 +235,8 @@ class VisionTransformerPredictor(nn.Module):
         else:
             y = self.mask_token.repeat(1, Ny, 1)
             y = y.repeat_interleave(B * num_enc_masks * num_pred_masks // self.mask_token.shape[0], dim=0)
+        if self.training and self.mask_noise_std > 0:
+            y = y + torch.randn_like(y) * self.mask_noise_std
 
         # Handle absolute positional embeddings
         with torch.no_grad() if not self.learnable_pos_emb else nullcontext():
@@ -337,11 +341,13 @@ class VisionTransformerPredictorCrossAttention(nn.Module):
         use_sdpa=True,
         self_attn="none",
         weight_fm=0,  # Number of encoder feature maps to use
+        mask_noise_std=0.0,
     ):
         super().__init__()
         self.embed_dim = embed_dim
         self.predictor_embed_dim = predictor_embed_dim
         self.target_dim = target_dim = target_dim or embed_dim
+        self.mask_noise_std = mask_noise_std
         self.mask_token = nn.Parameter(torch.zeros(num_target_groups, 1, predictor_embed_dim))
         self.num_global_targets = num_global_targets
         if num_global_targets > 0:
@@ -521,6 +527,8 @@ class VisionTransformerPredictorCrossAttention(nn.Module):
         else:
             y = self.mask_token.unsqueeze(1).repeat(1, B * num_enc_masks, Ny, 1)
             y = y.repeat_interleave(num_pred_masks // self.mask_token.shape[0], dim=0)
+        if self.training and self.mask_noise_std > 0:
+            y = y + torch.randn_like(y) * self.mask_noise_std
 
         # Handle positional embeddings, either add absolute positions or prepare RoPE
         with torch.no_grad() if not self.learnable_pos_emb else nullcontext():

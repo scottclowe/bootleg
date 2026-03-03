@@ -115,6 +115,7 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
     pred_groups = args["meta"]["pred_groups"] = args["meta"].get("pred_groups", 16)
     pred_residual = args["meta"]["pred_residual"] = args["meta"].get("pred_residual", True)
     pred_input_dropout = args["meta"]["pred_input_dropout"] = args["meta"].get("pred_input_dropout", 0.1)
+    pred_mask_noise_std = args["meta"]["pred_mask_noise_std"] = args["meta"].get("pred_mask_noise_std", 0.0)
     zero_init_mask_tokens = args["meta"]["zero_init_mask_tokens"] = args["meta"].get("zero_init_mask_tokens", False)
     zero_init_teacher = args["meta"]["zero_init_teacher"] = args["meta"].get("zero_init_teacher", False)
     use_rope = args["meta"]["use_rope"] = args["meta"].get("use_rope", False)
@@ -276,6 +277,7 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
     warmup = args["optimization"]["warmup"]
     warmup_mode_lr = args["optimization"]["warmup_mode_lr"] = args["optimization"].get("warmup_mode_lr", "linear")
     warmup_mode_wd = args["optimization"]["warmup_mode_wd"] = args["optimization"].get("warmup_mode_wd", warmup_mode_lr)
+    ema_warmup = args["optimization"].get("ema_warmup", None)  # num epochs to warm up EMA momentum, defaults to warmup
     lr_start = args["optimization"].get("lr_start", args["optimization"].get("start_lr", None))
     if lr_start is None:
         raise ValueError("lr_start must be specified in the config file")
@@ -292,6 +294,7 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
     clip_grad_autoclip_history = args["optimization"]["clip_grad_autoclip_history"] = args["optimization"].get(
         "clip_grad_autoclip_history", 1000
     )
+    cls_loss_weight = args["optimization"]["cls_loss_weight"] = args["optimization"].get("cls_loss_weight", 0.0)
 
     # -- LOGGING
     folder = args["logging"]["folder"]
@@ -446,6 +449,7 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
         pred_groups=pred_groups,
         pred_residual=pred_residual,
         pred_input_dropout=pred_input_dropout,
+        pred_mask_noise_std=pred_mask_noise_std,
         model_name=model_name,
         cls_tokens=cls_tokens,
         reg_tokens=reg_tokens,
@@ -628,6 +632,7 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
         ema_interpolation=ema_interpolation,
         iterations_per_epoch=ipe,
         warmup=warmup,
+        ema_warmup=ema_warmup,
         num_epochs=num_epochs,
         ipe_scale=ipe_scale,
         use_grad_scaler=use_grad_scaler,
@@ -1005,6 +1010,7 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
         torch.manual_seed(global_seed + seed_offset + epoch * world_size)
 
         loss_meter = AverageMeter()
+        cls_loss_meter = AverageMeter()
         loss_component_meters = {k: AverageMeter() for k in u_target_names}
         activation_stat_meters = {}
         time_logging_meter = AverageMeter()
@@ -1074,9 +1080,26 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
                 # -- Forward pass of teacher encoder to get prediction targets
                 with torch.no_grad():
                     # -- Step 1.1. Forward pass of teacher encoder
-                    hs = target_encoder(imgs, target_names=target_names, remove_reg_tokens=not target_reg_tokens)
+                    _remove_cls = not (cls_loss_weight > 0 and cls_tokens > 0)
+                    hs = target_encoder(
+                        imgs,
+                        target_names=target_names,
+                        remove_cls_tokens=_remove_cls,
+                        remove_reg_tokens=not target_reg_tokens,
+                    )
                     if log_timings:
                         event_end_target_fwd.record()
+
+                    # -- Step 1.1a. Extract teacher CLS tokens for auxiliary CLS loss
+                    teacher_cls_avg = None
+                    if cls_loss_weight > 0 and cls_tokens > 0 and isinstance(hs, dict):
+                        # CLS token is at position 0 in each target layer
+                        teacher_cls_layers = [v[:, :cls_tokens] for v in hs.values()]
+                        # Average across target layers and standardize
+                        teacher_cls_avg = torch.stack(teacher_cls_layers, dim=0).mean(dim=0)
+                        teacher_cls_avg = F.layer_norm(teacher_cls_avg, (teacher_cls_avg.shape[-1],))
+                        # Strip CLS tokens from targets before prepare_targets
+                        hs = {k: v[:, cls_tokens:] for k, v in hs.items()}
 
                     # -- Step 1.1b. For multi-mask training, repeat teacher outputs K times
                     # This amortizes the teacher forward pass across K student mask variations
@@ -1087,6 +1110,8 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
                             hs = {k: v.repeat_interleave(K, dim=0) for k, v in hs.items()}
                         else:
                             hs = hs.repeat_interleave(K, dim=0)
+                        if teacher_cls_avg is not None:
+                            teacher_cls_avg = teacher_cls_avg.repeat_interleave(K, dim=0)
                         if itr == 0:
                             logger.info(f"multi-mask mode (K={K}): repeated teacher outputs")
 
@@ -1135,6 +1160,19 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
                 dummy_loss, loss, loss_components, error_bounds, loss_async_handles = loss_fn(
                     pred, targets, compute_components=decompose_loss, h_individual=targets_individual
                 )
+
+                # -- Step 1.6. Auxiliary CLS loss
+                if cls_loss_weight > 0 and teacher_cls_avg is not None:
+                    # Extract student CLS token(s) from encoder output (position 0)
+                    if isinstance(context, dict):
+                        student_cls = list(context.values())[-1][:, :cls_tokens]
+                    else:
+                        student_cls = context[:, :cls_tokens]
+                    cls_loss = F.mse_loss(student_cls, teacher_cls_avg)
+                    dummy_loss = dummy_loss + cls_loss_weight * cls_loss
+                    if itr == 0:
+                        logger.info(f"CLS loss weight............: {cls_loss_weight}")
+
                 if log_timings:
                     event_end_loss.record()
 
@@ -1242,6 +1280,8 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
             if loss is not None:
                 loss = float(loss)
                 loss_meter.update(loss)
+            if cls_loss_weight > 0 and teacher_cls_avg is not None:
+                cls_loss_meter.update(float(cls_loss))
             time_model_meter.update(etime_model)
             time_target_fwd_meter.update(etime_target_fwd)
             time_target_prep_meter.update(etime_target_prep)
@@ -1409,6 +1449,8 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
                     if error_bounds is not None:
                         log_dict["Pretraining/stepwise/error/min"] = error_bounds[0]
                         log_dict["Pretraining/stepwise/error/max"] = error_bounds[1]
+                    if cls_loss_weight > 0 and cls_loss_meter.count > 0:
+                        log_dict["Pretraining/stepwise/cls_loss"] = cls_loss_meter.val
                     for k in u_target_names:
                         log_dict[f"Pretraining/stepwise/{loss_name_sh}/{k}"] = loss_component_meters[k].val
                     if itr <= log_freq and in_chans <= 3:
@@ -1529,6 +1571,7 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
                 "Pretraining/epochwise/throughput": throughput,
                 "Pretraining/epochwise/throughput-per-gpu": throughput / world_size,
                 "Pretraining/epochwise/loss": loss_meter.avg,
+                **({"Pretraining/epochwise/cls_loss": cls_loss_meter.avg} if cls_loss_meter.count > 0 else {}),
                 "Pretraining/epochwise/mask_enc_len": maskA_meter.avg,
                 "Pretraining/epochwise/mask_pred_len": maskB_meter.avg,
                 "Pretraining/epochwise/duration/dataloader": time_data_meter.sum,
