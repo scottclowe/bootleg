@@ -316,7 +316,7 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
 
     # -- KNN PROBE
     knn_cfg = args.get("knn_monitor", {})
-    knn_enabled = knn_cfg["enabled"] = knn_cfg.get("enabled", False)
+    knn_enabled = knn_cfg["enabled"] = knn_cfg.get("enabled", True)
     knn_every_n_epochs = knn_cfg["every_n_epochs"] = knn_cfg.get("every_n_epochs", 10)
     knn_epochs = knn_cfg["epochs"] = set(knn_cfg.get("epochs", [1, 2, 5]))
     knn_nb_knn = knn_cfg["nb_knn"] = knn_cfg.get("nb_knn", [1, 2, 5, 10, 20, 50, 100, 200, 500])
