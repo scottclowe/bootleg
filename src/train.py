@@ -217,6 +217,7 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
         )  # method for truncating masks
         decorrelate_rng = args["mask"]["decorrelate_rng"] = args["mask"].get("decorrelate_rng", False)
         conditional_hw = args["mask"]["conditional_hw"] = args["mask"].get("conditional_hw", False)
+        paired_mask_groups = args["mask"]["paired_mask_groups"] = args["mask"].get("paired_mask_groups", False)
     elif mask_strategy == "inverseblock":
         # Data2Vec 2.0 style inverse block masking
         # Seeds computed as num_seeds = L * ((1 - R) + A) / B
@@ -229,6 +230,7 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
         inverseblock_num_masks = args["mask"]["num_masks"] = args["mask"].get("num_masks", 1)
         num_enc_masks = inverseblock_num_masks
         num_pred_masks = inverseblock_num_masks
+        paired_mask_groups = False
     elif mask_strategy == "cyclic":
         # Franca CyclicMask-style masking with circular shifts
         mask_ratio = args["mask"]["mask_ratio"] = args["mask"].get("mask_ratio", (0.7, 0.8))
@@ -240,10 +242,12 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
         cyclic_roll = args["mask"]["roll"] = args["mask"].get("roll", True)
         num_enc_masks = 1
         num_pred_masks = 1
+        paired_mask_groups = False
     else:
         mask_ratio = args["mask"]["mask_out_ratio"]  # ratio of patches to mask out in random masking
         num_enc_masks = 1
         num_pred_masks = 1
+        paired_mask_groups = False
         if mask_strategy == "colornoise":
             # ColorMAE-style colored noise masking
             noise_color = args["mask"]["noise_color"] = args["mask"].get("noise_color", "green")
@@ -360,7 +364,15 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
     ), f"Number of pred masks ({num_pred_masks}) must be divisible by number of target groups ({num_target_groups})"
 
     if num_enc_masks > 1 and num_target_groups > 1:
-        raise NotImplementedError("Masking with multiple encoder masks and multiple target groups is not supported.")
+        if not paired_mask_groups:
+            raise NotImplementedError(
+                "Masking with multiple encoder masks and multiple target groups is not supported."
+            )
+        # With paired groups, check per-group divisibility
+        assert (num_pred_masks // num_enc_masks) % num_target_groups == 0, (
+            f"Per-group pred masks ({num_pred_masks // num_enc_masks}) must be divisible"
+            f" by number of target groups ({num_target_groups})"
+        )
 
     try:
         mp.set_start_method("spawn")
@@ -1115,6 +1127,99 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
                         if itr == 0:
                             logger.info(f"multi-mask mode (K={K}): repeated teacher outputs")
 
+                # -- Steps 1.2-1.6: Paired mask groups or standard path
+                if paired_mask_groups and len(masks_enc) > 1:
+                    # Paired mask groups: each encoder mask paired with its own pred masks
+                    N_groups = len(masks_enc)
+                    M_per_group = len(masks_pred) // N_groups
+
+                    # Override closure-captured variable for per-group reshape functions
+                    orig_num_pred_masks = num_pred_masks
+                    num_pred_masks = M_per_group
+
+                    group_dummy_losses = []
+                    group_losses = []
+                    group_loss_components = []
+                    group_error_bounds = []
+                    all_loss_async_handles = []
+                    group_cls_losses = []
+
+                    for g in range(N_groups):
+                        g_masks_enc = [masks_enc[g]]
+                        g_masks_pred = masks_pred[g * M_per_group : (g + 1) * M_per_group]
+
+                        # -- Step 1.2. Prepare targets for this group
+                        with torch.no_grad():
+                            targets_g, targets_ind_g = prepare_targets(hs, g_masks_enc, g_masks_pred)
+
+                        # -- Step 1.3. Forward pass of context encoder for this group
+                        context_g = encoder_ddp(imgs, g_masks_enc, target_names=enc_names, remove_cls_tokens=False)
+
+                        # -- Step 1.4. Forward pass of predictor for this group
+                        if predictor_ddp is not None:
+                            pred_g = predictor_ddp(context_g, g_masks_enc, g_masks_pred)
+                        else:
+                            pred_g = context_g
+
+                        # -- Step 1.5. Loss calculation for this group
+                        dummy_loss_g, loss_g, lc_g, eb_g, ah_g = loss_fn(
+                            pred_g, targets_g, compute_components=decompose_loss, h_individual=targets_ind_g
+                        )
+
+                        # -- Step 1.6. Auxiliary CLS loss for this group
+                        if cls_loss_weight > 0 and teacher_cls_avg is not None:
+                            if isinstance(context_g, dict):
+                                student_cls_g = list(context_g.values())[-1][:, :cls_tokens]
+                            else:
+                                student_cls_g = context_g[:, :cls_tokens]
+                            cls_loss_g = F.mse_loss(student_cls_g, teacher_cls_avg)
+                            dummy_loss_g = dummy_loss_g + cls_loss_weight * cls_loss_g
+                            group_cls_losses.append(cls_loss_g)
+
+                        group_dummy_losses.append(dummy_loss_g)
+                        group_losses.append(loss_g)
+                        group_loss_components.append(lc_g)
+                        group_error_bounds.append(eb_g)
+                        all_loss_async_handles.extend(ah_g)
+
+                        if itr == 0 and g == 0:
+                            logger.info(f"paired mask groups (N={N_groups}, M={M_per_group})")
+                            logger.info(f"target per group...........: {targets_g.shape}")
+                            if isinstance(pred_g, dict):
+                                logger.info(
+                                    f"predictor output per group.: {len(pred_g)} x {list(pred_g.values())[-1].shape}"
+                                )
+                            else:
+                                logger.info(f"predictor output per group.: {pred_g.shape}")
+
+                    # Restore closure variable
+                    num_pred_masks = orig_num_pred_masks
+
+                    # Aggregate dummy_loss for backward
+                    dummy_loss = sum(group_dummy_losses) / N_groups
+                    loss_async_handles = all_loss_async_handles
+
+                    # Store group results for aggregation after async handles complete
+                    _paired_group_losses = group_losses
+                    _paired_group_loss_components = group_loss_components
+                    _paired_group_error_bounds = group_error_bounds
+                    _paired_group_cls_losses = group_cls_losses
+                    # Placeholders — real values computed after async handles complete
+                    loss = None
+                    loss_components = None
+                    error_bounds = None
+                    if cls_loss_weight > 0 and teacher_cls_avg is not None:
+                        cls_loss = None
+                    targets = targets_g  # last group, for activation logging
+
+                    if log_timings:
+                        event_end_target_prep.record()
+                        event_end_enc_fwd.record()
+                        event_end_pred_fwd.record()
+                        event_end_loss.record()
+
+                else:
+                    # -- Standard path (no paired groups)
                     # -- Step 1.2. Prepare targets
                     targets, targets_individual = prepare_targets(hs, masks_enc, masks_pred)
                     if itr == 0:
@@ -1126,55 +1231,57 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
                     if log_timings:
                         event_end_target_prep.record()
 
-                # -- Step 1.3. Forward pass of context encoder
-                # For multi-mask training, repeat images K times to match mask batch size
-                imgs_enc = imgs
-                if num_enc_masks > 1 and len(masks_enc) == 1:
-                    K = masks_enc[0].shape[0] // len(imgs)
-                    imgs_enc = imgs.repeat_interleave(K, dim=0)
+                    # -- Step 1.3. Forward pass of context encoder
+                    # For multi-mask training, repeat images K times to match mask batch size
+                    imgs_enc = imgs
+                    if num_enc_masks > 1 and len(masks_enc) == 1:
+                        K = masks_enc[0].shape[0] // len(imgs)
+                        imgs_enc = imgs.repeat_interleave(K, dim=0)
 
-                context = encoder_ddp(imgs_enc, masks_enc, target_names=enc_names, remove_cls_tokens=False)
-                if itr == 0:
-                    if enc_names is None:
-                        logger.info(f"encoder output shape.......: {context.shape}")
+                    context = encoder_ddp(imgs_enc, masks_enc, target_names=enc_names, remove_cls_tokens=False)
+                    if itr == 0:
+                        if enc_names is None:
+                            logger.info(f"encoder output shape.......: {context.shape}")
+                        else:
+                            logger.info(f"encoder keys...............: {context.keys()}")
+                            logger.info(
+                                f"encoder output shape.......: {len(context)} x {list(context.values())[-1].shape}"
+                            )
+                    if log_timings:
+                        event_end_enc_fwd.record()
+                    # -- Step 1.4. Forward pass of predictor (or direct matching if no predictor)
+                    if predictor_ddp is not None:
+                        pred = predictor_ddp(context, masks_enc, masks_pred)
+                        if itr == 0:
+                            logger.info(f"predictor output shape.....: {pred.shape}")
                     else:
-                        logger.info(f"encoder keys...............: {context.keys()}")
-                        logger.info(f"encoder output shape.......: {len(context)} x {list(context.values())[-1].shape}")
-                if log_timings:
-                    event_end_enc_fwd.record()
-                # -- Step 1.4. Forward pass of predictor (or direct matching if no predictor)
-                if predictor_ddp is not None:
-                    pred = predictor_ddp(context, masks_enc, masks_pred)
-                    if itr == 0:
-                        logger.info(f"predictor output shape.....: {pred.shape}")
-                else:
-                    # Data2Vec 2.0 style: direct matching without predictor
-                    # Use encoder output at context positions for prediction
-                    pred = context
-                    if itr == 0:
-                        logger.info(f"direct matching mode, encoder output used as pred: {pred.shape}")
-                if log_timings:
-                    event_end_pred_fwd.record()
+                        # Data2Vec 2.0 style: direct matching without predictor
+                        # Use encoder output at context positions for prediction
+                        pred = context
+                        if itr == 0:
+                            logger.info(f"direct matching mode, encoder output used as pred: {pred.shape}")
+                    if log_timings:
+                        event_end_pred_fwd.record()
 
-                # -- Step 1.5. Loss calculation
-                dummy_loss, loss, loss_components, error_bounds, loss_async_handles = loss_fn(
-                    pred, targets, compute_components=decompose_loss, h_individual=targets_individual
-                )
+                    # -- Step 1.5. Loss calculation
+                    dummy_loss, loss, loss_components, error_bounds, loss_async_handles = loss_fn(
+                        pred, targets, compute_components=decompose_loss, h_individual=targets_individual
+                    )
 
-                # -- Step 1.6. Auxiliary CLS loss
-                if cls_loss_weight > 0 and teacher_cls_avg is not None:
-                    # Extract student CLS token(s) from encoder output (position 0)
-                    if isinstance(context, dict):
-                        student_cls = list(context.values())[-1][:, :cls_tokens]
-                    else:
-                        student_cls = context[:, :cls_tokens]
-                    cls_loss = F.mse_loss(student_cls, teacher_cls_avg)
-                    dummy_loss = dummy_loss + cls_loss_weight * cls_loss
-                    if itr == 0:
-                        logger.info(f"CLS loss weight............: {cls_loss_weight}")
+                    # -- Step 1.6. Auxiliary CLS loss
+                    if cls_loss_weight > 0 and teacher_cls_avg is not None:
+                        # Extract student CLS token(s) from encoder output (position 0)
+                        if isinstance(context, dict):
+                            student_cls = list(context.values())[-1][:, :cls_tokens]
+                        else:
+                            student_cls = context[:, :cls_tokens]
+                        cls_loss = F.mse_loss(student_cls, teacher_cls_avg)
+                        dummy_loss = dummy_loss + cls_loss_weight * cls_loss
+                        if itr == 0:
+                            logger.info(f"CLS loss weight............: {cls_loss_weight}")
 
-                if log_timings:
-                    event_end_loss.record()
+                    if log_timings:
+                        event_end_loss.record()
 
             # Step 2. Backward pass & optimizer step
             # -- Step 2.1 Backward pass
@@ -1277,8 +1384,23 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
             # (these were overlapped with the backward pass for efficiency)
             for h in loss_async_handles:
                 h.wait()
+
+            # Aggregate paired group losses now that async handles are done
+            if paired_mask_groups and len(masks_enc) > 1:
+                valid_losses = [gl for gl in _paired_group_losses if gl is not None]
+                if valid_losses:
+                    loss = sum(float(gl) for gl in valid_losses) / len(valid_losses)
+                valid_lcs = [lc for lc in _paired_group_loss_components if lc is not None]
+                if valid_lcs:
+                    loss_components = sum(valid_lcs) / len(valid_lcs)
+                valid_ebs = [eb for eb in _paired_group_error_bounds if eb is not None]
+                if valid_ebs:
+                    error_bounds = (min(eb[0] for eb in valid_ebs), max(eb[1] for eb in valid_ebs))
+                if _paired_group_cls_losses:
+                    cls_loss = sum(float(cl) for cl in _paired_group_cls_losses) / len(_paired_group_cls_losses)
+
             if loss is not None:
-                loss = float(loss)
+                loss = float(loss) if not isinstance(loss, float) else loss
                 loss_meter.update(loss)
             if cls_loss_weight > 0 and teacher_cls_avg is not None:
                 cls_loss_meter.update(float(cls_loss))
