@@ -1,0 +1,66 @@
+data:
+  batch_size: 2048
+  root_path: ~/datasets/
+  image_folder: imagenet/
+  crop_size: 224
+  crop_scale: [0.35, 1.0]
+  interpolation: bicubic
+  color_jitter_strength: 0.0
+  use_color_distortion: false
+  use_gaussian_blur: false
+  use_horizontal_flip: true
+  num_workers: 24
+  pin_mem: true
+  use_multi_epochs_loader: ddp
+  persistent_workers: true
+logging:
+  folder: checkpoints_vits-bootleg-ablations/
+  write_tag: model
+  use_wandb: true
+  checkpoint_freq: 50
+mask:
+  patch_size: 16
+  strategy: cyclic
+  block_size: 3
+  mask_ratio: [0.65, 0.75]
+  aspect_ratio: [0.3, 3.33]
+  log_uniform_aspect_ratio: false
+  use_inverse_block: true
+  roll: true
+meta:
+  seed: 2000
+  seeding_decorrelated: true
+  load_checkpoint: false
+  model_name: vit_small
+  pred_depth: 10
+  pred_emb_dim: 192
+  pred_attn_heads: 16
+  read_checkpoint: null
+  use_bfloat16: true
+  use_sdpa: true
+  cls_tokens: 1
+  reg_tokens: 4
+  pred_reg_tokens: 4
+  targets:
+  - 'block0.out'
+  - 'block3.out'
+  - 'block7.out'
+  - 'block11.out'
+  target_standardization: layer_norm
+  multitarget_standardization: false
+optimization:
+  loss: mse_loss_no_forward
+  optimizer: AdamW
+  optimizer_betas: [0.9, 0.95]
+  ema: [0.9985]
+  debias_ema: false
+  epochs: 300
+  final_lr: 0.0001
+  final_weight_decay: 0.05
+  ipe_scale: 1.0
+  lr: 0.003
+  start_lr: 0.0001
+  warmup: 69
+  weight_decay: 0.05
+knn_monitor:
+  enabled: true
