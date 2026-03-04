@@ -261,12 +261,22 @@ def load_pretrained_model(
         # Wait for rank 0 to finish downloading
         torch.distributed.barrier()
 
+    # Determine the correct image size for loading.
+    # Franca IN21K and LAION checkpoints are trained at 518px, but the hub
+    # functions for ViT-L and ViT-G incorrectly default to 224px (only ViT-B
+    # has the correct default). We pass img_size explicitly to work around this.
+    if weights_variant == "DINOV2_IN21K":
+        hub_img_size = img_size  # DINOv2 baselines use 224px
+    else:
+        hub_img_size = 518  # Franca IN21K and LAION models use 518px
+
     # Load via PyTorch Hub
     try:
         model = torch.hub.load(
             "valeoai/Franca",
             hub_model_name,
             weights=weights_variant,
+            img_size=hub_img_size,
             use_rasa_head=use_rasa_head,
             trust_repo=True,
         )
