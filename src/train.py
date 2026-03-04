@@ -916,17 +916,28 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
 
         for z_group, h_ind in zip(z_groups, h_individual):
             # z_group: (num_pred_masks_per_group, batch, tokens, features) or similar
-            # h_ind: (n_targets, batch, tokens, features) - individual targets before averaging
+            # h_ind: (n_targets, batch_total, tokens, features) - individual targets before averaging
+            #   batch_total may be num_pred_masks_per_group * batch in multi-mask mode
+            n_pred_per_group = z_group.shape[0]
+            B_per_pred = z_group.shape[1]
+
+            # In multi-mask mode, h_ind has packed batch dim (n_pred * B)
+            # while z_group is unflattened to (n_pred, B, ...). Unflatten h_ind to match.
+            packed_batch = h_ind.shape[1] != B_per_pred
+            if packed_batch:
+                h_ind = h_ind.unflatten(1, (n_pred_per_group, B_per_pred))
+
             n_targets = h_ind.shape[0]
             group_losses = []
             for i_target in range(n_targets):
-                # Get this individual target
-                h_target = h_ind[i_target]  # (batch, tokens, features)
+                h_target = h_ind[i_target]  # (batch, ...) or (n_pred, batch, ...)
                 # Compute mean loss across all pred masks in this group
                 target_loss = 0.0
-                for z_pred in z_group:
-                    target_loss = target_loss + loss_func(z_pred, h_target)
-                target_loss = target_loss / len(z_group)
+                for i_p in range(n_pred_per_group):
+                    z_pred = z_group[i_p]
+                    h_t = h_target[i_p] if packed_batch else h_target
+                    target_loss = target_loss + loss_func(z_pred, h_t)
+                target_loss = target_loss / n_pred_per_group
                 group_losses.append(target_loss)
             loss_components.append(torch.stack(group_losses))
 
