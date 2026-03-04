@@ -1,0 +1,74 @@
+# Data2Vec 2.0 with convolutional decoder for ViT-Small on ImageNet-1k
+# Adapted from fairseq base_images_only_task.yaml (ViT-B) for ViT-S
+# ViT-S: 12 blocks, embed_dim=384 (same depth as ViT-B, narrower)
+
+data:
+  batch_size: 512
+  crop_scale: [0.3, 1.0]
+  crop_size: 224
+  color_jitter_strength: 0.0
+  image_folder: imagenet/
+  num_workers: 10
+  pin_mem: true
+  root_path: ~/datasets/
+  use_color_distortion: false
+  use_gaussian_blur: false
+  use_horizontal_flip: false
+
+logging:
+  folder: checkpoints_data2vec2/
+  write_tag: model
+  use_wandb: true
+
+mask:
+  strategy: inverseblock
+  block_size: 3
+  mask_ratio: 0.8
+  mask_prob_adjust: 0.07
+  patch_size: 16
+  num_masks: 16
+
+meta:
+  seed: 2000
+  seeding_decorrelated: true
+  load_checkpoint: false
+  read_checkpoint: null
+  use_bfloat16: true
+  use_sdpa: true
+  model_name: vit_small
+  # CLS token (matching fairseq num_extra_tokens=1)
+  cls_tokens: 1
+  reg_tokens: 0
+  pred_reg_tokens: 0
+  # Conv decoder (scaled from ViT-B: pred_emb_dim matches embed_dim)
+  pred_type: conv2d
+  pred_depth: 6
+  pred_emb_dim: 384
+  pred_kernel_size: 3
+  pred_groups: 16
+  pred_input_dropout: 0.0
+  pred_residual: true
+  pred_mask_noise_std: 0.01
+  targets:  # delta
+  - 'block0.out'
+  - 'block3.out'
+  - 'block7.out'
+  - 'block11.out'
+  target_standardization: layer_norm  # delta
+  multitarget_standardization: false
+
+optimization:
+  ema: [0.9998, 0.99999, 0.99999]
+  epochs: 75
+  loss: mse_loss_no_forward
+  lr: 0.001
+  start_lr: 0.0
+  final_lr: 0.0
+  warmup: 20
+  ema_warmup: 39.96802558
+  weight_decay: 0.05
+  final_weight_decay: 0.05
+  optimizer_betas: [0.9, 0.95]
+  ipe_scale: 1.0
+  clip_grad_norm: 4.0
+  cls_loss_weight: 0.01
