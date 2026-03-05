@@ -1,5 +1,5 @@
 data:
-  batch_size: 2048
+  batch_size: 512
   root_path: ~/datasets/
   image_folder: imagenet/
   crop_size: 224
@@ -53,11 +53,11 @@ optimization:
   ema: [0.9985]
   debias_ema: false
   epochs: 75
-  final_lr: 0.0001
+  final_lr: 0.0004
   final_weight_decay: 0.05
   ipe_scale: 1.0
-  lr: 0.003
-  start_lr: 0.0001
+  lr: 0.012
+  start_lr: 0.0004
   warmup: 69
   weight_decay: 0.05
 knn_monitor:
