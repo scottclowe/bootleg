@@ -90,11 +90,14 @@ class CAPIEncoderWrapper(nn.Module):
             If global_pool=True: (B, embed_dim) averaged features.
             If global_pool=False: (B, num_reg + num_patches, embed_dim) all tokens.
         """
-        # Use the model's evaluation forward which returns (global_repr, registers, feature_map)
-        global_repr, registers, feature_map = self.model(x)
+        # Skip the 12-layer decoder — it's only needed for CaPI's training
+        # objective, not for feature extraction.
+        _, registers, feature_map = self.model(x, use_decoder=False)
 
         if self.global_pool:
-            return global_repr
+            # Mean-pool encoder patch features
+            B, H, W, D = feature_map.shape
+            return feature_map.reshape(B, H * W, D).mean(dim=1)
         else:
             # Return full sequence: [registers | patches]
             # Note: CaPI has NO CLS token (cls_tokens=0), only 16 registers

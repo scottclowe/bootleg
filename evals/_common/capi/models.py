@@ -424,7 +424,7 @@ class EncoderDecoder(nn.Module):
         enc_out = encoder_outputs[enc_layer]
         return (enc_out, dec_out)
 
-    def forward(self, x):
+    def forward(self, x, use_decoder=True):
         """
         Forward pass for evaluation.
 
@@ -432,20 +432,24 @@ class EncoderDecoder(nn.Module):
         ----------
         x : Tensor
             Input images of shape (B, C, H, W).
+        use_decoder : bool, default=True
+            Whether to run the decoder. If False, skips the 12-layer decoder
+            to save memory, and global_repr will be None.
 
         Returns
         -------
-        global_repr : Tensor
-            Global representation of shape (B, D).
+        global_repr : Tensor or None
+            Global representation of shape (B, D), or None if use_decoder=False.
         registers : Tensor
             Register tokens of shape (B, K, D).
         feature_map : Tensor
             Spatial features of shape (B, H', W', D).
         """
         b, _, h, w = x.shape
+        dec_layer = 1 if use_decoder else None
         # uses `indices=None` to get all positions
-        enc_out, dec_out = self.forward_features(x, None, None, enc_layer=self.out_layer, dec_layer=1)
-        global_repr = dec_out.mean(dim=1)
+        enc_out, dec_out = self.forward_features(x, None, None, enc_layer=self.out_layer, dec_layer=dec_layer)
+        global_repr = dec_out.mean(dim=1) if dec_out is not None else None
         registers = enc_out[:, : self.num_prefix_tokens]
         feature_map = enc_out[:, self.num_prefix_tokens :].reshape(
             b,
