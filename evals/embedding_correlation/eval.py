@@ -12,7 +12,9 @@ import torchvision.transforms as transforms
 
 from evals._common.helper import init_model
 from evals._common.third_party import load_pretrained_model as load_third_party_model
+from evals.scaffold import check_time_and_requeue
 from src.datasets.image_dataset import make_image_dataloader
+from src.utils.checkpoint import safe_torch_save
 from src.utils.diagnostics import log_gpu_diagnostics
 from src.utils.distributed import init_distributed
 from src.utils.standardization import apply_standardization
@@ -202,6 +204,51 @@ def main(
         os.makedirs(folder, exist_ok=True)
 
     # ----------------------------------------------------------------------- #
+    # Checkpoint for resuming after preemption
+    # ----------------------------------------------------------------------- #
+
+    progress_checkpoint_path = os.path.join(folder, "embedding_correlation-checkpoint.pth.tar")
+    resume_checkpoint = resume_preempt or args_eval.get("resume_checkpoint", False)
+    # Config keys that affect per-layer results; if any change, cached results are stale.
+    config_signature = {
+        "target_layers": sorted(target_layers),
+        "standardization": standardization,
+        "include_prefix_tokens": include_prefix_tokens,
+        "num_samples": num_samples,
+    }
+
+    saved_state = None
+    if resume_checkpoint and os.path.exists(progress_checkpoint_path):
+        logger.info(f"Loading progress checkpoint from {progress_checkpoint_path}")
+        saved_state = torch.load(progress_checkpoint_path, map_location="cpu")
+        logger.info(f"  Completed spatial layers: {saved_state.get('completed_spatial_layers', [])}")
+
+        # Invalidate checkpoint if config has changed
+        saved_signature = saved_state.get("config_signature", None)
+        if saved_signature is not None and saved_signature != config_signature:
+            logger.warning(
+                f"Config changed since checkpoint was saved. Invalidating cached results.\n"
+                f"  Saved: {saved_signature}\n"
+                f"  Current: {config_signature}"
+            )
+            saved_state = None
+
+    prior_spatial = saved_state.get("spatial_correlations", {}) if saved_state else {}
+    prior_completed_spatial = set(saved_state.get("completed_spatial_layers", [])) if saved_state else set()
+
+    def save_progress(spatial_results, completed_spatial_set):
+        if rank == 0:
+            safe_torch_save(
+                {
+                    "spatial_correlations": spatial_results,
+                    "completed_spatial_layers": sorted(completed_spatial_set),
+                    "config_signature": config_signature,
+                },
+                progress_checkpoint_path,
+            )
+            logger.info(f"Progress checkpoint saved to {progress_checkpoint_path}")
+
+    # ----------------------------------------------------------------------- #
     # Initialize wandb
     # ----------------------------------------------------------------------- #
 
@@ -227,7 +274,7 @@ def main(
             "dir": folder,
             "job_type": "embedding_correlation",
             "tags": tags,
-            "resume": "never",
+            "resume": "allow" if resume_preempt else "never",
             "settings": wandb.Settings(init_timeout=120),
         }
         try:
@@ -276,12 +323,29 @@ def main(
     # ----------------------------------------------------------------------- #
 
     logger.info("Computing spatial correlations...")
-    spatial_correlations = {}
+    spatial_correlations = dict(prior_spatial)
+    preempted = False
     for layer_idx, layer_name in enumerate(target_layers):
+        if layer_name in prior_completed_spatial:
+            logger.info(f"  Spatial correlation for layer {layer_idx + 1}/{len(target_layers)}: {layer_name} (cached)")
+            continue
         logger.info(f"  Spatial correlation for layer {layer_idx + 1}/{len(target_layers)}: {layer_name}")
+        t_layer_start = time.time()
         emb = embeddings[layer_name]  # (num_samples, num_tokens, embed_dim)
         spatial_corr = compute_spatial_correlation(emb, grid_size)
         spatial_correlations[layer_name] = spatial_corr
+        t_layer = time.time() - t_layer_start
+
+        # Save progress and check requeue
+        prior_completed_spatial.add(layer_name)
+        save_progress(spatial_correlations, prior_completed_spatial)
+        steps_remaining = len(target_layers) - layer_idx - 1
+        if check_time_and_requeue(timeout, t_layer, use_wandb, rank, logger, steps_remaining=steps_remaining):
+            preempted = True
+            break
+
+    if preempted:
+        return {}
 
     logger.info("Computing layer correlations...")
     layer_correlations = compute_layer_correlation(embeddings, target_layers)
@@ -383,6 +447,11 @@ def main(
         with open(json_path, "w") as f:
             json.dump(json_dict, f, indent=2)
         logger.info(f"Saved summary to {json_path}")
+
+    # Clean up progress checkpoint on successful completion
+    if rank == 0 and os.path.exists(progress_checkpoint_path):
+        os.remove(progress_checkpoint_path)
+        logger.info(f"Removed progress checkpoint: {progress_checkpoint_path}")
 
     # Finish wandb
     if use_wandb:
