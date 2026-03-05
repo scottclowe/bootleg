@@ -277,7 +277,8 @@ def main(
 
     logger.info("Computing spatial correlations...")
     spatial_correlations = {}
-    for layer_name in target_layers:
+    for layer_idx, layer_name in enumerate(target_layers):
+        logger.info(f"  Spatial correlation for layer {layer_idx + 1}/{len(target_layers)}: {layer_name}")
         emb = embeddings[layer_name]  # (num_samples, num_tokens, embed_dim)
         spatial_corr = compute_spatial_correlation(emb, grid_size)
         spatial_correlations[layer_name] = spatial_corr
@@ -507,8 +508,14 @@ def compute_spatial_correlation(embeddings, grid_size):
     count_matrix = torch.zeros(2 * H - 1, 2 * W - 1, dtype=torch.int64)
 
     # For each delta, compute average correlation
+    total_steps = (2 * H - 1) * (2 * W - 1)
+    step = 0
     for dr in range(-(H - 1), H):
         for dc in range(-(W - 1), W):
+            step += 1
+            if step % 100 == 0 or step == total_steps:
+                logger.info(f"    Spatial correlation step {step}/{total_steps}")
+
             # Determine valid ranges
             r1_start = max(0, -dr)
             r1_end = min(H, H - dr)
@@ -559,6 +566,7 @@ def compute_layer_correlation(embeddings, layer_names):
     corr_matrix = torch.zeros(num_layers, num_layers, dtype=torch.float32)
 
     for i, name_i in enumerate(layer_names):
+        logger.info(f"  Layer correlation {i + 1}/{num_layers}: {name_i}")
         emb_i = embeddings[name_i].reshape(-1, embeddings[name_i].shape[-1])  # (N*T, D_i)
 
         for j, name_j in enumerate(layer_names):
