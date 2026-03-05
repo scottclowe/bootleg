@@ -239,6 +239,12 @@ def load_pretrained_model(
     # Wrap the model for evaluation
     model = CAPIEncoderWrapper(model, global_pool=global_pool)
 
+    # Free decoder parameters — they're only needed for CaPI's training
+    # objective, not for feature extraction. This saves ~300MB of VRAM.
+    del model.model.decoder
+    del model.model.dec_norm
+    del model.model.mask_token
+
     # Calculate grid size for the image
     grid_size = (img_size // patch_size, img_size // patch_size)
 
