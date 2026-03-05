@@ -74,6 +74,7 @@ echo "Found ${#OFFLINE_DIRS[@]} offline run(s) to check."
 
 # Associative arrays keyed by run_id
 declare -A PENDING_BY_RUN  # space-separated list of directories needing sync
+declare -A ALL_DIRS_BY_RUN # space-separated list of ALL directories (for summary repair)
 declare -A TOTAL_BY_RUN    # count of all directories found (pending + synced)
 declare -A PENDING_CT      # count of pending directories
 
@@ -119,6 +120,7 @@ for run_dir in "${OFFLINE_DIRS[@]}"; do
     fi
 
     TOTAL_BY_RUN["$run_id"]=$(( ${TOTAL_BY_RUN[$run_id]:-0} + 1 ))
+    ALL_DIRS_BY_RUN["$run_id"]="${ALL_DIRS_BY_RUN[$run_id]:-} $run_dir"
     if [ "$is_synced" -eq 1 ]; then
         SKIPPED=$((SKIPPED + 1))
     elif [ "$needs_sync" -eq 1 ]; then
@@ -141,6 +143,141 @@ fi
 # Sync each run's pending directories in chronological order
 SYNCED=0
 FAILED=0
+
+# repair_summary RUN_ID DIR [DIR ...]
+# After syncing multiple segments, the wandb run summary may be stale
+# because later segments can overwrite summary values from earlier
+# (higher-epoch) segments, and `wandb sync --append` does not update
+# the summary. This function reads ALL local binary logs for a run,
+# finds the maximum-epoch epochwise record, and updates the wandb
+# server summary if it's behind.
+repair_summary() {
+    local run_id="$1"
+    shift
+    local dirs=("$@")
+
+    python3 - "$run_id" "${dirs[@]}" << 'PYEOF'
+import sys, os, glob, json
+
+run_id = sys.argv[1]
+offline_dirs = sys.argv[2:]
+
+from wandb.sdk.internal import datastore
+from wandb.proto import wandb_internal_pb2
+
+
+def get_nested_key(item):
+    if item.nested_key:
+        return "/".join(item.nested_key)
+    return item.key
+
+
+# Extract entity/project from the first segment's run record
+entity, project = "", ""
+for odir in offline_dirs:
+    for wf in sorted(glob.glob(os.path.join(odir, "*.wandb"))):
+        if wf.endswith(".synced"):
+            continue
+        ds = datastore.DataStore()
+        try:
+            ds.open_for_scan(wf)
+        except Exception:
+            continue
+        while True:
+            data = ds.scan_data()
+            if data is None:
+                break
+            pb = wandb_internal_pb2.Record()
+            pb.ParseFromString(data)
+            if pb.WhichOneof("record_type") == "run":
+                entity = pb.run.entity
+                project = pb.run.project
+                break
+        if project:
+            break
+    if project:
+        break
+
+if not project:
+    print(f"  Summary repair: could not find project for {run_id}")
+    sys.exit(0)
+
+# Find max-epoch epochwise record across all segments
+max_epoch = None
+max_epoch_items = {}
+
+for odir in offline_dirs:
+    for wf in sorted(glob.glob(os.path.join(odir, "*.wandb"))):
+        if wf.endswith(".synced"):
+            continue
+        ds = datastore.DataStore()
+        try:
+            ds.open_for_scan(wf)
+        except Exception:
+            continue
+        while True:
+            try:
+                data = ds.scan_data()
+            except Exception:
+                break
+            if data is None:
+                break
+            pb = wandb_internal_pb2.Record()
+            try:
+                pb.ParseFromString(data)
+            except Exception:
+                continue
+            if pb.WhichOneof("record_type") == "history":
+                items = {}
+                for item in pb.history.item:
+                    items[get_nested_key(item)] = item.value_json
+                # Find epochwise epoch key (e.g. Probe/epochwise/epoch)
+                ep_key = None
+                for k in items:
+                    if "/epochwise/" in k and k.endswith("/epoch"):
+                        ep_key = k
+                        break
+                if ep_key is not None:
+                    ep_val = json.loads(items[ep_key])
+                    if max_epoch is None or ep_val > max_epoch:
+                        max_epoch = ep_val
+                        epochwise_prefix = ep_key.rsplit("/epoch", 1)[0]
+                        max_epoch_items = {
+                            k: json.loads(v) for k, v in items.items()
+                            if k.startswith(epochwise_prefix + "/")
+                        }
+
+if max_epoch is None:
+    sys.exit(0)
+
+# Check if summary needs updating
+import wandb
+
+api = wandb.Api()
+run_path = f"{project}/{run_id}" if not entity else f"{entity}/{project}/{run_id}"
+try:
+    run = api.run(run_path)
+except wandb.errors.CommError:
+    print(f"  Summary repair: run {run_path} not found on server")
+    sys.exit(0)
+
+# Find the epoch key in summary
+server_epoch = None
+for k in max_epoch_items:
+    if k.endswith("/epoch"):
+        server_epoch = run.summary.get(k)
+        break
+
+if server_epoch is not None and server_epoch >= max_epoch:
+    sys.exit(0)
+
+# Update
+for k, v in max_epoch_items.items():
+    run.summary[k] = v
+run.summary.update()
+print(f"  Summary repaired: epoch {server_epoch} -> {max_epoch} ({len(max_epoch_items)} keys)")
+PYEOF
+}
 
 # has_exit_record DIR
 # Returns 0 (true) if the segment's .wandb log contains an exit record,
@@ -238,6 +375,17 @@ for run_id in "${RUN_IDS[@]}"; do
             FAILED=$((FAILED + 1))
         fi
     done
+
+    # For multi-segment runs, the wandb summary may be stale because
+    # later segments can overwrite earlier (correct) values, or
+    # --append doesn't update the summary at all. Read all local
+    # binary logs and repair the summary if it's behind.
+    if [ "$total" -gt 1 ]; then
+        IFS=$'\n' read -r -d '' -a all_dirs_sorted < <(
+            echo "${ALL_DIRS_BY_RUN[$run_id]}" | tr ' ' '\n' | sed '/^$/d' | sort && printf '\0'
+        )
+        repair_summary "$run_id" "${all_dirs_sorted[@]}" || true
+    fi
 done
 
 echo "Done. Synced: $SYNCED, Skipped: $SKIPPED, Failed: $FAILED"
