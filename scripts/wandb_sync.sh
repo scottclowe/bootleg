@@ -12,9 +12,9 @@
 #
 # Options (via environment variables):
 #   WANDB_SYNC_RETRY=1  - Retry previously failed syncs (skipped by default)
-#   WANDB_SYNC_RESYNC=1 - Re-sync all segments from scratch, ignoring .synced
-#                          markers. Use to repair runs that were previously
-#                          synced incorrectly (e.g. without --append).
+#   WANDB_SYNC_RESYNC=1 - Re-sync all segments, ignoring .synced markers.
+#                          Use to repair runs that were previously synced
+#                          incorrectly (e.g. without --append).
 #
 # Handles resumed runs correctly: when a SLURM job is preempted and resumed,
 # wandb creates multiple offline-run-* directories sharing the same run ID.
@@ -142,6 +142,15 @@ fi
 SYNCED=0
 FAILED=0
 
+# has_exit_record DIR
+# Returns 0 (true) if the segment's .wandb log contains an exit record,
+# indicating the run finished cleanly in this segment. Uses wandb's
+# --view mode to scan the binary protobuf log.
+has_exit_record() {
+    local dir="$1"
+    wandb sync --view --no-mark-synced "$dir" 2>/dev/null | grep -q "^Record: exit"
+}
+
 # sync_one_dir DIR [--append]
 # Syncs a single offline run directory and handles error detection.
 # When called with --append, uses resume="allow" internally, which creates
@@ -170,6 +179,17 @@ sync_one_dir() {
         echo "wandb sync failed: exception during sync" > "$dir/.sync-failed"
         SYNC_RESULT="fail"
     fi
+
+    # wandb only creates .synced markers for segments that contain an exit
+    # record (i.e. clean finishes). Segments from preempted SLURM jobs are
+    # killed before wandb can write the exit record, so they never get
+    # marked — causing the script to re-sync them on every invocation.
+    # Create the marker ourselves after a successful sync.
+    if [ "$SYNC_RESULT" = "ok" ] && ! ls "$dir"/*.wandb.synced 1>/dev/null 2>&1; then
+        for wandb_file in "$dir"/*.wandb; do
+            touch "${wandb_file}.synced"
+        done
+    fi
 }
 
 for run_id in "${RUN_IDS[@]}"; do
@@ -179,26 +199,39 @@ for run_id in "${RUN_IDS[@]}"; do
     )
 
     # Determine whether it's safe to do a clean (non-append) first sync.
-    # If all segments for this run are pending (none previously synced),
-    # we have the complete run locally and can safely overwrite whatever
-    # may be on the server. If some segments were already synced and
-    # skipped, the server has data we must preserve, so use --append
-    # for everything.
-    # In resync mode, all segments are forced to pending, so the first
-    # always gets a clean sync.
+    # A clean sync is only safe when we're confident we have the complete
+    # run locally and there's no server-side data to preserve. We check:
+    #   1. All segments for this run ID are pending (none previously synced)
+    #   2. The last segment contains an exit record (the run finished here)
+    # If either condition fails, the server may have data we don't have
+    # locally (e.g. run was migrated from an online to offline cluster,
+    # or earlier segments were synced in a previous invocation), so we
+    # must use --append to preserve it.
     total=${TOTAL_BY_RUN[$run_id]:-0}
     pending=${PENDING_CT[$run_id]:-0}
-    have_all_segments=$(( total == pending ))
+    all_segments_pending=$(( total == pending ))
+
+    run_complete_locally=0
+    if [ "$all_segments_pending" -eq 1 ]; then
+        last_dir="${sorted_dirs[-1]}"
+        if has_exit_record "$last_dir"; then
+            run_complete_locally=1
+            echo "Run $run_id: complete locally ($total segment(s) with exit record) — clean sync"
+        else
+            echo "Run $run_id: last segment has no exit record — using append mode"
+        fi
+    else
+        echo "Run $run_id: $pending of $total segment(s) pending — using append mode"
+    fi
 
     first=1
     for dir in "${sorted_dirs[@]}"; do
-        if [ "$first" -eq 1 ] && [ "$have_all_segments" -eq 1 ]; then
+        if [ "$first" -eq 1 ] && [ "$run_complete_locally" -eq 1 ]; then
             sync_one_dir "$dir"
-            first=0
         else
             sync_one_dir "$dir" "--append"
-            first=0
         fi
+        first=0
         if [ "$SYNC_RESULT" = "ok" ]; then
             SYNCED=$((SYNCED + 1))
         else
