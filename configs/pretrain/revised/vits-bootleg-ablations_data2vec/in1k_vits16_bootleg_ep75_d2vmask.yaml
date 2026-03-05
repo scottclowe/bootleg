@@ -19,21 +19,12 @@ logging:
   use_wandb: true
   checkpoint_freq: 50
 mask:
-  allow_overlap: false
-  aspect_ratio: [0.667, 1.5]
-  enc_mask_scale: [0.85, 1.0]
-  min_keep: 10
-  num_enc_masks: 1
-  num_pred_masks: 4
+  strategy: inverseblock
+  block_size: 3
+  mask_ratio: 0.8
+  mask_prob_adjust: 0.07
   patch_size: 16
-  pred_mask_scale: [0.16, 0.183]
-  fix_size_bug: true
-  fix_place_bug: true
-  log_uniform_aspect_ratio: true
-  decorrelate_rng: true
-  conditional_hw: true
-  alternating_orientation: true
-  truncation_method: side-random-flip
+  num_masks: 16
 meta:
   seed: 2000
   seeding_decorrelated: true
