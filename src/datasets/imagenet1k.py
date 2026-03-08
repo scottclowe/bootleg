@@ -8,12 +8,35 @@
 import os
 import subprocess
 import time
+import urllib.request
 from logging import getLogger
 
 import numpy as np
 import torchvision
 
 logger = getLogger()
+
+SIMCLR_SUBSET_URLS = {
+    "1percent.txt": "https://raw.githubusercontent.com/google-research/simclr/master/imagenet_subsets/1percent.txt",
+    "10percent.txt": "https://raw.githubusercontent.com/google-research/simclr/master/imagenet_subsets/10percent.txt",
+}
+
+
+def resolve_subset_file(subset_file):
+    """Resolve subset_file path, auto-downloading canonical SimCLR files if needed."""
+    if subset_file is None:
+        return None
+    subset_file = os.path.expanduser(subset_file)
+    if os.path.exists(subset_file):
+        return subset_file
+    basename = os.path.basename(subset_file)
+    if basename in SIMCLR_SUBSET_URLS:
+        url = SIMCLR_SUBSET_URLS[basename]
+        os.makedirs(os.path.dirname(subset_file) or ".", exist_ok=True)
+        logger.info(f"Downloading canonical subset file: {url} -> {subset_file}")
+        urllib.request.urlretrieve(url, subset_file)
+        return subset_file
+    raise FileNotFoundError(f"Subset file not found: {subset_file}")
 
 
 class ImageNet(torchvision.datasets.ImageFolder):

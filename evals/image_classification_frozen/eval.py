@@ -111,6 +111,7 @@ def main(
     use_multi_epochs_loader = args_data["use_multi_epochs_loader"] = args_data.get("use_multi_epochs_loader", False)
     random_rotation_90 = args_data["random_rotation_90"] = args_data.get("random_rotation_90", False)
     copy_data = args_data.get("copy_data", None)
+    subset_file = args_data.get("subset_file", None)
     dataloader_timeout = args_data.get("timeout", 300)
 
     # -- OPTIMIZATION
@@ -404,6 +405,7 @@ def main(
         num_workers=num_workers,
         persistent_workers=persistent_workers,
         training=True,
+        subset_file=subset_file,
         normalization=normalization,
         use_multi_epochs_loader=use_multi_epochs_loader,
         epoch=start_epoch,

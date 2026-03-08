@@ -15,7 +15,7 @@ import torchvision
 from timm.data.loader import MultiEpochsDataLoader
 
 from ..utils.samplers import MultiEpochsDataLoaderDDP
-from .imagenet1k import ImageNet, ImageNetSubset
+from .imagenet1k import ImageNet, ImageNetSubset, resolve_subset_file
 
 logger = getLogger()
 
@@ -66,6 +66,7 @@ def make_image_dataset(
         # Auto-detect: copy if node-local scratch is available
         copy_data = bool(os.environ.get("SLURM_TMPDIR"))
     root_path = os.path.expanduser(root_path)
+    subset_file = resolve_subset_file(subset_file)
     u_dataset_name = dataset_name.lower().replace("-", "")
 
     if u_dataset_name in {"in1k", "imagenet1k", "imagenet"}:

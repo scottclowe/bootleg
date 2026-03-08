@@ -106,6 +106,7 @@ def main(
     normalization = args_data["normalization"] = args_data.get("normalization", None)
     persistent_workers = args_data["persistent_workers"] = args_data.get("persistent_workers", True)
     use_multi_epochs_loader = args_data["use_multi_epochs_loader"] = args_data.get("use_multi_epochs_loader", False)
+    subset_file = args_data.get("subset_file", None)
 
     # -- OPTIMIZATION
     args_opt = args_eval["optimization"]
@@ -382,6 +383,7 @@ def main(
         num_workers=num_workers,
         persistent_workers=persistent_workers,
         training=True,
+        subset_file=subset_file,
         normalization=normalization,
         use_multi_epochs_loader=use_multi_epochs_loader,
         epoch=start_epoch,
