@@ -372,7 +372,7 @@ def make_image_dataloader(
         drop_last=drop_last,
         pin_memory=pin_mem,
         num_workers=num_workers,
-        persistent_workers=persistent_workers,
+        persistent_workers=persistent_workers and num_workers > 0,
         worker_init_fn=worker_seed_fn,
         timeout=timeout if num_workers > 0 else 0,
         **loader_kwargs,
