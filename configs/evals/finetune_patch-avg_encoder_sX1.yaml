@@ -31,7 +31,7 @@ classifiers:
     ipe_scale: 1.0
     layernorm_after_average: true
     lr_final: 0.0
-    lr_ref: 0.001
+    lr_ref: 2.5e-4
     lr_start: 0.0
     warmup: 5.0
     wd_final: 0.05
