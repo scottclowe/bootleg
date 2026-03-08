@@ -45,6 +45,7 @@ from src.utils.schedulers import CosineWDSchedule, WarmupCosineSchedule
 from .._common.utils import resample_abs_pos_embed
 from . import segmentation
 from .ade20k import ADE20K_CLASSES, DEFAULT_NORMALIZATION, IGNORE_CLASS_INDEX, get_ADE
+from .cityscapes import get_cityscapes
 
 logging.basicConfig()
 logger = logging.getLogger()
@@ -95,11 +96,13 @@ def main(
     args_data = args_eval["data"]
     num_workers = args_data["num_workers"]
     dataset_name = args_data["dataset_name"] = args_data.get("dataset_name", "ADE20k")
-    if dataset_name.lower() != "ade20k":
+    if dataset_name.lower() not in ("ade20k", "cityscapes"):
         raise ValueError(
-            f"Only ADE20k dataset is supported for instance segmentation finetuning, but {dataset_name} was requested."
+            f"Only ADE20k and Cityscapes datasets are supported for semantic segmentation, "
+            f"but {dataset_name} was requested."
         )
-    num_classes = args_data["num_classes"] = args_data.get("num_classes", 150)
+    default_num_classes = 150 if dataset_name.lower() == "ade20k" else 19
+    num_classes = args_data["num_classes"] = args_data.get("num_classes", default_num_classes)
     resolution = args_data["resolution"] = args_data.get("resolution", args_data.get("crop_size", 512))
     persistent_workers = args_data["persistent_workers"] = args_data.get("persistent_workers", True)
     use_multi_epochs_loader = args_data["use_multi_epochs_loader"] = args_data.get("use_multi_epochs_loader", False)
@@ -390,7 +393,8 @@ def main(
     torch.manual_seed(global_seed + rank + start_epoch * world_size)
 
     # -- init data-loaders/samplers
-    train_loader = get_ADE(
+    get_dataset_fn = get_cityscapes if dataset_name.lower() == "cityscapes" else get_ADE
+    train_loader = get_dataset_fn(
         is_train=True,
         img_size=resolution,
         augmentation_args=augmentation_args,
@@ -404,7 +408,7 @@ def main(
         seed=global_seed,
         copy_data=copy_data,
     )
-    val_loader = get_ADE(
+    val_loader = get_dataset_fn(
         is_train=False,
         img_size=resolution,
         augmentation_args=augmentation_args,
