@@ -571,7 +571,7 @@ def main(
         np.random.seed(global_seed + rank + epoch * world_size)
         torch.manual_seed(global_seed + rank + epoch * world_size)
 
-        train_acc, total_batches = run_one_epoch(
+        train_acc, total_batches, _ = run_one_epoch(
             device=device,
             training=True,
             encoder=encoder_ddp,
@@ -592,7 +592,7 @@ def main(
             classifiers_kwargs=classifiers_kwargs,
         )
 
-        val_acc, _ = run_one_epoch(
+        val_acc, _, _ = run_one_epoch(
             device=device,
             training=False,
             encoder=encoder_ddp,

@@ -28,9 +28,16 @@ parser.add_argument(
     type=str,
     help="load a third-party checkpoint (e.g., 'dinov2', 'mae', 'capi', 'data2vec', or 'True' to auto-infer from name)",
 )
+parser.add_argument(
+    "--vtab-dataset",
+    type=str,
+    help="VTAB task name (e.g., 'cifar100', 'dtd', 'clevr_count'). Overrides data.dataset_name to vtab/{name}.",
+)
 
 
-def process_main(rank, fname, world_size, devices, pretrained_checkpoint=None, third_party_checkpoint=None):
+def process_main(
+    rank, fname, world_size, devices, pretrained_checkpoint=None, third_party_checkpoint=None, vtab_dataset=None
+):
     import os
 
     os.environ["CUDA_VISIBLE_DEVICES"] = str(devices[rank].split(":")[-1])
@@ -67,6 +74,7 @@ def process_main(rank, fname, world_size, devices, pretrained_checkpoint=None, t
         args_eval=params,
         pretrained_checkpoint=pretrained_checkpoint,
         third_party_checkpoint=third_party_checkpoint,
+        vtab_dataset=vtab_dataset,
     )
 
 
@@ -84,5 +92,6 @@ if __name__ == "__main__":
                 args.devices,
                 args.pretrained_checkpoint,
                 args.third_party_checkpoint,
+                args.vtab_dataset,
             ),
         ).start()

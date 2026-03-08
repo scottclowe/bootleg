@@ -201,10 +201,17 @@ def main(
     # Resolve third_party_checkpoint (infer model type if True)
     third_party_checkpoint = resolve_third_party_checkpoint(third_party_checkpoint, pretrained_checkpoint)
 
-    return importlib.import_module(f"evals.{eval_name}.eval").main(
+    # Pop vtab_dataset from kwargs so it's passed explicitly (not all eval modules accept it)
+    vtab_dataset = kwargs.pop("vtab_dataset", None)
+
+    eval_kwargs = dict(
         args_eval=args_eval,
         resume_preempt=resume_preempt,
         third_party_checkpoint=third_party_checkpoint,
         pretrained_checkpoint=pretrained_checkpoint,
         **kwargs,
     )
+    if vtab_dataset is not None:
+        eval_kwargs["vtab_dataset"] = vtab_dataset
+
+    return importlib.import_module(f"evals.{eval_name}.eval").main(**eval_kwargs)

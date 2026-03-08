@@ -62,6 +62,7 @@ def main(
     timeout=None,
     pretrained_checkpoint=None,
     third_party_checkpoint=None,
+    vtab_dataset=None,
 ):
 
     if third_party_checkpoint is not None:
@@ -98,8 +99,31 @@ def main(
     args_data = args_eval["data"]
     num_workers = args_data["num_workers"]
     dataset_name = args_data["dataset_name"]
-    num_classes = args_data["num_classes"]
-    root_path = args_data["root_path"]
+
+    # -- Handle VTAB dataset override from CLI
+    if vtab_dataset is not None:
+        dataset_name = f"vtab/{vtab_dataset}"
+        args_data["dataset_name"] = dataset_name
+    is_vtab = dataset_name.startswith("vtab/")
+    vtab_task_name = dataset_name.split("/", 1)[1] if is_vtab else None
+
+    if is_vtab:
+        from evals._common.vtab import VTAB_TASKS
+
+        if vtab_task_name not in VTAB_TASKS:
+            raise ValueError(f"Unknown VTAB task: {vtab_task_name}. Available: {list(VTAB_TASKS.keys())}")
+        num_classes = VTAB_TASKS[vtab_task_name]["num_classes"]
+        args_data["num_classes"] = num_classes
+        # VTAB doesn't use root_path/image_folder
+        args_data.setdefault("root_path", "")
+        # Resolve hflip: YAML config overrides task default (None = use task default)
+        vtab_hflip_config = args_data.get("hflip", None)
+        vtab_hflip = vtab_hflip_config if vtab_hflip_config is not None else VTAB_TASKS[vtab_task_name]["hflip"]
+        args_data["hflip"] = vtab_hflip
+    else:
+        num_classes = args_data["num_classes"]
+
+    root_path = args_data.get("root_path", "")
     image_folder = args_data.get("image_folder", None)
     resolution = args_data["resolution"] = args_data.get("resolution", args_data.get("crop_size", 224))
     crop_scale = args_data["crop_scale"] = args_data.get("crop_scale", (0.08, 1.0))
@@ -352,6 +376,8 @@ def main(
     folder = os.path.join(pretrain_folder, "image_classification_frozen/")
     if eval_tag is not None:
         folder = os.path.join(folder, eval_tag)
+    if is_vtab:
+        folder = os.path.join(folder, vtab_task_name)
     if not os.path.exists(folder):
         os.makedirs(folder, exist_ok=True)
     log_file = os.path.join(folder, f"{write_tag}_r{rank}.csv")
@@ -390,46 +416,83 @@ def main(
     torch.manual_seed(global_seed + rank + start_epoch * world_size)
 
     # -- init data-loaders/samplers
-    train_loader = make_dataloader(
-        dataset_name=dataset_name,
-        root_path=root_path,
-        resolution=resolution,
-        crop_scale=crop_scale,
-        auto_augment=auto_augment,
-        interpolation=interpolation,
-        re_prob=re_prob,
-        image_folder=image_folder,
-        batch_size=batch_size,
-        world_size=world_size,
-        rank=rank,
-        num_workers=num_workers,
-        persistent_workers=persistent_workers,
-        training=True,
-        subset_file=subset_file,
-        normalization=normalization,
-        use_multi_epochs_loader=use_multi_epochs_loader,
-        epoch=start_epoch,
-        seed=global_seed,
-        random_rotation_90=random_rotation_90,
-        copy_data=copy_data,
-        timeout=dataloader_timeout,
-    )
-    val_loader = make_dataloader(
-        dataset_name=dataset_name,
-        root_path=root_path,
-        resolution=resolution,
-        image_folder=image_folder,
-        batch_size=batch_size,
-        world_size=world_size,
-        rank=rank,
-        num_workers=num_workers,
-        persistent_workers=persistent_workers,
-        training=False,
-        normalization=normalization,
-        use_multi_epochs_loader=use_multi_epochs_loader,
-        copy_data=copy_data,
-        timeout=dataloader_timeout,
-    )
+    vtab_test_dataset = None  # Only set for VTAB phase 2
+    if is_vtab:
+        from evals._common.vtab import load_vtab_task
+
+        vtab_train_ds, vtab_val_ds, vtab_test_ds, _ = load_vtab_task(
+            vtab_task_name,
+            transform=None,
+            seed=global_seed,
+        )
+        vtab_test_dataset = vtab_test_ds  # Save for phase 2
+
+        train_loader = _make_vtab_dataloader(
+            dataset=vtab_train_ds,
+            transform=_make_vtab_transform(resolution, normalization, training=True, hflip=vtab_hflip),
+            batch_size=batch_size,
+            world_size=world_size,
+            rank=rank,
+            num_workers=num_workers,
+            training=True,
+            seed=global_seed,
+            epoch=start_epoch,
+            persistent_workers=persistent_workers,
+            use_multi_epochs_loader=use_multi_epochs_loader,
+        )
+        val_loader = _make_vtab_dataloader(
+            dataset=vtab_val_ds,
+            transform=_make_vtab_transform(resolution, normalization, training=False),
+            batch_size=batch_size,
+            world_size=world_size,
+            rank=rank,
+            num_workers=num_workers,
+            training=False,
+            seed=global_seed,
+            persistent_workers=persistent_workers,
+            use_multi_epochs_loader=use_multi_epochs_loader,
+        )
+    else:
+        train_loader = make_dataloader(
+            dataset_name=dataset_name,
+            root_path=root_path,
+            resolution=resolution,
+            crop_scale=crop_scale,
+            auto_augment=auto_augment,
+            interpolation=interpolation,
+            re_prob=re_prob,
+            image_folder=image_folder,
+            batch_size=batch_size,
+            world_size=world_size,
+            rank=rank,
+            num_workers=num_workers,
+            persistent_workers=persistent_workers,
+            training=True,
+            subset_file=subset_file,
+            normalization=normalization,
+            use_multi_epochs_loader=use_multi_epochs_loader,
+            epoch=start_epoch,
+            seed=global_seed,
+            random_rotation_90=random_rotation_90,
+            copy_data=copy_data,
+            timeout=dataloader_timeout,
+        )
+        val_loader = make_dataloader(
+            dataset_name=dataset_name,
+            root_path=root_path,
+            resolution=resolution,
+            image_folder=image_folder,
+            batch_size=batch_size,
+            world_size=world_size,
+            rank=rank,
+            num_workers=num_workers,
+            persistent_workers=persistent_workers,
+            training=False,
+            normalization=normalization,
+            use_multi_epochs_loader=use_multi_epochs_loader,
+            copy_data=copy_data,
+            timeout=dataloader_timeout,
+        )
     ipe = len(train_loader)
     logger.info(f"Dataloader created... iterations per epoch: {ipe}")
 
@@ -494,12 +557,17 @@ def main(
     if use_wandb:
         import wandb
 
-        wandb_run_name = f"{eval_tag}__" + os.path.basename(pretrain_folder.strip("/"))
+        if is_vtab:
+            wandb_run_name = f"{eval_tag}_{vtab_task_name}__" + os.path.basename(pretrain_folder.strip("/"))
+        else:
+            wandb_run_name = f"{eval_tag}__" + os.path.basename(pretrain_folder.strip("/"))
         if wandb_run_id is None:
             wandb_run_id = os.environ.get("SLURM_JOB_ID", None)
             if wandb_run_id is not None and os.environ.get("SLURM_CLUSTER_NAME", "") != "":
                 wandb_run_id = os.environ["SLURM_CLUSTER_NAME"] + "." + wandb_run_id
         tags = ["eval", "image_classification_frozen", "probe", f"{len(classifiers)}probe", eval_tag]
+        if is_vtab:
+            tags.extend(["vtab", vtab_task_name])
         if classifier_type != "_inconsistent":
             tags.append(f"{classifier_type}_probe")
         if classifier_type_sh != "_inconsistent":
@@ -538,7 +606,7 @@ def main(
             wandb.init(**wandb_args)
         log_gpu_diagnostics()
 
-    def save_checkpoint(epoch):
+    def save_checkpoint(epoch, best_val_per_clf=None):
         all_classifier_dicts = [c.state_dict() for c in classifiers]
         all_opt_dicts = [o.state_dict() for o in optimizers]
 
@@ -552,10 +620,24 @@ def main(
             "config": args_eval,
             "run_id": wandb_run_id,
         }
+        if best_val_per_clf is not None:
+            save_dict["best_val_per_classifier"] = best_val_per_clf.tolist()
         if rank == 0:
             safe_torch_save(save_dict, latest_path)
 
     # TRAIN LOOP
+    best_val_per_classifier = np.full(len(classifiers), -1.0)
+    if load_model and "best_val_per_classifier" in checkpoint:
+        saved_bvpc = np.array(checkpoint["best_val_per_classifier"])
+        if len(saved_bvpc) == len(classifiers):
+            best_val_per_classifier = saved_bvpc
+            logger.info(f"Restored best_val_per_classifier from checkpoint (max={saved_bvpc.max():.2f}%)")
+        else:
+            logger.warning(
+                f"best_val_per_classifier length mismatch: checkpoint has {len(saved_bvpc)}, "
+                f"but there are {len(classifiers)} classifiers. Ignoring saved values."
+            )
+
     for epoch in range(start_epoch, num_epochs):
         # Initialize epoch timer
         t_start_epoch = time.time()
@@ -570,7 +652,7 @@ def main(
         np.random.seed(global_seed + rank + epoch * world_size)
         torch.manual_seed(global_seed + rank + epoch * world_size)
 
-        train_acc, total_batches = run_one_epoch(
+        train_acc, total_batches, _ = run_one_epoch(
             device=device,
             training=True,
             encoder=encoder,
@@ -590,7 +672,7 @@ def main(
             classifiers_kwargs=classifiers_kwargs,
         )
 
-        val_acc, _ = run_one_epoch(
+        val_acc, _, val_per_classifier = run_one_epoch(
             device=device,
             training=False,
             encoder=encoder,
@@ -609,10 +691,12 @@ def main(
             classifiers_kwargs=classifiers_kwargs,
         )
 
+        best_val_per_classifier = np.maximum(best_val_per_classifier, val_per_classifier)
+
         logger.info("[%5d] train: %.3f%% test: %.3f%%" % (epoch + 1, train_acc, val_acc))
         if rank == 0:
             csv_logger.log(epoch + 1, train_acc, val_acc)
-        save_checkpoint(epoch + 1)
+        save_checkpoint(epoch + 1, best_val_per_classifier)
 
         if epoch + 1 < num_epochs and timeout is not None:
             logger.info("Checking whether there is enough time for another epoch...")
@@ -663,6 +747,50 @@ def main(
                     h.flush()
                 time.sleep(120)  # wait for the job to be requeued
 
+    # ------------------------------------------------------------------- #
+    # VTAB Phase 2: Retrain best hparams on train+val, evaluate on test
+    # ------------------------------------------------------------------- #
+    if is_vtab and vtab_test_dataset is not None:
+        phase2_latest_path = os.path.join(folder, "probe2-latest.pth.tar")
+        phase2_checkpoint = None
+        if resume_checkpoint and os.path.exists(phase2_latest_path):
+            phase2_checkpoint = torch.load(phase2_latest_path, map_location=torch.device("cpu"))
+            logger.info(f"Found phase 2 checkpoint at {phase2_latest_path} (epoch {phase2_checkpoint['epoch']})")
+        preempted = _run_vtab_phase2(
+            encoder=encoder,
+            classifiers_kwargs=classifiers_kwargs,
+            best_val_per_classifier=best_val_per_classifier,
+            vtab_train_ds=vtab_train_ds,
+            vtab_val_ds=vtab_val_ds,
+            vtab_test_ds=vtab_test_dataset,
+            cls_tokens=cls_tokens,
+            reg_tokens=reg_tokens,
+            num_classes=num_classes,
+            resolution=resolution,
+            normalization=normalization,
+            device=device,
+            amp_dtype=amp_dtype,
+            batch_size=batch_size,
+            num_workers=num_workers,
+            num_epochs=num_epochs,
+            use_grad_scaler=use_grad_scaler,
+            world_size=world_size,
+            rank=rank,
+            global_seed=global_seed,
+            use_wandb=use_wandb,
+            total_batches=total_batches,
+            persistent_workers=persistent_workers,
+            use_multi_epochs_loader=use_multi_epochs_loader,
+            hflip=vtab_hflip,
+            criterion=criterion,
+            mixup_fn=mixup_fn,
+            timeout=timeout,
+            folder=folder,
+            phase2_checkpoint=phase2_checkpoint,
+        )
+        if preempted:
+            return
+
     # Everything done; finish up
     if use_wandb:
         wandb.finish(exit_code=0)
@@ -688,6 +816,7 @@ def run_one_epoch(
     total_batches=None,
     wandb_prefix="Probe",
     classifiers_kwargs=None,
+    partition_override=None,
 ):
     if use_wandb:
         if epoch is None:
@@ -714,7 +843,7 @@ def run_one_epoch(
 
     world_size = torch.distributed.get_world_size() if torch.distributed.is_initialized() else 1
     log_freq = 20
-    partition = "train" if training else "val"
+    partition = partition_override if partition_override is not None else ("train" if training else "val")
     top1_meters = [AverageMeter() for _ in classifiers]
     loss_meters = [AverageMeter() for _ in classifiers]
     # For validation, track total correct predictions to handle DDP padding correctly
@@ -951,7 +1080,7 @@ def run_one_epoch(
         wandb.log(log_dict, step=total_batches)
 
     _agg_top1 = np.array([t1m.avg for t1m in top1_meters])
-    return _agg_top1.max(), total_batches
+    return _agg_top1.max(), total_batches, _agg_top1
 
 
 def make_dataloader(
@@ -1040,6 +1169,371 @@ def make_dataloader(
         timeout=timeout,
     )
     return data_loader
+
+
+# ----------------------------------------------------------------------- #
+# VTAB helpers
+# ----------------------------------------------------------------------- #
+
+
+class _TransformWrapper(torch.utils.data.Dataset):
+    """Wraps a dataset to apply a transform to the first element (image)."""
+
+    def __init__(self, dataset, transform):
+        self.dataset = dataset
+        self.transform = transform
+
+    def __len__(self):
+        return len(self.dataset)
+
+    def __getitem__(self, index):
+        image, label = self.dataset[index]
+        if self.transform is not None:
+            image = self.transform(image)
+        return image, label
+
+
+def _make_vtab_transform(resolution, normalization, training=False, hflip=True):
+    """Create a simple transform for VTAB tasks (no auto-augment)."""
+    if normalization is None:
+        normalization = DEFAULT_NORMALIZATION
+    if training:
+        t = [
+            transforms.Resize(size=int(np.round(resolution * 256 / 224))),
+            transforms.RandomCrop(size=resolution),
+        ]
+        if hflip:
+            t.append(transforms.RandomHorizontalFlip())
+        t.extend(
+            [
+                transforms.ToTensor(),
+                transforms.Normalize(normalization[0], normalization[1]),
+            ]
+        )
+        return transforms.Compose(t)
+    else:
+        return transforms.Compose(
+            [
+                transforms.Resize(size=int(np.round(resolution * 256 / 224))),
+                transforms.CenterCrop(size=resolution),
+                transforms.ToTensor(),
+                transforms.Normalize(normalization[0], normalization[1]),
+            ]
+        )
+
+
+def _make_vtab_dataloader(
+    dataset,
+    transform,
+    batch_size,
+    world_size,
+    rank,
+    num_workers,
+    training,
+    seed=0,
+    epoch=None,
+    persistent_workers=True,
+    use_multi_epochs_loader=False,
+):
+    """Create a DataLoader for a VTAB dataset with the given transform."""
+    from src.datasets.image_dataset import worker_seed_fn
+
+    wrapped = _TransformWrapper(dataset, transform)
+    sampler = torch.utils.data.distributed.DistributedSampler(
+        wrapped,
+        num_replicas=world_size,
+        rank=rank,
+        shuffle=training,
+        seed=seed,
+        drop_last=training,
+    )
+    if epoch is not None:
+        sampler.set_epoch(epoch)
+
+    loader_kwargs = {}
+    if not use_multi_epochs_loader:
+        loader_class = torch.utils.data.DataLoader
+    elif use_multi_epochs_loader == "ddp":
+        from src.utils.samplers import MultiEpochsDataLoaderDDP
+
+        loader_class = MultiEpochsDataLoaderDDP
+        loader_kwargs.update(
+            seed=seed,
+            epoch=epoch if epoch is not None else 0,
+        )
+    else:
+        from timm.data.loader import MultiEpochsDataLoader
+
+        loader_class = MultiEpochsDataLoader
+
+    return loader_class(
+        wrapped,
+        sampler=sampler,
+        batch_size=batch_size,
+        drop_last=training,
+        pin_memory=True,
+        num_workers=num_workers,
+        persistent_workers=persistent_workers and num_workers > 0,
+        worker_init_fn=worker_seed_fn,
+        **loader_kwargs,
+    )
+
+
+def _run_vtab_phase2(
+    encoder,
+    classifiers_kwargs,
+    best_val_per_classifier,
+    vtab_train_ds,
+    vtab_val_ds,
+    vtab_test_ds,
+    cls_tokens,
+    reg_tokens,
+    num_classes,
+    resolution,
+    normalization,
+    device,
+    amp_dtype,
+    batch_size,
+    num_workers,
+    num_epochs,
+    use_grad_scaler,
+    world_size,
+    rank,
+    global_seed,
+    use_wandb,
+    total_batches,
+    persistent_workers=True,
+    use_multi_epochs_loader=False,
+    hflip=True,
+    criterion=None,
+    mixup_fn=None,
+    timeout=None,
+    folder=None,
+    phase2_checkpoint=None,
+):
+    """VTAB Phase 2: retrain best hparams per classifier type on train+val, evaluate on test.
+
+    Returns True if preempted, False otherwise.
+    """
+    from evals.scaffold import check_time_and_requeue
+
+    logger.info("=" * 70)
+    logger.info("VTAB Phase 2: Retraining best hparams on train+val, evaluating on test")
+    logger.info("=" * 70)
+
+    # Determine best classifier per type from phase 1 val accuracies
+    best_per_type = {}  # classifier_type -> (val_acc, ckwargs_index)
+    for i, ckwargs in enumerate(classifiers_kwargs):
+        clf_type = ckwargs["classifier_type"]
+        val_acc = best_val_per_classifier[i]
+        if clf_type not in best_per_type or val_acc > best_per_type[clf_type][0]:
+            best_per_type[clf_type] = (val_acc, i)
+
+    phase2_kwargs = []
+    for clf_type, (val_acc, idx) in best_per_type.items():
+        ckwargs = dict(classifiers_kwargs[idx])  # Copy to avoid mutating the original
+        logger.info(f"  Best {clf_type}: {ckwargs['classifier_code']} (val={val_acc:.2f}%)")
+        phase2_kwargs.append(ckwargs)
+
+    if not phase2_kwargs:
+        logger.warning("No classifiers to retrain in phase 2")
+        return False
+
+    # Create fresh classifiers with best hparams
+    phase2_classifiers = []
+    phase2_kwargs_use = []
+    for ckwargs in phase2_kwargs:
+        classifier, classifier_codes = make_classifier_head(
+            classifier_type=ckwargs["classifier_type"],
+            ckwargs=dict(ckwargs),
+            encoder=encoder,
+            num_cls_tokens=cls_tokens,
+            num_reg_tokens=reg_tokens,
+            num_classes=num_classes,
+        )
+        if classifier is None:
+            continue
+        classifier = classifier.to(device)
+        phase2_classifiers.append(classifier)
+        phase2_kwargs_use.append(ckwargs)
+
+    # Simplify classifier_code to just the type name for cleaner wandb keys,
+    # and record the winning phase 1 code for traceability
+    for ckwargs in phase2_kwargs_use:
+        ckwargs["phase1_best_code"] = ckwargs["classifier_code"]
+        ckwargs["classifier_code"] = ckwargs["classifier_type"]
+
+    # Create train+val combined dataloader
+    trainval_ds = torch.utils.data.ConcatDataset([vtab_train_ds, vtab_val_ds])
+    train_transform = _make_vtab_transform(resolution, normalization, training=True, hflip=hflip)
+    test_transform = _make_vtab_transform(resolution, normalization, training=False)
+
+    trainval_loader = _make_vtab_dataloader(
+        dataset=trainval_ds,
+        transform=train_transform,
+        batch_size=batch_size,
+        world_size=world_size,
+        rank=rank,
+        num_workers=num_workers,
+        training=True,
+        seed=global_seed,
+        persistent_workers=persistent_workers,
+        use_multi_epochs_loader=use_multi_epochs_loader,
+    )
+    test_loader = _make_vtab_dataloader(
+        dataset=vtab_test_ds,
+        transform=test_transform,
+        batch_size=batch_size,
+        world_size=world_size,
+        rank=rank,
+        num_workers=num_workers,
+        training=False,
+        seed=global_seed,
+        persistent_workers=persistent_workers,
+        use_multi_epochs_loader=use_multi_epochs_loader,
+    )
+
+    ipe2 = len(trainval_loader)
+    logger.info(f"Phase 2 dataloaders: train+val={len(trainval_ds)} samples, test={len(vtab_test_ds)} samples")
+    logger.info(f"Phase 2 iterations per epoch: {ipe2}")
+
+    # Init optimizers and schedulers for phase 2
+    phase2_optimizers, phase2_scalers, phase2_schedulers, phase2_wd_schedulers = init_opt(
+        classifiers=phase2_classifiers,
+        opt_kwargs=phase2_kwargs_use,
+        iterations_per_epoch=ipe2,
+        num_epochs=num_epochs,
+        use_grad_scaler=use_grad_scaler,
+    )
+
+    if criterion is None:
+        criterion = torch.nn.CrossEntropyLoss()
+
+    # Checkpoint path for phase 2
+    phase2_latest_path = os.path.join(folder, "probe2-latest.pth.tar") if folder else None
+
+    # Resume from phase 2 checkpoint if available
+    start_epoch = 0
+    if phase2_checkpoint is not None:
+        start_epoch = phase2_checkpoint["epoch"]
+        for i, c in enumerate(phase2_classifiers):
+            sd = {k.replace("module.", ""): v for k, v in phase2_checkpoint["classifiers"][i].items()}
+            c.load_state_dict(sd)
+        for i, o in enumerate(phase2_optimizers):
+            o.load_state_dict(phase2_checkpoint["opt"][i])
+        if phase2_scalers is not None and phase2_checkpoint.get("scaler") is not None:
+            for i, s in enumerate(phase2_scalers):
+                s.load_state_dict(phase2_checkpoint["scaler"][i])
+        # Advance schedulers to the correct step
+        for _ in range(start_epoch * ipe2):
+            [s.step() for s in phase2_schedulers]
+            [wds.step() for wds in phase2_wd_schedulers]
+        if "total_batches" in phase2_checkpoint:
+            total_batches = phase2_checkpoint["total_batches"]
+        logger.info(f"Resumed phase 2 from epoch {start_epoch}")
+
+    # DDP wrappers
+    phase2_ddp = [DistributedDataParallel(c, static_graph=True, bucket_cap_mb=100) for c in phase2_classifiers]
+
+    # Phase 2 training loop
+    for epoch in range(start_epoch, num_epochs):
+        t_start_epoch = time.time()
+
+        if hasattr(trainval_loader.sampler, "set_epoch"):
+            trainval_loader.sampler.set_epoch(epoch)
+        random.seed(global_seed + rank + epoch * world_size)
+        np.random.seed(global_seed + rank + epoch * world_size)
+        torch.manual_seed(global_seed + rank + epoch * world_size)
+
+        train_acc, total_batches, _ = run_one_epoch(
+            device=device,
+            training=True,
+            encoder=encoder,
+            classifiers=phase2_ddp,
+            scalers=phase2_scalers,
+            optimizers=phase2_optimizers,
+            schedulers=phase2_schedulers,
+            wd_schedulers=phase2_wd_schedulers,
+            data_loader=trainval_loader,
+            amp_dtype=amp_dtype,
+            finetuning=False,
+            criterion=criterion,
+            mixup_fn=mixup_fn,
+            epoch=epoch,
+            num_epochs=num_epochs,
+            use_wandb=use_wandb,
+            classifiers_kwargs=phase2_kwargs_use,
+            wandb_prefix="Probe",
+            partition_override="train+val",
+        )
+
+        test_acc, _, _ = run_one_epoch(
+            device=device,
+            training=False,
+            encoder=encoder,
+            classifiers=phase2_ddp,
+            scalers=phase2_scalers,
+            optimizers=phase2_optimizers,
+            schedulers=phase2_schedulers,
+            wd_schedulers=phase2_wd_schedulers,
+            data_loader=test_loader,
+            amp_dtype=amp_dtype,
+            finetuning=False,
+            epoch=epoch,
+            num_epochs=num_epochs,
+            use_wandb=use_wandb,
+            total_batches=total_batches,
+            classifiers_kwargs=phase2_kwargs_use,
+            wandb_prefix="Probe",
+            partition_override="test",
+        )
+
+        logger.info(f"[Phase2 {epoch + 1:3d}] train+val: {train_acc:.3f}% test: {test_acc:.3f}%")
+
+        # Save phase 2 checkpoint
+        if rank == 0 and phase2_latest_path is not None:
+            save_dict = {
+                "classifiers": [c.state_dict() for c in phase2_classifiers],
+                "opt": [o.state_dict() for o in phase2_optimizers],
+                "scaler": None if phase2_scalers is None else [s.state_dict() for s in phase2_scalers],
+                "epoch": epoch + 1,
+                "total_batches": total_batches,
+                "phase2_kwargs": phase2_kwargs_use,
+            }
+            safe_torch_save(save_dict, phase2_latest_path)
+
+        # Check wall-time for preemption
+        if epoch + 1 < num_epochs:
+            time_epoch = time.time() - t_start_epoch
+            preempted = check_time_and_requeue(
+                timeout=timeout,
+                time_step=time_epoch,
+                use_wandb=use_wandb,
+                rank=rank,
+                logger=logger,
+                steps_remaining=num_epochs - (epoch + 1),
+            )
+            if preempted:
+                return True
+
+    # Log phase 1 winning hparams to wandb summary for traceability
+    if use_wandb:
+        import wandb
+
+        for ckwargs in phase2_kwargs_use:
+            clf_type = ckwargs["classifier_type"]
+            wandb.run.summary[f"Probe/phase2/best_{clf_type}/phase1_best_code"] = ckwargs["phase1_best_code"]
+
+    # Clean up phase 2 checkpoint on successful completion
+    if rank == 0 and phase2_latest_path is not None and os.path.exists(phase2_latest_path):
+        os.remove(phase2_latest_path)
+        logger.info(f"Removed phase 2 checkpoint: {phase2_latest_path}")
+
+    # Cleanup
+    del phase2_classifiers, phase2_ddp, phase2_optimizers, phase2_schedulers, phase2_wd_schedulers, phase2_scalers
+    torch.cuda.empty_cache()
+
+    return False
 
 
 def init_opt(classifiers, iterations_per_epoch, opt_kwargs, num_epochs, use_grad_scaler=False):

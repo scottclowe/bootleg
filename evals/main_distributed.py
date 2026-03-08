@@ -43,6 +43,11 @@ parser.add_argument(
 )
 parser.add_argument("--pretrained-checkpoint", type=str, help="path to pretrained checkpoint")
 parser.add_argument("--third-party-checkpoint", type=str, help="load a third-party checkpoint")
+parser.add_argument(
+    "--vtab-dataset",
+    type=str,
+    help="VTAB task name (e.g., 'cifar100', 'dtd', 'clevr_count'). Overrides data.dataset_name to vtab/{name}.",
+)
 parser.add_argument("--partition", type=str, help="cluster partition to submit jobs on")
 parser.add_argument("--time", type=int, default=4300, help="time in minutes to run job")
 parser.add_argument("--nodes", type=int, default=1, help="num. nodes to request for job")
@@ -79,6 +84,7 @@ class Trainer:
         timeout=None,
         pretrained_checkpoint=None,
         third_party_checkpoint=None,
+        vtab_dataset=None,
         replace=None,
     ):
         self.eval_name = args_eval["eval_name"]
@@ -88,6 +94,7 @@ class Trainer:
         self.timeout = timeout
         self.pretrained_checkpoint = pretrained_checkpoint
         self.third_party_checkpoint = third_party_checkpoint
+        self.vtab_dataset = vtab_dataset
         self.replace = replace
 
         # Initialize node tracker
@@ -134,6 +141,7 @@ class Trainer:
                 timeout=self.timeout,
                 pretrained_checkpoint=self.pretrained_checkpoint,
                 third_party_checkpoint=self.third_party_checkpoint,
+                vtab_dataset=self.vtab_dataset,
             )
             # Success
             logger.info("Training completed successfully!")
@@ -153,6 +161,7 @@ class Trainer:
             timeout=self.timeout,
             pretrained_checkpoint=self.pretrained_checkpoint,
             third_party_checkpoint=self.third_party_checkpoint,
+            vtab_dataset=self.vtab_dataset,
         )
         return submitit.helpers.DelayedSubmission(
             fb_trainer,
@@ -164,6 +173,7 @@ def launch_evals_with_parsed_args(
     submitit_folder,
     pretrained_checkpoint=None,
     third_party_checkpoint=None,
+    vtab_dataset=None,
     timeout=4300,
     delay_seconds=0,
     mem_per_node=None,
@@ -203,6 +213,7 @@ def launch_evals_with_parsed_args(
                 timeout=timeout,
                 pretrained_checkpoint=pretrained_checkpoint,
                 third_party_checkpoint=third_party_checkpoint,
+                vtab_dataset=vtab_dataset,
                 replace=args.replace,
             )
             job = executor.submit(
@@ -270,6 +281,7 @@ def launch_evals():
         submitit_folder=args.folder,
         pretrained_checkpoint=args.pretrained_checkpoint,
         third_party_checkpoint=args.third_party_checkpoint,
+        vtab_dataset=args.vtab_dataset,
         timeout=args.time,
         name=job_name,
         slurm_partition=args.partition,
