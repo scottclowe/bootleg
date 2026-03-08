@@ -24,7 +24,7 @@ classifiers:
     remove_prefix_first: false
     ipe_scale: 1.0
     lr_final: 0.0
-    lr_ref: 0.003
+    lr_ref: 7.5e-4
     lr_start: 0.0
     warmup: 10.0
     wd_final: 0.05
