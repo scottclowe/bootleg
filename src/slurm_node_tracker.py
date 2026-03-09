@@ -1257,6 +1257,30 @@ def _apply_exc_node_list_update(job_id, effective_param, n_tries=4, logger=None)
     return False
 
 
+def _get_job_state(job_id):
+    """Query the SLURM accounting database for a job's state.
+
+    Returns
+    -------
+    str or None
+        Job state string (e.g. ``"FAILED"``, ``"CANCELLED"``, ``"COMPLETED"``),
+        or None if the query fails.
+    """
+    try:
+        result = subprocess.run(
+            ["sacct", "-j", str(job_id), "--format=State", "--noheader", "--parsable2", "--allocations"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        if result.returncode == 0 and result.stdout.strip():
+            # sacct may return e.g. "CANCELLED by 12345" — take the first word
+            return result.stdout.strip().splitlines()[0].split()[0]
+    except Exception:
+        pass
+    return None
+
+
 _DDP_SENTINEL_DIR = Path.home() / ".slurm_ddp_sentinels"
 
 
@@ -1352,7 +1376,8 @@ def check_stale_ddp_sentinels(node_tracker=None, max_age_days=7):
     Returns
     -------
     list of tuple
-        ``(job_id, node)`` pairs for which failures were recorded.
+        ``(job_id, node, state)`` triples for which failures were recorded.
+        *state* is the sacct job state string (e.g. ``"FAILED"``) or None.
     """
     sentinel_dir = _DDP_SENTINEL_DIR
     if not sentinel_dir.exists():
@@ -1362,8 +1387,8 @@ def check_stale_ddp_sentinels(node_tracker=None, max_age_days=7):
         node_tracker = NodeFailureTracker()
 
     cutoff = datetime.now() - timedelta(days=max_age_days)
-    failures = []  # (job_id, node) tuples
-    jobs = collections.defaultdict(set)
+    # Collect sentinels grouped by job_id
+    pending = collections.defaultdict(list)  # job_id -> [(node, sentinel_path)]
 
     for sentinel in sentinel_dir.glob("*.sentinel"):
         # Parse filename: {job_id}_{node}.sentinel
@@ -1389,9 +1414,34 @@ def check_stale_ddp_sentinels(node_tracker=None, max_age_days=7):
             sentinel.unlink(missing_ok=True)
             continue
 
-        failures.append((job_id, node))
-        jobs[job_id].add(node)
-        sentinel.unlink(missing_ok=True)
+        pending[job_id].append((node, sentinel))
+
+    # Query job state for each job to distinguish SIGABRT (FAILED) from
+    # user cancellation (CANCELLED) or still-active jobs (RUNNING).
+    # Only FAILED/TIMEOUT jobs are real DDP-init failures.
+    _IGNORE_STATES = {"CANCELLED", "COMPLETED", "COMPLETING", "RUNNING", "PENDING"}
+    failures = []  # (job_id, node, state) tuples
+    jobs = collections.defaultdict(set)
+    job_states = {}  # job_id -> state
+
+    for job_id, entries in pending.items():
+        state = _get_job_state(job_id)
+
+        if state in _IGNORE_STATES:
+            logger.info(f"DDP sentinel for job {job_id} has state {state}; cleaning up without recording failure.")
+            for _node, sentinel in entries:
+                sentinel.unlink(missing_ok=True)
+            continue
+
+        if state is not None and state != "FAILED" and state != "TIMEOUT":
+            # Unknown state — log but still treat as potential failure
+            logger.info(f"DDP sentinel for job {job_id} has unexpected state {state!r}; treating as failure.")
+
+        job_states[job_id] = state
+        for node, sentinel in entries:
+            failures.append((job_id, node, state))
+            jobs[job_id].add(node)
+            sentinel.unlink(missing_ok=True)
 
     # Record failures grouped by job
     for job_id, nodes in jobs.items():
@@ -1421,7 +1471,7 @@ def _handle_stale_sentinels(stale_failures, node_tracker, merge_exc_node_list="d
     Parameters
     ----------
     stale_failures : list of tuple
-        ``(job_id, node)`` pairs from :func:`check_stale_ddp_sentinels`.
+        ``(job_id, node, state)`` triples from :func:`check_stale_ddp_sentinels`.
     node_tracker : NodeFailureTracker
         Tracker instance.
     merge_exc_node_list : str
@@ -1448,16 +1498,20 @@ def _handle_stale_sentinels(stale_failures, node_tracker, merge_exc_node_list="d
 
     # Group failures by job_id for a clearer email
     failed_jobs = collections.defaultdict(set)
-    for job_id, node in stale_failures:
+    job_states = {}
+    for job_id, node, state in stale_failures:
         failed_jobs[job_id].add(node)
+        job_states[job_id] = state
 
     if email_addr:
         failure_lines = []
         for job_id, nodes in sorted(failed_jobs.items()):
-            failure_lines.append(f"  Job {job_id}: nodes {sorted(nodes)}")
+            state = job_states.get(job_id)
+            state_str = f" (sacct state: {state})" if state else " (sacct state: unknown)"
+            failure_lines.append(f"  Job {job_id}: nodes {sorted(nodes)}{state_str}")
         failure_detail = "\n".join(failure_lines)
 
-        all_nodes = sorted({n for _, n in stale_failures})
+        all_nodes = sorted({n for _, n, _s in stale_failures})
         all_job_ids = sorted(failed_jobs.keys())
         subject_jobs = ", ".join(all_job_ids)
         subject_nodes = ", ".join(all_nodes)
