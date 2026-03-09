@@ -509,6 +509,10 @@ def main(
                 frozen_encoder=False,
                 checkpoint=checkpoint,
             )
+        # Ensure model is on the correct device after loading CPU-mapped checkpoint
+        encoder.to(device)
+        for classifier in classifiers:
+            classifier.to(device)
         for _ in range(start_epoch * ipe):
             [s.step() for s in schedulers]
             [wds.step() for wds in wd_schedulers]
