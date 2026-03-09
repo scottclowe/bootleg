@@ -130,6 +130,10 @@ def main(
     classifiers_kwargs = args_eval["classifiers"] = args_eval.get("classifiers", args_opt.get("multihead_kwargs"))
     args_opt["lr_base_bs"] = LR_BASE_BATCH_SIZE
 
+    # -- LORA
+    lora_config = args_eval.get("lora", None)
+    use_lora = lora_config is not None and lora_config.get("enabled", True)
+
     # -- ENCODER OVERWRITE ARGS
     drop_path_rate = args_eval["encoder"]["drop_path_rate"]
     remove_final_norm = args_eval["encoder"]["remove_final_norm"]
@@ -221,6 +225,17 @@ def main(
             use_sdpa=use_sdpa,
             in_chans=eval_in_chans,
             adapt_patch_embed=adapt_patch_embed,
+        )
+
+    # -- apply LoRA if configured
+    if use_lora:
+        from src.models.lora import apply_lora_to_model, freeze_base_model
+
+        lora_info = apply_lora_to_model(encoder, lora_config)
+        freeze_base_model(encoder, train_norm=lora_config.get("train_norm", True))
+        logger.info(
+            f"LoRA applied: {lora_info['num_lora_params']:,} LoRA params across "
+            f"{len(lora_info['replaced_modules'])} modules (rank={lora_info['rank']}, alpha={lora_info['alpha']})"
         )
 
     if model_name is None:
@@ -472,14 +487,26 @@ def main(
     # -- load training checkpoint
     wandb_run_id = None
     if load_model:
-        encoder, classifiers, optimizers, scalers, start_epoch, wandb_run_id = load_checkpoint(
-            encoder=encoder,
-            classifiers=classifiers,
-            opt=optimizers,
-            scalers=scalers,
-            frozen_encoder=False,
-            checkpoint=checkpoint,
-        )
+        if use_lora and checkpoint.get("lora", False):
+            from src.models.lora import load_lora_state_dict
+
+            load_lora_state_dict(encoder, checkpoint["encoder"])
+            [c.load_state_dict(pd, strict=True) for c, pd in zip(classifiers, checkpoint["classifiers"])]
+            [o.load_state_dict(c) for o, c in zip(optimizers, checkpoint["opt"])]
+            if scalers is not None and checkpoint.get("scaler") is not None:
+                [s.load_state_dict(c) for s, c in zip(scalers, checkpoint["scaler"])]
+            start_epoch = checkpoint["epoch"]
+            wandb_run_id = checkpoint.get("run_id", None)
+            logger.info(f"Loaded LoRA checkpoint from epoch {start_epoch}")
+        else:
+            encoder, classifiers, optimizers, scalers, start_epoch, wandb_run_id = load_checkpoint(
+                encoder=encoder,
+                classifiers=classifiers,
+                opt=optimizers,
+                scalers=scalers,
+                frozen_encoder=False,
+                checkpoint=checkpoint,
+            )
         for _ in range(start_epoch * ipe):
             [s.step() for s in schedulers]
             [wds.step() for wds in wd_schedulers]
@@ -500,6 +527,8 @@ def main(
             if wandb_run_id is not None and os.environ.get("SLURM_CLUSTER_NAME", "") != "":
                 wandb_run_id = os.environ["SLURM_CLUSTER_NAME"] + "." + wandb_run_id
         tags = ["eval", "image_classification", "image_classification_finetune", "finetune", eval_tag]
+        if use_lora:
+            tags.append("lora")
         if classifier_type != "_inconsistent":
             tags.append(f"{classifier_type}_finetune")
         if classifier_type_sh != "_inconsistent":
@@ -542,8 +571,15 @@ def main(
         all_classifier_dicts = [c.state_dict() for c in classifiers]
         all_opt_dicts = [o.state_dict() for o in optimizers]
 
+        if use_lora:
+            from src.models.lora import get_lora_state_dict
+
+            encoder_sd = get_lora_state_dict(encoder)
+        else:
+            encoder_sd = encoder.state_dict()
+
         save_dict = {
-            "encoder": encoder.state_dict(),
+            "encoder": encoder_sd,
             "classifiers": all_classifier_dicts,
             "opt": all_opt_dicts,
             "scaler": None if scalers is None else [s.state_dict() for s in scalers],
@@ -553,6 +589,8 @@ def main(
             "config": args_eval,
             "run_id": wandb_run_id,
         }
+        if use_lora:
+            save_dict["lora"] = True
         if rank == 0:
             safe_torch_save(save_dict, latest_path)
 
