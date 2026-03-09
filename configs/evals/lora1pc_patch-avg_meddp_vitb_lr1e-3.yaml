@@ -1,0 +1,54 @@
+eval_name: image_classification_finetune
+resume_checkpoint: true
+logging:
+  use_wandb: true
+data:
+  root_path: ~/datasets/
+  image_folder: imagenet/
+  num_classes: 1000
+  resolution: 224
+  dataset_name: ImageNet-1k
+  num_workers: 16
+  auto_augment: rand-m9-mstd0.5-inc1
+  interpolation: bicubic
+  re_prob: 0.0
+  persistent_workers: true
+  use_multi_epochs_loader: ddp
+  subset_file: imagenet_subsets/1percent.txt
+optimization:
+  num_epochs: 50
+  batch_size: 512
+  use_bfloat16: true
+  lr_layer_decay: 0.75
+  label_smoothing: 0.1
+  mixup: 0.0
+  cutmix: 0.0
+encoder:
+  drop_path_rate: 0.0
+  remove_final_norm: true
+lora:
+  enabled: true
+  rank: 8
+  alpha: 16
+  dropout: 0.05
+  target_modules:
+    - attn.qkv
+    - attn.proj
+  train_norm: true
+classifiers:
+  - classifier_type: linear
+    batchnorm_after_average: false
+    batchnorm_before_average: false
+    ipe_scale: 1.0
+    layernorm_after_average: true
+    lr_final: 0.0
+    lr_ref: 1.0e-3
+    lr_start: 0.0
+    warmup: 5.0
+    wd_final: 0.05
+    wd_ref: 0.05
+pretrain:
+  checkpoint_key: target_encoder
+  use_sdpa: true
+  folder: checkpoints/in1k_vitb16_ep600
+  checkpoint: model-latest.pth.tar
