@@ -815,13 +815,16 @@ def run_one_epoch(
                 for i, pred in enumerate(preds_list):
                     n_correct = ((pred == labels) & is_labelled).sum()
                     h = dist.reduce(n_correct, dst=0, async_op=True)
-                    pred_masked = pred * is_labelled
-                    intersection = pred_masked * (pred_masked == labels)
-
-                    area_inter = torch.histc(intersection.float(), bins=num_class, max=num_class, min=1)
-                    area_pred = torch.histc(pred_masked.float(), bins=num_class, max=num_class, min=1)
-                    area_lab = torch.histc(labels.float(), bins=num_class, max=num_class, min=1)
-                    area_union = area_pred + area_lab - area_inter
+                    valid_preds = pred[is_labelled].long()
+                    valid_labels = labels[is_labelled].long()
+                    if valid_preds.numel() > 0:
+                        cm_index = valid_labels * num_class + valid_preds
+                        cm = torch.bincount(cm_index, minlength=num_class * num_class).reshape(num_class, num_class)
+                        area_inter = cm.diag().float()
+                        area_union = cm.sum(dim=0).float() + cm.sum(dim=1).float() - area_inter
+                    else:
+                        area_inter = torch.zeros(num_class, dtype=torch.float32, device=pred.device)
+                        area_union = torch.zeros(num_class, dtype=torch.float32, device=pred.device)
                     dist.reduce(area_inter, dst=0)
                     dist.reduce(area_union, dst=0)
                     h.wait()
@@ -869,13 +872,16 @@ def run_one_epoch(
                 iou_scores = []
                 for i, pred in enumerate(all_preds):
                     n_correct = ((pred == all_labels) & is_labelled).sum()
-                    pred_masked = pred * is_labelled
-                    intersection = pred_masked * (pred_masked == all_labels)
-
-                    area_inter = torch.histc(intersection.float(), bins=num_class, max=num_class, min=1)
-                    area_pred = torch.histc(pred_masked.float(), bins=num_class, max=num_class, min=1)
-                    area_lab = torch.histc(all_labels.float(), bins=num_class, max=num_class, min=1)
-                    area_union = area_pred + area_lab - area_inter
+                    valid_preds = pred[is_labelled].long()
+                    valid_labels = all_labels[is_labelled].long()
+                    if valid_preds.numel() > 0:
+                        cm_index = valid_labels * num_class + valid_preds
+                        cm = torch.bincount(cm_index, minlength=num_class * num_class).reshape(num_class, num_class)
+                        area_inter = cm.diag().float()
+                        area_union = cm.sum(dim=0).float() + cm.sum(dim=1).float() - area_inter
+                    else:
+                        area_inter = torch.zeros(num_class, dtype=torch.float32, device=pred.device)
+                        area_union = torch.zeros(num_class, dtype=torch.float32, device=pred.device)
 
                     total_correct[i] += n_correct.cpu()
                     total_intersection[i] += area_inter.cpu()
