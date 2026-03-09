@@ -656,6 +656,35 @@ def main(
                     h.flush()
                 time.sleep(120)  # wait for the job to be requeued
 
+    # If training was already complete when we loaded the checkpoint, run a
+    # final validation pass so that corrected metrics get logged to wandb.
+    if start_epoch >= num_epochs:
+        logger.info("Training already complete. Running final validation to update metrics...")
+        wandb_prefix = "SemSegFinetune"
+        total_batches = num_epochs * ipe
+        val_acc, val_iou_score, _ = run_one_epoch(
+            device=device,
+            training=False,
+            encoder=encoder_ddp,
+            classifiers=classifiers_ddp,
+            scalers=scalers,
+            optimizers=optimizers,
+            schedulers=schedulers,
+            wd_schedulers=wd_schedulers,
+            data_loader=val_loader,
+            amp_dtype=amp_dtype,
+            finetuning=True,
+            criterion=criterion,
+            epoch=num_epochs - 1,
+            num_epochs=num_epochs,
+            num_class=num_classes,
+            use_wandb=use_wandb,
+            total_batches=total_batches,
+            wandb_prefix=wandb_prefix,
+            classifiers_kwargs=classifiers_kwargs,
+        )
+        logger.info("[final] test: %.3f%% test IoU: %.3f%%" % (val_acc, val_iou_score))
+
     # Everything done; finish up
     if use_wandb:
         wandb.finish(exit_code=0)
