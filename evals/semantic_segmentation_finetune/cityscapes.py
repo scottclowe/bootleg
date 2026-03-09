@@ -256,6 +256,8 @@ class Cityscapes(Dataset):
 
         image_np = np.array(image)
         mask_np = np.array(mask)
+        if mask_np.ndim == 3:
+            mask_np = mask_np[:, :, 0]
 
         # Remap Cityscapes label IDs to 19 train IDs
         mask_np = _REMAP_LUT[mask_np]
