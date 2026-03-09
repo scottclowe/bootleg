@@ -19,7 +19,7 @@ optimization:
   num_epochs: 50
   batch_size: 512
   use_bfloat16: true
-  lr_layer_decay: 0.75
+  lr_layer_decay: 1.0
   label_smoothing: 0.1
   mixup: 0.0
   cutmix: 0.0
@@ -34,6 +34,8 @@ lora:
   target_modules:
     - attn.qkv
     - attn.proj
+    - mlp.fc1
+    - mlp.fc2
   train_norm: true
 classifiers:
   - classifier_type: linear
@@ -42,7 +44,7 @@ classifiers:
     ipe_scale: 1.0
     layernorm_after_average: true
     lr_final: 0.0
-    lr_ref: 1.0e-4
+    lr_ref: 5.0e-4
     lr_start: 0.0
     warmup: 5.0
     wd_final: 0.05
