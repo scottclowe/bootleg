@@ -11,6 +11,8 @@ checkpoints*
 *.swo
 __pycache__
 
+.claude/worktrees
+
 
 ##---------------------------------------------------
 # Model training .gitignore files
