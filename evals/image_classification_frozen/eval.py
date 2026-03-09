@@ -114,7 +114,7 @@ def main(
             raise ValueError(f"Unknown VTAB task: {vtab_task_name}. Available: {list(VTAB_TASKS.keys())}")
         num_classes = VTAB_TASKS[vtab_task_name]["num_classes"]
         args_data["num_classes"] = num_classes
-        # VTAB doesn't use root_path/image_folder
+        # VTAB uses root_path to locate canonical preprocessed data
         args_data.setdefault("root_path", "")
         # Standard VTAB-1k protocol: no augmentation (resize only, no hflip).
         # YAML config can override with data.hflip: true if desired.
@@ -420,16 +420,20 @@ def main(
     if is_vtab:
         from evals._common.vtab import load_vtab_task
 
+        # Canonical VTAB-1k preprocessed data at {root_path}/vtab-1k/
+        vtab_data_path = os.path.join(os.path.expanduser(root_path), "vtab-1k")
         vtab_train_ds, vtab_val_ds, vtab_test_ds, _ = load_vtab_task(
             vtab_task_name,
             transform=None,
-            seed=global_seed,
+            vtab_data_path=vtab_data_path,
         )
         vtab_test_dataset = vtab_test_ds  # Save for phase 2
 
         train_loader = _make_vtab_dataloader(
             dataset=vtab_train_ds,
-            transform=_make_vtab_transform(resolution, normalization, training=True, hflip=vtab_hflip),
+            transform=_make_vtab_transform(
+                resolution, normalization, interpolation=interpolation, training=True, hflip=vtab_hflip
+            ),
             batch_size=batch_size,
             world_size=world_size,
             rank=rank,
@@ -442,7 +446,7 @@ def main(
         )
         val_loader = _make_vtab_dataloader(
             dataset=vtab_val_ds,
-            transform=_make_vtab_transform(resolution, normalization, training=False),
+            transform=_make_vtab_transform(resolution, normalization, interpolation=interpolation, training=False),
             batch_size=batch_size,
             world_size=world_size,
             rank=rank,
@@ -772,6 +776,7 @@ def main(
             num_classes=num_classes,
             resolution=resolution,
             normalization=normalization,
+            interpolation=interpolation,
             device=device,
             amp_dtype=amp_dtype,
             batch_size=batch_size,
@@ -1197,33 +1202,29 @@ class _TransformWrapper(torch.utils.data.Dataset):
         return image, label
 
 
-def _make_vtab_transform(resolution, normalization, training=False, hflip=False):
-    """Create a simple transform for VTAB tasks (no auto-augment)."""
+def _make_vtab_transform(resolution, normalization, interpolation="bicubic", training=False, hflip=False):
+    """Create a transform for VTAB tasks following standard protocol.
+
+    Standard VTAB preprocessing: direct resize to target resolution (no crop),
+    same transform for train and test, with optional hflip for train.
+    """
+    from timm.data.transforms import str_to_interp_mode
+
     if normalization is None:
         normalization = DEFAULT_NORMALIZATION
-    if training:
-        t = [
-            transforms.Resize(size=int(np.round(resolution * 256 / 224))),
-            transforms.RandomCrop(size=resolution),
+    interp_mode = str_to_interp_mode(interpolation)
+    t = [
+        transforms.Resize(size=(resolution, resolution), interpolation=interp_mode),
+    ]
+    if training and hflip:
+        t.append(transforms.RandomHorizontalFlip())
+    t.extend(
+        [
+            transforms.ToTensor(),
+            transforms.Normalize(normalization[0], normalization[1]),
         ]
-        if hflip:
-            t.append(transforms.RandomHorizontalFlip())
-        t.extend(
-            [
-                transforms.ToTensor(),
-                transforms.Normalize(normalization[0], normalization[1]),
-            ]
-        )
-        return transforms.Compose(t)
-    else:
-        return transforms.Compose(
-            [
-                transforms.Resize(size=int(np.round(resolution * 256 / 224))),
-                transforms.CenterCrop(size=resolution),
-                transforms.ToTensor(),
-                transforms.Normalize(normalization[0], normalization[1]),
-            ]
-        )
+    )
+    return transforms.Compose(t)
 
 
 def _make_vtab_dataloader(
@@ -1308,6 +1309,7 @@ def _run_vtab_phase2(
     total_batches,
     persistent_workers=True,
     use_multi_epochs_loader=False,
+    interpolation="bicubic",
     hflip=False,
     criterion=None,
     mixup_fn=None,
@@ -1369,8 +1371,10 @@ def _run_vtab_phase2(
 
     # Create train+val combined dataloader
     trainval_ds = torch.utils.data.ConcatDataset([vtab_train_ds, vtab_val_ds])
-    train_transform = _make_vtab_transform(resolution, normalization, training=True, hflip=hflip)
-    test_transform = _make_vtab_transform(resolution, normalization, training=False)
+    train_transform = _make_vtab_transform(
+        resolution, normalization, interpolation=interpolation, training=True, hflip=hflip
+    )
+    test_transform = _make_vtab_transform(resolution, normalization, interpolation=interpolation, training=False)
 
     trainval_loader = _make_vtab_dataloader(
         dataset=trainval_ds,
