@@ -483,10 +483,14 @@ def main(
             [wds.step() for wds in wd_schedulers]
 
     # Use DDP
-    encoder_ddp = DistributedDataParallel(encoder, static_graph=True, bucket_cap_mb=100)
-    classifiers_ddp = [
-        DistributedDataParallel(classifier, static_graph=True, bucket_cap_mb=100) for classifier in classifiers
-    ]
+    # Sentinel files detect NCCL abort (SIGABRT) during DDP init.
+    from src.slurm_node_tracker import ddp_init_sentinel
+
+    with ddp_init_sentinel():
+        encoder_ddp = DistributedDataParallel(encoder, static_graph=True, bucket_cap_mb=100)
+        classifiers_ddp = [
+            DistributedDataParallel(classifier, static_graph=True, bucket_cap_mb=100) for classifier in classifiers
+        ]
 
     # -- make wandb logger
     if use_wandb:

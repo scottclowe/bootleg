@@ -1167,6 +1167,461 @@ def update_pending_jobs_exclude_list(
     return summary
 
 
+def _compute_effective_exclude_param(
+    exclude_param, job_id, merge_exc_node_list, tracked_nodes=None, scontrol_output=None, logger=None
+):
+    """Compute the effective ExcNodeList by merging new exclusions with existing ones.
+
+    Parameters
+    ----------
+    exclude_param : str
+        Comma-separated new exclude list from the tracker.
+    job_id : str
+        SLURM job ID.
+    merge_exc_node_list : str
+        Merge strategy: ``"dynamic"``, ``"union"``, or ``"overwrite"``.
+    tracked_nodes : set, optional
+        All nodes tracked by the failure tracker (for dynamic merge).
+    scontrol_output : str, optional
+        Pre-fetched scontrol output for the job.
+    logger : logging.Logger, optional
+
+    Returns
+    -------
+    str
+        The effective ExcNodeList parameter.
+    """
+    _log = logger if logger is not None else logging.getLogger(__name__)
+    effective_param = exclude_param
+
+    if merge_exc_node_list == "dynamic" and tracked_nodes is not None:
+        existing = _get_job_exc_node_list(job_id, scontrol_output=scontrol_output)
+        if existing:
+            effective_param = _dynamic_merge_exclude_params(exclude_param, existing, tracked_nodes)
+            _log.info(f"Dynamic-merged ExcNodeList for job {job_id}: existing={existing} -> {effective_param}")
+    elif merge_exc_node_list in ("dynamic", "union"):
+        existing = _get_job_exc_node_list(job_id, scontrol_output=scontrol_output)
+        if existing:
+            effective_param = _merge_exclude_params(exclude_param, existing)
+            _log.info(f"Merged ExcNodeList for job {job_id}: existing={existing} -> {effective_param}")
+    # merge_exc_node_list == "overwrite": use exclude_param as-is
+
+    return effective_param
+
+
+def _apply_exc_node_list_update(job_id, effective_param, n_tries=4, logger=None):
+    """Apply an ExcNodeList update to a SLURM job, retrying on failure.
+
+    Parameters
+    ----------
+    job_id : str
+        SLURM job ID (must be in PENDING state).
+    effective_param : str
+        Comma-separated node list to set as ExcNodeList.
+    n_tries : int
+        Number of retry attempts.
+    logger : logging.Logger, optional
+
+    Returns
+    -------
+    bool
+        True if the update succeeded, False otherwise.
+    """
+    _log = logger if logger is not None else logging.getLogger(__name__)
+
+    for attempt in range(n_tries):
+        if attempt > 0:
+            time.sleep(3)
+        upd = subprocess.run(
+            ["scontrol", "update", f"jobid={job_id}", f"ExcNodeList={effective_param}"],
+            capture_output=True,
+            text=True,
+        )
+        upd_output = (upd.stdout.strip() + " " + upd.stderr.strip()).strip()
+        if upd.returncode == 0 and not upd_output:
+            _log.info(f"Updated ExcNodeList={effective_param} for job {job_id}")
+            return True
+        # scontrol may return 0 but print an error/warning.
+        # Verify the update by querying the job.
+        # Compare expanded node sets since SLURM may compress the hostlist.
+        verify = _query_scontrol_job(job_id)
+        verify_excl = _get_job_exc_node_list(job_id, scontrol_output=verify) if verify else None
+        if verify_excl and set(verify_excl.split(",")) == set(effective_param.split(",")):
+            _log.info(f"Updated ExcNodeList={effective_param} for job {job_id} (scontrol output: {upd_output!r})")
+            return True
+        _log.warning(
+            f"ExcNodeList update attempt {attempt + 1}/{n_tries} failed (rc={upd.returncode}, output={upd_output!r})"
+        )
+
+    _log.error(f"Failed to update ExcNodeList for job {job_id} after {n_tries} attempts.")
+    return False
+
+
+_DDP_SENTINEL_DIR = Path.home() / ".slurm_ddp_sentinels"
+
+
+def write_ddp_sentinel():
+    """Write a sentinel file before DDP init to detect SIGABRT kills.
+
+    When NCCL times out during DDP initialization, the watchdog thread calls
+    ``std::terminate()`` → ``abort()`` → SIGABRT, killing the process at the
+    C level and bypassing Python's ``try/except``.  Writing a sentinel before
+    DDP init and removing it afterwards lets the *next* job attempt detect
+    that DDP init never completed (via :func:`check_stale_ddp_sentinels`).
+
+    Only the local-rank-0 process on each node writes a sentinel (one per
+    node is sufficient).
+
+    Returns
+    -------
+    Path or None
+        The sentinel file path, or None if not running under SLURM or not
+        local-rank 0.
+    """
+    job_id = os.environ.get("SLURM_JOB_ID")
+    local_rank = int(os.environ.get("SLURM_LOCALID", "0"))
+    node = os.environ.get("SLURMD_NODENAME", "unknown")
+
+    if not job_id or local_rank != 0:
+        return None
+
+    sentinel_dir = _DDP_SENTINEL_DIR
+    sentinel_dir.mkdir(parents=True, exist_ok=True)
+
+    sentinel_file = sentinel_dir / f"{job_id}_{node}.sentinel"
+    sentinel_file.write_text(f"{datetime.now().isoformat()}\n")
+    return sentinel_file
+
+
+def remove_ddp_sentinel():
+    """Remove sentinel file after DDP init succeeds.
+
+    Counterpart to :func:`write_ddp_sentinel`.  Only acts for local-rank 0.
+    """
+    job_id = os.environ.get("SLURM_JOB_ID")
+    local_rank = int(os.environ.get("SLURM_LOCALID", "0"))
+    node = os.environ.get("SLURMD_NODENAME", "unknown")
+
+    if not job_id or local_rank != 0:
+        return
+
+    sentinel_file = _DDP_SENTINEL_DIR / f"{job_id}_{node}.sentinel"
+    try:
+        sentinel_file.unlink(missing_ok=True)
+    except Exception:
+        pass
+
+
+@contextmanager
+def ddp_init_sentinel():
+    """Context manager that brackets DDP init with sentinel file write/remove.
+
+    Usage::
+
+        with ddp_init_sentinel():
+            model_ddp = DistributedDataParallel(model, ...)
+
+    On success (or a Python-level exception), the sentinel is removed.
+    If the process is killed by SIGABRT (NCCL watchdog abort), the sentinel
+    remains and is detected on the next job attempt by
+    :func:`check_stale_ddp_sentinels`.
+    """
+    write_ddp_sentinel()
+    try:
+        yield
+    finally:
+        remove_ddp_sentinel()
+
+
+def check_stale_ddp_sentinels(node_tracker=None, max_age_days=7):
+    """Check for stale DDP sentinels and record failures.
+
+    Called at the start of a job (before training) to detect nodes that
+    were killed by SIGABRT during a previous DDP init.
+
+    Sentinels older than *max_age_days* are cleaned up without recording
+    a failure (they are from jobs that were never retried).
+
+    Parameters
+    ----------
+    node_tracker : NodeFailureTracker, optional
+        Tracker instance.  If None, creates a default one.
+    max_age_days : float
+        Maximum age for a sentinel to be considered actionable.
+
+    Returns
+    -------
+    list of tuple
+        ``(job_id, node)`` pairs for which failures were recorded.
+    """
+    sentinel_dir = _DDP_SENTINEL_DIR
+    if not sentinel_dir.exists():
+        return []
+
+    if node_tracker is None:
+        node_tracker = NodeFailureTracker()
+
+    cutoff = datetime.now() - timedelta(days=max_age_days)
+    failures = []  # (job_id, node) tuples
+    jobs = collections.defaultdict(set)
+
+    for sentinel in sentinel_dir.glob("*.sentinel"):
+        # Parse filename: {job_id}_{node}.sentinel
+        stem = sentinel.stem
+        sep_idx = stem.find("_")
+        if sep_idx < 0:
+            sentinel.unlink(missing_ok=True)
+            continue
+
+        job_id = stem[:sep_idx]
+        node = stem[sep_idx + 1 :]
+
+        # Check age
+        try:
+            ts_str = sentinel.read_text().strip()
+            ts = _parse_naive_timestamp(ts_str)
+        except Exception:
+            ts = None
+
+        # Clean up ancient sentinels without recording failure
+        if ts is not None and ts < cutoff:
+            logger.info(f"Removing expired DDP sentinel (age > {max_age_days}d): {sentinel.name}")
+            sentinel.unlink(missing_ok=True)
+            continue
+
+        failures.append((job_id, node))
+        jobs[job_id].add(node)
+        sentinel.unlink(missing_ok=True)
+
+    # Record failures grouped by job
+    for job_id, nodes in jobs.items():
+        logger.warning(f"Detected DDP init failure (SIGABRT/NCCL timeout) from job {job_id} on nodes: {sorted(nodes)}")
+        node_tracker.record_failure(
+            list(nodes),
+            job_id=job_id,
+            error_type="SIGABRT_NCCL_DDP_init",
+        )
+
+    return failures
+
+
+def _handle_stale_sentinels(stale_failures, node_tracker, merge_exc_node_list="dynamic", logger=None):
+    """After recording stale-sentinel failures, send email, propagate exclude lists, and self-requeue.
+
+    1. Send an email notification about the detected SIGABRT failure(s).
+    2. Update ExcNodeList on all pending jobs owned by this user.
+    3. Check whether the *current* job is running on a now-excluded node.
+       If so, requeue this job and update its ExcNodeList so it avoids
+       the bad node on the next attempt.
+
+    This is called from :func:`slurm_error_handler` when stale DDP sentinels
+    are found.  It runs on every rank, but only the first local-rank-0 process
+    that acquires the lock performs the actual requeue/update.
+
+    Parameters
+    ----------
+    stale_failures : list of tuple
+        ``(job_id, node)`` pairs from :func:`check_stale_ddp_sentinels`.
+    node_tracker : NodeFailureTracker
+        Tracker instance.
+    merge_exc_node_list : str
+        Merge strategy for ExcNodeList updates.
+    logger : logging.Logger, optional
+        Logger instance.
+    """
+    _log = logger if logger is not None else logging.getLogger(__name__)
+
+    SLURM_JOB_ID = os.environ.get("SLURM_JOB_ID")
+    if not SLURM_JOB_ID:
+        return
+
+    exclude_param = node_tracker.get_exclude_param()
+    if not exclude_param:
+        return
+
+    excluded_set = set(exclude_param.split(","))
+
+    # (0) Send email about the detected SIGABRT failure(s) from the previous job
+    cluster = os.environ.get("SLURM_CLUSTER_NAME", "unknown")
+    scontrol_output = _query_scontrol_job(SLURM_JOB_ID)
+    email_addr = _resolve_email_address(SLURM_JOB_ID, scontrol_output=scontrol_output)
+
+    # Group failures by job_id for a clearer email
+    failed_jobs = collections.defaultdict(set)
+    for job_id, node in stale_failures:
+        failed_jobs[job_id].add(node)
+
+    if email_addr:
+        failure_lines = []
+        for job_id, nodes in sorted(failed_jobs.items()):
+            failure_lines.append(f"  Job {job_id}: nodes {sorted(nodes)}")
+        failure_detail = "\n".join(failure_lines)
+
+        all_nodes = sorted({n for _, n in stale_failures})
+        all_job_ids = sorted(failed_jobs.keys())
+        subject_jobs = ", ".join(all_job_ids)
+        subject_nodes = ", ".join(all_nodes)
+
+        _send_error_email(
+            email_addr,
+            f"[{cluster}] Job {subject_jobs} SIGABRT/NCCL timeout on {subject_nodes}",
+            f"Cluster: {cluster}\n"
+            f"Detected by: Job {SLURM_JOB_ID}\n"
+            f"Error type: SIGABRT_NCCL_DDP_init\n"
+            f"\n"
+            f"The following job(s) were killed by SIGABRT during DDP init\n"
+            f"(NCCL watchdog timeout, bypassed Python error handling):\n"
+            f"\n"
+            f"{failure_detail}\n"
+            f"\n"
+            f"These failures have been recorded. Updated exclude list: {exclude_param}\n"
+            f"Statistics: {node_tracker.get_statistics()}\n",
+            logger_instance=_log,
+        )
+
+    # Compute tracked nodes once for dynamic merge
+    tracked_nodes = None
+    if merge_exc_node_list == "dynamic":
+        tracked_nodes = node_tracker.get_all_tracked_nodes()
+
+    # (1) Propagate ExcNodeList to other pending jobs
+    try:
+        pending_summary = update_pending_jobs_exclude_list(
+            exclude_param,
+            SLURM_JOB_ID,
+            merge=merge_exc_node_list,
+            tracked_nodes=tracked_nodes,
+            logger=_log,
+        )
+        _log.info(f"[stale-sentinel] {pending_summary}")
+    except Exception as exc:
+        _log.warning(f"[stale-sentinel] Failed to update pending jobs: {exc}")
+
+    # (2) Check whether this job is running on a now-excluded node
+    current_nodes = node_tracker.get_current_nodes()
+    bad_nodes = excluded_set.intersection(current_nodes)
+    if not bad_nodes:
+        _log.info(
+            f"[stale-sentinel] Current nodes {current_nodes} are not in exclude list {sorted(excluded_set)}; "
+            "continuing normally."
+        )
+        return
+
+    _log.warning(
+        f"[stale-sentinel] Current job {SLURM_JOB_ID} is running on excluded node(s): {sorted(bad_nodes)}. "
+        "Will requeue to avoid the bad node(s)."
+    )
+
+    # Only one rank per job should requeue.  Use a lock keyed on job ID.
+    local_rank = int(os.environ.get("SLURM_LOCALID", "0"))
+    lock_fname = f".{SLURM_JOB_ID}.stale_sentinel_requeue.lock"
+
+    # Stagger so local-rank 0 goes first
+    local_size = int(os.environ.get("SLURM_NTASKS_PER_NODE", "1"))
+    t_sleep_max = min(local_size, 30)
+    t_sleep = t_sleep_max * local_rank / max(local_size, 1)
+    time.sleep(t_sleep)
+
+    requeue_succeeded = False
+    requeue_signal = f".{SLURM_JOB_ID}.stale_sentinel_requeued"
+
+    with once_lock(lock_fname) as created_lock:
+        if not created_lock:
+            _log.info("[stale-sentinel] Another rank is handling the requeue.")
+        else:
+            requeueable = _is_job_requeueable(SLURM_JOB_ID, scontrol_output=scontrol_output)
+
+            if requeueable is False:
+                _log.warning(
+                    f"[stale-sentinel] Job {SLURM_JOB_ID} is not requeueable (Requeue=0). "
+                    "Cannot self-requeue to avoid bad node(s)."
+                )
+                if email_addr:
+                    _send_error_email(
+                        email_addr,
+                        f"[{cluster}] Job {SLURM_JOB_ID} on excluded node(s): {sorted(bad_nodes)}",
+                        f"Cluster: {cluster}\n"
+                        f"Job ID: {SLURM_JOB_ID}\n"
+                        f"Current nodes: {current_nodes}\n"
+                        f"Excluded node(s): {sorted(bad_nodes)}\n"
+                        f"\n"
+                        f"This job landed on node(s) that previously failed with NCCL/SIGABRT,\n"
+                        f"but the job is not requeueable (Requeue=0).\n"
+                        f"Consider resubmitting with: sbatch --requeue\n"
+                        f"\n"
+                        f"Exclude list: {exclude_param}\n",
+                        logger_instance=_log,
+                    )
+                # Wait before deleting lock
+                time.sleep(t_sleep_max - t_sleep + 5)
+            else:
+                # Requeue, then update ExcNodeList
+                _log.info(f"[stale-sentinel] Requeuing job {SLURM_JOB_ID}...")
+                result = subprocess.run(
+                    ["scontrol", "requeue", SLURM_JOB_ID],
+                    capture_output=True,
+                    text=True,
+                )
+                if result.returncode != 0:
+                    _log.error(
+                        f"[stale-sentinel] Failed to requeue job {SLURM_JOB_ID}"
+                        f" (rc={result.returncode}): {result.stderr.strip()}"
+                    )
+                    # Wait before deleting lock
+                    time.sleep(t_sleep_max - t_sleep + 5)
+                else:
+                    requeue_succeeded = True
+                    # Signal to other ranks that requeue succeeded
+                    try:
+                        Path(requeue_signal).touch()
+                    except Exception:
+                        pass
+                    _log.info(f"[stale-sentinel] Job {SLURM_JOB_ID} requeued successfully.")
+
+                    # Update ExcNodeList on the now-PENDING job
+                    effective_param = _compute_effective_exclude_param(
+                        exclude_param,
+                        SLURM_JOB_ID,
+                        merge_exc_node_list,
+                        tracked_nodes=tracked_nodes,
+                        scontrol_output=scontrol_output,
+                        logger=_log,
+                    )
+                    _apply_exc_node_list_update(SLURM_JOB_ID, effective_param, logger=_log)
+
+                    if email_addr:
+                        _send_error_email(
+                            email_addr,
+                            f"[{cluster}] Job {SLURM_JOB_ID} self-requeued:"
+                            f" landed on excluded node(s) {sorted(bad_nodes)}",
+                            f"Cluster: {cluster}\n"
+                            f"Job ID: {SLURM_JOB_ID}\n"
+                            f"Current nodes: {current_nodes}\n"
+                            f"Excluded node(s) detected: {sorted(bad_nodes)}\n"
+                            f"\n"
+                            f"A previous job failed with NCCL timeout (SIGABRT) on these node(s).\n"
+                            f"This job was automatically requeued to avoid them.\n"
+                            f"\n"
+                            f"ExcNodeList: {effective_param}\n"
+                            f"Statistics: {node_tracker.get_statistics()}\n",
+                            logger_instance=_log,
+                        )
+
+                    # Wait before deleting lock, to block other ranks from also requeuing
+                    time.sleep(t_sleep_max - t_sleep + 5)
+
+    # For non-lock-holding ranks, check the signal file to see if requeue happened.
+    if not created_lock:
+        requeue_succeeded = Path(requeue_signal).exists()
+
+    if requeue_succeeded:
+        # Requeue happened (by this rank or another).
+        # Wait for SLURM to kill us, then exit gracefully.
+        _log.info("[stale-sentinel] Waiting for requeued job to start...")
+        time.sleep(300)
+        raise SystemExit("[stale-sentinel] Exiting: job was requeued to avoid excluded node(s).")
+
+
 @contextmanager
 def slurm_error_handler(logger=None, node_tracker=None, merge_exc_node_list="dynamic"):
     """
@@ -1191,6 +1646,22 @@ def slurm_error_handler(logger=None, node_tracker=None, merge_exc_node_list="dyn
 
     if node_tracker is None:
         node_tracker = NodeFailureTracker()
+
+    # Check for stale DDP sentinels from a previous NCCL abort (SIGABRT).
+    # These are left behind when the NCCL watchdog kills the process during
+    # DDP init, bypassing Python's try/except.
+    try:
+        stale = check_stale_ddp_sentinels(node_tracker=node_tracker)
+        if stale:
+            _log.warning(f"Recorded {len(stale)} stale DDP sentinel(s) from prior NCCL abort")
+            _handle_stale_sentinels(
+                stale_failures=stale,
+                node_tracker=node_tracker,
+                merge_exc_node_list=merge_exc_node_list,
+                logger=_log,
+            )
+    except Exception as exc:
+        _log.warning(f"Failed to check stale DDP sentinels: {exc}")
 
     try:
         yield
@@ -1268,6 +1739,12 @@ def slurm_error_handler(logger=None, node_tracker=None, merge_exc_node_list="dyn
                 requeueable = _is_job_requeueable(SLURM_JOB_ID, scontrol_output=scontrol_output)
 
                 exclude_str = "ExcNodeList was not updated."
+                exclude_param = node_tracker.get_exclude_param()
+
+                # Compute tracked nodes once for dynamic merge (used for both current and pending jobs)
+                tracked_nodes = None
+                if merge_exc_node_list == "dynamic":
+                    tracked_nodes = node_tracker.get_all_tracked_nodes()
 
                 if requeueable is False:
                     _log.warning(
@@ -1281,12 +1758,6 @@ def slurm_error_handler(logger=None, node_tracker=None, merge_exc_node_list="dyn
                     )
                 else:
                     _log.info(f"Requeuing job {SLURM_JOB_ID}...")
-                    exclude_param = node_tracker.get_exclude_param()
-
-                    # Compute tracked nodes once for dynamic merge (used for both current and pending jobs)
-                    tracked_nodes = None
-                    if merge_exc_node_list == "dynamic":
-                        tracked_nodes = node_tracker.get_all_tracked_nodes()
 
                     # Requeue first, then update ExcNodeList.
                     # scontrol update ExcNodeList only works on PENDING jobs (not RUNNING), so we must requeue to
@@ -1308,71 +1779,19 @@ def slurm_error_handler(logger=None, node_tracker=None, merge_exc_node_list="dyn
 
                 if requeue_succeeded and exclude_param:
                     # Now the job is PENDING — update ExcNodeList.
-                    # Retry a few times in case the job hasn't fully transitioned to PENDING yet after requeue.
-                    # Compute effective ExcNodeList for this job
-                    effective_param = exclude_param
-                    if merge_exc_node_list == "dynamic" and tracked_nodes is not None:
-                        existing = _get_job_exc_node_list(SLURM_JOB_ID, scontrol_output=scontrol_output)
-                        if existing:
-                            effective_param = _dynamic_merge_exclude_params(exclude_param, existing, tracked_nodes)
-                            _log.info(
-                                f"Dynamic-merged ExcNodeList for job {SLURM_JOB_ID}:"
-                                f" existing={existing} -> {effective_param}"
-                            )
-                    elif merge_exc_node_list in ("dynamic", "union"):
-                        existing = _get_job_exc_node_list(SLURM_JOB_ID, scontrol_output=scontrol_output)
-                        if existing:
-                            effective_param = _merge_exclude_params(exclude_param, existing)
-                            _log.info(
-                                f"Merged ExcNodeList for job {SLURM_JOB_ID}:"
-                                f" existing={existing} -> {effective_param}"
-                            )
-                    # merge_exc_node_list == "overwrite": use exclude_param as-is
-
-                    n_exc_tries = 4
-                    for attempt in range(n_exc_tries):
-                        if attempt > 0:
-                            time.sleep(3)
-                        upd = subprocess.run(
-                            [
-                                "scontrol",
-                                "update",
-                                f"jobid={SLURM_JOB_ID}",
-                                f"ExcNodeList={effective_param}",
-                            ],
-                            capture_output=True,
-                            text=True,
-                        )
-                        upd_output = (upd.stdout.strip() + " " + upd.stderr.strip()).strip()
-                        if upd.returncode == 0 and not upd_output:
-                            _log.info(f"Updated ExcNodeList={effective_param} for job {SLURM_JOB_ID}")
-                            exclude_str = f"ExcNodeList updated to: {effective_param}"
-                            break
-                        # scontrol may return 0 but print an error/warning.
-                        # Verify the update by querying the job.
-                        # Compare expanded node sets since SLURM may compress the hostlist.
-                        verify = _query_scontrol_job(SLURM_JOB_ID)
-                        verify_excl = _get_job_exc_node_list(SLURM_JOB_ID, scontrol_output=verify) if verify else None
-                        if verify_excl and set(verify_excl.split(",")) == set(effective_param.split(",")):
-                            _log.info(
-                                f"Updated ExcNodeList={effective_param} for job {SLURM_JOB_ID}"
-                                f" (scontrol output: {upd_output!r})"
-                            )
-                            exclude_str = f"ExcNodeList updated to: {effective_param}"
-                            break
-                        _log.warning(
-                            f"ExcNodeList update attempt {attempt + 1}/{n_exc_tries} failed"
-                            f" (rc={upd.returncode}, output={upd_output!r})"
-                        )
+                    effective_param = _compute_effective_exclude_param(
+                        exclude_param,
+                        SLURM_JOB_ID,
+                        merge_exc_node_list,
+                        tracked_nodes=tracked_nodes,
+                        scontrol_output=scontrol_output,
+                        logger=_log,
+                    )
+                    if _apply_exc_node_list_update(SLURM_JOB_ID, effective_param, logger=_log):
+                        exclude_str = f"ExcNodeList updated to: {effective_param}"
                     else:
-                        _log.error(
-                            f"Failed to update ExcNodeList for job {SLURM_JOB_ID}"
-                            f" after {n_exc_tries} attempts."
-                            " The job may run on excluded nodes."
-                        )
                         exclude_str = (
-                            f"WARNING: Failed to update ExcNodeList"
-                            f" after {n_exc_tries} attempts."
+                            f"WARNING: Failed to update ExcNodeList."
                             " The job may run on excluded nodes."
                             " To manually fix run:\nscontrol update"
                             f" jobid={SLURM_JOB_ID}"

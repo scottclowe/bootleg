@@ -457,9 +457,13 @@ def main(
     # Use DDP
     # Don't need to use DDP for encoder because it is frozen
     # Add DDP wrapper for all classifier heads
-    classifiers_ddp = [
-        DistributedDataParallel(classifier, static_graph=True, bucket_cap_mb=100) for classifier in classifiers
-    ]
+    # Sentinel files detect NCCL abort (SIGABRT) during DDP init.
+    from src.slurm_node_tracker import ddp_init_sentinel
+
+    with ddp_init_sentinel():
+        classifiers_ddp = [
+            DistributedDataParallel(classifier, static_graph=True, bucket_cap_mb=100) for classifier in classifiers
+        ]
 
     # -- make wandb logger
     if use_wandb:

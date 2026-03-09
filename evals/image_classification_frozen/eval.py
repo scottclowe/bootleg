@@ -549,9 +549,13 @@ def main(
     # Use DDP
     # Don't need to use DDP for encoder because it is frozen
     # Add DDP wrapper for all classifier heads
-    classifiers_ddp = [
-        DistributedDataParallel(classifier, static_graph=True, bucket_cap_mb=100) for classifier in classifiers
-    ]
+    # Sentinel files detect NCCL abort (SIGABRT) during DDP init.
+    from src.slurm_node_tracker import ddp_init_sentinel
+
+    with ddp_init_sentinel():
+        classifiers_ddp = [
+            DistributedDataParallel(classifier, static_graph=True, bucket_cap_mb=100) for classifier in classifiers
+        ]
 
     # -- make wandb logger
     if use_wandb:
@@ -1433,7 +1437,10 @@ def _run_vtab_phase2(
         logger.info(f"Resumed phase 2 from epoch {start_epoch}")
 
     # DDP wrappers
-    phase2_ddp = [DistributedDataParallel(c, static_graph=True, bucket_cap_mb=100) for c in phase2_classifiers]
+    from src.slurm_node_tracker import ddp_init_sentinel
+
+    with ddp_init_sentinel():
+        phase2_ddp = [DistributedDataParallel(c, static_graph=True, bucket_cap_mb=100) for c in phase2_classifiers]
 
     # Phase 2 training loop
     for epoch in range(start_epoch, num_epochs):

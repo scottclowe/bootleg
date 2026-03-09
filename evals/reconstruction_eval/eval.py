@@ -449,8 +449,12 @@ def main(
         del checkpoint
 
     # DDP wrapper
+    # Sentinel files detect NCCL abort (SIGABRT) during DDP init.
+    from src.slurm_node_tracker import ddp_init_sentinel
+
     if world_size > 1:
-        decoder_ddp = DistributedDataParallel(decoder, static_graph=True)
+        with ddp_init_sentinel():
+            decoder_ddp = DistributedDataParallel(decoder, static_graph=True)
     else:
         decoder_ddp = decoder
 
