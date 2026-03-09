@@ -435,7 +435,7 @@ def main(
             classifier, weight_decay=ckwargs["wd_ref"], layer_decay=1.0, verbose=True
         )
 
-    lr_start = classifiers_kwargs[0]["lr_start"] * total_batch_size / LR_BASE_BATCH_SIZE
+    lr_start = float(classifiers_kwargs[0]["lr_start"]) * total_batch_size / LR_BASE_BATCH_SIZE
     optimizer = torch.optim.AdamW(param_groups, lr=lr_start)
     optimizers = [optimizer]
 
@@ -443,18 +443,20 @@ def main(
     wd_schedulers = []
     scalers = [] if use_grad_scaler else None
     for ckwargs in classifiers_kwargs:
-        T_max = int(ckwargs["ipe_scale"] * num_epochs * ipe)
-        warmup_steps = ckwargs["warmup"] * ipe
-        lr_start = ckwargs["lr_start"] * total_batch_size / LR_BASE_BATCH_SIZE
-        lr_ref = ckwargs["lr_ref"] * total_batch_size / LR_BASE_BATCH_SIZE
-        lr_final = ckwargs["lr_final"] * total_batch_size / LR_BASE_BATCH_SIZE
+        T_max = int(float(ckwargs["ipe_scale"]) * num_epochs * ipe)
+        warmup_steps = float(ckwargs["warmup"]) * ipe
+        lr_start = float(ckwargs["lr_start"]) * total_batch_size / LR_BASE_BATCH_SIZE
+        lr_ref = float(ckwargs["lr_ref"]) * total_batch_size / LR_BASE_BATCH_SIZE
+        lr_final = float(ckwargs["lr_final"]) * total_batch_size / LR_BASE_BATCH_SIZE
         schedulers.append(
             WarmupCosineSchedule(
                 optimizer, T_max=T_max, warmup_steps=warmup_steps, lr_start=lr_start, lr_ref=lr_ref, lr_final=lr_final
             )
         )
         wd_schedulers.append(
-            CosineWDSchedule(optimizer, T_max=T_max, wd_ref=ckwargs["wd_ref"], wd_final=ckwargs["wd_final"])
+            CosineWDSchedule(
+                optimizer, T_max=T_max, wd_ref=float(ckwargs["wd_ref"]), wd_final=float(ckwargs["wd_final"])
+            )
         )
         if use_grad_scaler:
             scalers.append(torch.amp.GradScaler("cuda"))
