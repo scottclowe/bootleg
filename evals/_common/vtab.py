@@ -28,10 +28,9 @@ VTAB_TASKS = {
         "image_key": "img",
         "num_classes": 100,
         "group": "natural",
-        "hflip": True,
     },
     "caltech101": {
-        "hf_dataset": "HuggingFaceM4/Caltech-101",
+        "hf_dataset": "dpdl-benchmark/caltech101",
         "hf_config": None,
         "train_split": "train",
         "test_split": "test",
@@ -39,7 +38,6 @@ VTAB_TASKS = {
         "image_key": "image",
         "num_classes": 102,
         "group": "natural",
-        "hflip": True,
     },
     "dtd": {
         "hf_dataset": "dtd",
@@ -50,7 +48,6 @@ VTAB_TASKS = {
         "image_key": "image",
         "num_classes": 47,
         "group": "natural",
-        "hflip": True,
     },
     "flowers102": {
         "hf_dataset": "nelorth/oxford-flowers",
@@ -61,7 +58,6 @@ VTAB_TASKS = {
         "image_key": "image",
         "num_classes": 102,
         "group": "natural",
-        "hflip": True,
     },
     "pets": {
         "hf_dataset": "timm/oxford-iiit-pet",
@@ -72,7 +68,6 @@ VTAB_TASKS = {
         "image_key": "image",
         "num_classes": 37,
         "group": "natural",
-        "hflip": True,
     },
     "sun397": {
         "hf_dataset": "tanganke/sun397",
@@ -83,7 +78,6 @@ VTAB_TASKS = {
         "image_key": "image",
         "num_classes": 397,
         "group": "natural",
-        "hflip": True,
     },
     "svhn": {
         "hf_dataset": "ufldl-stanford/svhn",
@@ -94,11 +88,10 @@ VTAB_TASKS = {
         "image_key": "image",
         "num_classes": 10,
         "group": "natural",
-        "hflip": True,
     },
     # Specialized
     "camelyon": {
-        "hf_dataset": "jxie/pcam",
+        "hf_dataset": "1aurent/PatchCamelyon",
         "hf_config": None,
         "train_split": "train",
         "test_split": "test",
@@ -106,7 +99,6 @@ VTAB_TASKS = {
         "image_key": "image",
         "num_classes": 2,
         "group": "specialized",
-        "hflip": True,
     },
     "eurosat": {
         "hf_dataset": "timm/eurosat-rgb",
@@ -117,7 +109,6 @@ VTAB_TASKS = {
         "image_key": "image",
         "num_classes": 10,
         "group": "specialized",
-        "hflip": True,
     },
     "resisc45": {
         "hf_dataset": "timm/resisc45",
@@ -128,107 +119,97 @@ VTAB_TASKS = {
         "image_key": "image",
         "num_classes": 45,
         "group": "specialized",
-        "hflip": True,
     },
     "retinopathy": {
-        "hf_dataset": "marmal88/skin_cancer",
+        "hf_dataset": "clip-benchmark/wds_vtab-diabetic_retinopathy",
         "hf_config": None,
         "train_split": "train",
         "test_split": "test",
-        "label_key": "dx",
-        "image_key": "image",
+        "label_key": "cls",
+        "image_key": "webp",
         "num_classes": 5,
         "group": "specialized",
-        "hflip": True,
     },
-    # Structured — hflip disabled because labels depend on spatial layout
+    # Structured
     "clevr_count": {
-        "hf_dataset": "leonardodalinky/clevr-count",
+        "hf_dataset": "dpdl-benchmark/clevr",
         "hf_config": None,
         "train_split": "train",
-        "test_split": "validation",
-        "label_key": "label",
+        "test_split": "test",
+        "label_key": "label_count",
         "image_key": "image",
         "num_classes": 8,
         "group": "structured",
-        "hflip": False,
     },
     "clevr_distance": {
-        "hf_dataset": "leonardodalinky/clevr-distance",
+        "hf_dataset": "dpdl-benchmark/clevr",
         "hf_config": None,
         "train_split": "train",
-        "test_split": "validation",
-        "label_key": "label",
+        "test_split": "test",
+        "label_key": "label_distance",
         "image_key": "image",
         "num_classes": 6,
         "group": "structured",
-        "hflip": False,
     },
     "dsprites_location": {
-        "hf_dataset": "leonardodalinky/dsprites-location",
+        "hf_dataset": "dpdl-benchmark/dsprites",
         "hf_config": None,
         "train_split": "train",
-        "test_split": "test",
-        "label_key": "label",
+        "test_split": None,
+        "label_key": "label_x_position_16",
         "image_key": "image",
         "num_classes": 16,
         "group": "structured",
-        "hflip": False,
     },
     "dsprites_orientation": {
-        "hf_dataset": "leonardodalinky/dsprites-orientation",
+        "hf_dataset": "dpdl-benchmark/dsprites",
         "hf_config": None,
         "train_split": "train",
-        "test_split": "test",
-        "label_key": "label",
+        "test_split": None,
+        "label_key": "label_orientation_16",
         "image_key": "image",
         "num_classes": 16,
         "group": "structured",
-        "hflip": False,
     },
     "smallnorb_azimuth": {
-        "hf_dataset": "leonardodalinky/smallnorb-azimuth",
+        "hf_dataset": "clip-benchmark/wds_vtab-smallnorb_label_azimuth",
         "hf_config": None,
         "train_split": "train",
         "test_split": "test",
-        "label_key": "label",
-        "image_key": "image",
+        "label_key": "cls",
+        "image_key": "webp",
         "num_classes": 18,
         "group": "structured",
-        "hflip": False,
     },
     "smallnorb_elevation": {
-        "hf_dataset": "leonardodalinky/smallnorb-elevation",
+        "hf_dataset": "clip-benchmark/wds_vtab-smallnorb_label_elevation",
         "hf_config": None,
         "train_split": "train",
         "test_split": "test",
-        "label_key": "label",
-        "image_key": "image",
+        "label_key": "cls",
+        "image_key": "webp",
         "num_classes": 9,
         "group": "structured",
-        "hflip": False,
     },
     "dmlab": {
-        "hf_dataset": "leonardodalinky/dmlab",
+        "hf_dataset": "dpdl-benchmark/dmlab",
         "hf_config": None,
         "train_split": "train",
-        "test_split": "validation",
+        "test_split": "test",
         "label_key": "label",
         "image_key": "image",
         "num_classes": 6,
         "group": "structured",
-        "hflip": False,
     },
     "kitti_distance": {
-        "hf_dataset": "leonardodalinky/kitti-distance",
+        "hf_dataset": "dpdl-benchmark/kitti",
         "hf_config": None,
         "train_split": "train",
         "test_split": "test",
-        "label_key": "label",
+        "label_key": "label_distance",
         "image_key": "image",
         "num_classes": 4,
         "group": "structured",
-        "hflip": False,
     },
 }
 
@@ -248,7 +229,7 @@ class VTABDataset(Dataset):
     def __getitem__(self, index):
         item = self.dataset[index]
         image = item[self.image_key].convert("RGB")
-        label = item[self.label_key]
+        label = int(item[self.label_key])
 
         if self.transform is not None:
             image = self.transform(image)
@@ -313,13 +294,23 @@ def load_vtab_task(task_name, transform, num_train=800, num_val=200, seed=42):
     val_dataset = Subset(full_dataset, list(range(actual_train, actual_train + actual_val)))
 
     # Load test split
-    try:
-        ds_test = load_dataset(task["hf_dataset"], split=task["test_split"], trust_remote_code=True, **kwargs)
-        test_dataset = VTABDataset(ds_test, task["image_key"], task["label_key"], transform)
-        logger.info(f"  Test split: {len(ds_test)} samples")
-    except Exception as e:
-        logger.warning(f"  No test split for {task_name}: {e}. Using val as test.")
-        test_dataset = val_dataset
+    if task["test_split"] is None:
+        # No separate test split — hold out a portion of the remaining train data
+        remaining_indices = [i for i in range(len(ds)) if i not in set(indices)]
+        rng2 = np.random.RandomState(seed + 1)
+        if len(remaining_indices) > 10000:
+            remaining_indices = sorted(rng2.choice(remaining_indices, 10000, replace=False).tolist())
+        ds_test_subset = ds.select(remaining_indices)
+        test_dataset = VTABDataset(ds_test_subset, task["image_key"], task["label_key"], transform)
+        logger.info(f"  Test split (held-out from train): {len(test_dataset)} samples")
+    else:
+        try:
+            ds_test = load_dataset(task["hf_dataset"], split=task["test_split"], trust_remote_code=True, **kwargs)
+            test_dataset = VTABDataset(ds_test, task["image_key"], task["label_key"], transform)
+            logger.info(f"  Test split: {len(ds_test)} samples")
+        except Exception as e:
+            logger.warning(f"  No test split for {task_name}: {e}. Using val as test.")
+            test_dataset = val_dataset
 
     logger.info(f"  Train: {len(train_dataset)}, Val: {len(val_dataset)}, Test: {len(test_dataset)}")
 

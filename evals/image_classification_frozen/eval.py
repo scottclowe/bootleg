@@ -116,9 +116,9 @@ def main(
         args_data["num_classes"] = num_classes
         # VTAB doesn't use root_path/image_folder
         args_data.setdefault("root_path", "")
-        # Resolve hflip: YAML config overrides task default (None = use task default)
-        vtab_hflip_config = args_data.get("hflip", None)
-        vtab_hflip = vtab_hflip_config if vtab_hflip_config is not None else VTAB_TASKS[vtab_task_name]["hflip"]
+        # Standard VTAB-1k protocol: no augmentation (resize only, no hflip).
+        # YAML config can override with data.hflip: true if desired.
+        vtab_hflip = args_data.get("hflip", False)
         args_data["hflip"] = vtab_hflip
     else:
         num_classes = args_data["num_classes"]
@@ -875,7 +875,7 @@ def run_one_epoch(
 
         if itr == 0:
             logger.info(f"imgs input shape...........: {imgs_cpu.shape}")
-            logger.info(f"targets shape..............: {labels_cpu.shape}")
+            logger.info(f"targets shape..............: {getattr(labels_cpu, 'shape', len(labels_cpu))}")
 
         # Measure time taken to load the batch
         etime_data = time.time() - t_end_batch
@@ -1197,7 +1197,7 @@ class _TransformWrapper(torch.utils.data.Dataset):
         return image, label
 
 
-def _make_vtab_transform(resolution, normalization, training=False, hflip=True):
+def _make_vtab_transform(resolution, normalization, training=False, hflip=False):
     """Create a simple transform for VTAB tasks (no auto-augment)."""
     if normalization is None:
         normalization = DEFAULT_NORMALIZATION
@@ -1308,7 +1308,7 @@ def _run_vtab_phase2(
     total_batches,
     persistent_workers=True,
     use_multi_epochs_loader=False,
-    hflip=True,
+    hflip=False,
     criterion=None,
     mixup_fn=None,
     timeout=None,
