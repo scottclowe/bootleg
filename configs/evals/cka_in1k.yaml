@@ -15,9 +15,18 @@ data:
 
 cka:
   target_layers:
+  - 'tokenize.out'
   - 'block0.out'
+  - 'block1.out'
+  - 'block2.out'
   - 'block3.out'
+  - 'block4.out'
+  - 'block5.out'
+  - 'block6.out'
   - 'block7.out'
+  - 'block8.out'
+  - 'block9.out'
+  - 'block10.out'
   - 'block11.out'
   - 'final'
   standardization: "noop"
