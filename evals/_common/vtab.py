@@ -6,9 +6,8 @@ Expected at {root_path}/vtab-1k/{task_folder}/ with train800.txt etc.
 Download: pip install gdown && gdown 1yZKwiKdsBzTfBgnStRveYMokc7GMMd5p
 
 Supports copying data to node-local scratch (SLURM_TMPDIR) via per-task tar.gz
-archives for reliable I/O on cluster filesystems. Create the archives with::
-
-    cd ~/datasets/vtab-1k && for d in */; do tar czf "${d%/}.tar.gz" "$d"; done
+archives for reliable I/O on cluster filesystems. The archives are created
+automatically during download.
 """
 
 import logging
@@ -106,6 +105,7 @@ def download_vtab1k(dest_dir):
 
     Uses gdown to fetch the NOAH/RepAdapter zip from Google Drive and extracts
     it so that ``dest_dir/{task_folder}/train800.txt`` exists for all 19 tasks.
+    Also creates per-task tar.gz archives for efficient copy to node-local scratch.
 
     Uses a file lock to prevent concurrent downloads when multiple workers
     call this function simultaneously.
@@ -120,6 +120,7 @@ def download_vtab1k(dest_dir):
         raise RuntimeError("gdown is required to auto-download VTAB-1k data. Install it with: pip install gdown")
 
     import shutil
+    import tarfile
     import tempfile
     import zipfile
 
@@ -158,6 +159,18 @@ def download_vtab1k(dest_dir):
                     shutil.move(src, dst)
             else:
                 raise FileNotFoundError(f"Expected vtab-1k/ directory in zip, found: {os.listdir(tmp)}")
+
+        # Create per-task tar.gz archives for scratch-copy pipeline
+        logger.info("Creating per-task tar.gz archives...")
+        for item in sorted(os.listdir(dest_dir)):
+            item_path = os.path.join(dest_dir, item)
+            if not os.path.isdir(item_path):
+                continue
+            tgz_path = item_path + ".tar.gz"
+            if os.path.exists(tgz_path):
+                continue
+            with tarfile.open(tgz_path, "w:gz") as tar:
+                tar.add(item_path, arcname=item)
 
         logger.info(f"VTAB-1k data extracted to {dest_dir}")
 
@@ -269,9 +282,7 @@ def load_vtab_task(task_name, transform, vtab_data_path, copy_data=None):
 
     When ``copy_data`` is enabled (auto-detected from SLURM_TMPDIR by default),
     extracts a per-task tar.gz to node-local scratch for reliable I/O.
-    Create the archives with::
-
-        cd ~/datasets/vtab-1k && for d in */; do tar czf "${d%/}.tar.gz" "$d"; done
+    The tar.gz archives are created automatically during download.
 
     Args:
         task_name: Name of the VTAB task (key in VTAB_TASKS)
