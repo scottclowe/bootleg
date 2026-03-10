@@ -369,6 +369,13 @@ def main(
 
     classifiers_kwargs = classifiers_kwargs_use
 
+    if not classifiers:
+        raise RuntimeError(
+            "No valid classifiers could be created for this encoder."
+            " Check that the classifier_type in your config is compatible with"
+            " the encoder architecture (e.g., 'cls' requires an encoder with CLS tokens)."
+        )
+
     print(f"Using {len(classifiers)} classifiers with the following types:")
     print(classifiers)
 
