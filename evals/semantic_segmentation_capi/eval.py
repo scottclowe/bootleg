@@ -891,13 +891,15 @@ def main(
     folder = os.path.join(base_folder, eval_tag) if eval_tag is not None else base_folder
 
     # Auto-derive features_path from base_folder (not tag-specific folder)
-    # Filename encodes checkpoint_key (if not default) and remove_final_norm
+    # Filename encodes dataset (if not default ADE20K), checkpoint_key (if not
+    # default), and remove_final_norm
     features_path = args_eval.get("features_path", None)
     if features_path is None:
-        # Build filename: features[_<key>][_nonorm].pt
+        # Build filename: features[_<dataset>][_<key>][_nonorm].pt
+        ds_suffix = "" if dataset_name.lower() == "ade20k" else f"_{dataset_name.lower()}"
         key_suffix = "" if checkpoint_key == "target_encoder" else f"_{checkpoint_key}"
         norm_suffix = "_nonorm" if remove_final_norm else ""
-        features_fname = f"features{key_suffix}{norm_suffix}.pt"
+        features_fname = f"features{ds_suffix}{key_suffix}{norm_suffix}.pt"
         features_path = os.path.join(base_folder, features_fname)
     logger.info(f"Features path: {features_path}")
 
