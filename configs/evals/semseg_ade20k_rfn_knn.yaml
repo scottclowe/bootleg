@@ -41,6 +41,9 @@ classifiers_kwargs:
 # Feature standardization: StandardScaler or null
 standardization: StandardScaler
 
+# Do not cache extracted features to disk
+features_path: null
+
 # Labels to ignore during evaluation (unlabeled=255 for ADE20K)
 ignore_labels: [255]
 

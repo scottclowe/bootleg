@@ -892,19 +892,24 @@ def main(
 
     # Auto-derive features_path from base_folder (not tag-specific folder)
     # Filename encodes dataset (if not default ADE20K), checkpoint_key (if not
-    # default), and remove_final_norm
-    features_path = args_eval.get("features_path", None)
-    if features_path is None:
+    # default), and remove_final_norm.
+    # Set features_path to null in YAML to disable feature caching entirely.
+    _UNSET = object()
+    features_path = args_eval.get("features_path", _UNSET)
+    if features_path is _UNSET:
         # Build filename: features[_<dataset>][_<key>][_nonorm].pt
         ds_suffix = "" if dataset_name.lower() == "ade20k" else f"_{dataset_name.lower()}"
         key_suffix = "" if checkpoint_key == "target_encoder" else f"_{checkpoint_key}"
         norm_suffix = "_nonorm" if remove_final_norm else ""
         features_fname = f"features{ds_suffix}{key_suffix}{norm_suffix}.pt"
         features_path = os.path.join(base_folder, features_fname)
+    elif features_path is None:
+        # Explicitly set to null in config — disable feature caching
+        pass
     logger.info(f"Features path: {features_path}")
 
     # Check if we can skip model loading (when loading features from disk)
-    skip_model_loading = os.path.exists(features_path) and not extract_features_only
+    skip_model_loading = features_path is not None and os.path.exists(features_path) and not extract_features_only
 
     # Initialize model (skip if loading features from disk)
     encoder = None
