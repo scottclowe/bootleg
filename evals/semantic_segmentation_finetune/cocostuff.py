@@ -103,7 +103,9 @@ def _download_file(url, dest_path):
     import urllib.request
 
     logger.info(f"Downloading {url} ...")
-    urllib.request.urlretrieve(url, dest_path)
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    with urllib.request.urlopen(req) as response, open(dest_path, "wb") as out:
+        shutil.copyfileobj(response, out)
     logger.info(f"Downloaded to {dest_path}")
 
 
