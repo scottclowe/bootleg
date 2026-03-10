@@ -1,0 +1,48 @@
+# Semantic segmentation evaluation on Cityscapes - kNN only
+# Uses kNN classifier on frozen patch features (faster than full eval)
+# Methodology based on: https://github.com/facebookresearch/capi
+
+eval_name: semantic_segmentation_capi
+resume_checkpoint: true
+
+pretrain:
+  folder: /path/to/pretrained/model/
+  checkpoint: checkpoint.pth.tar
+  checkpoint_key: target_encoder
+  use_sdpa: true
+
+data:
+  dataset_name: Cityscapes
+  resolution: 224
+  batch_size: 128
+  num_workers: 16
+  persistent_workers: true
+
+optimization:
+  use_bfloat16: bfloat16
+
+encoder:
+  drop_path_rate: 0.0
+  remove_final_norm: true
+
+# kNN only (faster evaluation)
+classifiers:
+  - knn
+
+# Classifier-specific kwargs
+classifiers_kwargs:
+  knn:
+    num_neighbors: [1, 3, 10, 30]
+    distance: ["cosine", "L2"]
+    dtype: float32
+    inference_bs: 1024
+    train_set_chunk_size: 262144
+
+# Feature standardization: StandardScaler or null
+standardization: StandardScaler
+
+# Labels to ignore during evaluation (unlabeled=255 for Cityscapes)
+ignore_labels: [255]
+
+logging:
+  use_wandb: true

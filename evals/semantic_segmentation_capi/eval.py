@@ -37,6 +37,7 @@ from evals._common.helper import init_model
 from evals._common.third_party import load_pretrained_model as load_third_party_model
 from evals._common.utils import resample_abs_pos_embed
 from evals.semantic_segmentation_finetune.ade20k import IGNORE_CLASS_INDEX, get_ADE
+from evals.semantic_segmentation_finetune.cityscapes import get_cityscapes
 from src.utils.checkpoint import safe_torch_save
 from src.utils.diagnostics import log_gpu_diagnostics
 from src.utils.distributed import init_distributed
@@ -819,10 +820,6 @@ def main(
     args_data = args_eval["data"]
     num_workers = args_data.get("num_workers", 4)
     dataset_name = args_data["dataset_name"] = args_data.get("dataset_name", "ADE20k")
-    if dataset_name.lower() != "ade20k":
-        raise ValueError(
-            f"Only ADE20k dataset is supported for CAPI segmentation eval, but {dataset_name} was requested."
-        )
     resolution = args_data["resolution"] = args_data.get("resolution", args_data.get("crop_size", 224))
     batch_size = args_data.get("batch_size", 128)
     persistent_workers = args_data.get("persistent_workers", True)
@@ -980,11 +977,17 @@ def main(
 
     if not skip_model_loading:
         # For CAPI methodology, we use the validation set for hyperparameter tuning
-        # and test on the validation set (ADE20K doesn't have a separate test set)
+        # and test on the validation set (ADE20K/Cityscapes don't have a separate test set)
         # We split the training set for train/val
 
-        # Get full training set
-        train_loader_full = get_ADE(
+        # Select dataset loader based on dataset_name
+        if dataset_name.lower() == "cityscapes":
+            get_dataset_fn = get_cityscapes
+        else:
+            get_dataset_fn = get_ADE
+
+        # Get full training set (no augmentation for feature extraction)
+        train_loader_full = get_dataset_fn(
             is_train=True,
             img_size=resolution,
             batch_size=batch_size,
@@ -992,7 +995,7 @@ def main(
             persistent_workers=persistent_workers,
             world_size=world_size,
             rank=rank,
-            augmentation_args={"scale_limit": (1.0, 1.0), "hflip_prob": 0.0},  # No augmentation for feature extraction
+            augmentation_args={"scale_limit": (1.0, 1.0), "hflip_prob": 0.0},
             copy_data=copy_data,
         )
 
@@ -1043,8 +1046,8 @@ def main(
             drop_last=False,
         )
 
-        # Test set is the ADE20K validation split
-        test_loader = get_ADE(
+        # Test set is the validation split
+        test_loader = get_dataset_fn(
             is_train=False,
             img_size=resolution,
             batch_size=batch_size,
