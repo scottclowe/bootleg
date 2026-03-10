@@ -16,6 +16,8 @@ data:
   hflip_prob: 0.5
   grid_distort_prob: 0.0
   cutout_prob: 0.5
+  persistent_workers: true
+  use_multi_epochs_loader: ddp
 optimization:
   num_epochs: 20
   batch_size: 64

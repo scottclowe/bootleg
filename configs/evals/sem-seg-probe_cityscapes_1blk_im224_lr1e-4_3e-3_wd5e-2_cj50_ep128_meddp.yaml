@@ -8,14 +8,12 @@ data:
   dataset_name: Cityscapes
   num_workers: 16
   scale_limit: [0.5, 2.0]
-  brightness_shift: 0.0625
-  contrast_shift: 0.25
-  saturation_shift: 0.25
-  hue_shift: 0.035
   color_jitter_prob: 0.5
   hflip_prob: 0.5
   grid_distort_prob: 0.0
   cutout_prob: 0.5
+  persistent_workers: true
+  use_multi_epochs_loader: ddp
 optimization:
   num_epochs: 128
   batch_size: 64
@@ -26,55 +24,55 @@ encoder:
   remove_final_norm: true
 classifiers:
   - classifier_type: MaskTransformer
-    decoder_depth: 0
+    decoder_depth: 1
     decoder_drop_path_rate: 0.0
     decoder_dropout: 0.0
-    remove_prefix_first: true
+    remove_prefix_first: false
+    ipe_scale: 1.0
+    lr_final: 0.0
+    lr_ref: 0.0001
+    lr_start: 0.0
+    warmup: 5.0
+    wd_final: 0.05
+    wd_ref: 0.05
+  - classifier_type: MaskTransformer
+    decoder_depth: 1
+    decoder_drop_path_rate: 0.0
+    decoder_dropout: 0.0
+    remove_prefix_first: false
+    ipe_scale: 1.0
+    lr_final: 0.0
+    lr_ref: 0.0003
+    lr_start: 0.0
+    warmup: 5.0
+    wd_final: 0.05
+    wd_ref: 0.05
+  - classifier_type: MaskTransformer
+    decoder_depth: 1
+    decoder_drop_path_rate: 0.0
+    decoder_dropout: 0.0
+    remove_prefix_first: false
     ipe_scale: 1.0
     lr_final: 0.0
     lr_ref: 0.001
     lr_start: 0.0
     warmup: 5.0
-    wd_final: 0.0001
-    wd_ref: 0.0001
+    wd_final: 0.05
+    wd_ref: 0.05
   - classifier_type: MaskTransformer
-    decoder_depth: 0
+    decoder_depth: 1
     decoder_drop_path_rate: 0.0
     decoder_dropout: 0.0
-    remove_prefix_first: true
+    remove_prefix_first: false
     ipe_scale: 1.0
     lr_final: 0.0
     lr_ref: 0.003
     lr_start: 0.0
     warmup: 5.0
-    wd_final: 0.0001
-    wd_ref: 0.0001
-  - classifier_type: MaskTransformer
-    decoder_depth: 0
-    decoder_drop_path_rate: 0.0
-    decoder_dropout: 0.0
-    remove_prefix_first: true
-    ipe_scale: 1.0
-    lr_final: 0.0
-    lr_ref: 0.01
-    lr_start: 0.0
-    warmup: 5.0
-    wd_final: 0.0001
-    wd_ref: 0.0001
-  - classifier_type: MaskTransformer
-    decoder_depth: 0
-    decoder_drop_path_rate: 0.0
-    decoder_dropout: 0.0
-    remove_prefix_first: true
-    ipe_scale: 1.0
-    lr_final: 0.0
-    lr_ref: 0.03
-    lr_start: 0.0
-    warmup: 5.0
-    wd_final: 0.0001
-    wd_ref: 0.0001
+    wd_final: 0.05
+    wd_ref: 0.05
 pretrain:
-  checkpoint_key: encoder
+  checkpoint_key: target_encoder
   use_sdpa: true
   folder: checkpoints/in1k_vits16_ep300
-  checkpoint: model-latest.pth.tar
+  checkpoint: model-latest.pth.tar  # name of pretrained model file inside folder
