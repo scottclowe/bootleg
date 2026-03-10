@@ -40,6 +40,7 @@ from evals.image_classification_frozen.eval import (
 from evals.semantic_segmentation_finetune import segmentation
 from evals.semantic_segmentation_finetune.ade20k import IGNORE_CLASS_INDEX, get_ADE
 from evals.semantic_segmentation_finetune.cityscapes import get_cityscapes
+from evals.semantic_segmentation_finetune.cocostuff import get_cocostuff
 from evals.semantic_segmentation_finetune.eval import run_one_epoch
 from src.utils.checkpoint import safe_torch_save
 from src.utils.diagnostics import log_gpu_diagnostics
@@ -93,12 +94,17 @@ def main(
     args_data = args_eval["data"]
     num_workers = args_data["num_workers"]
     dataset_name = args_data["dataset_name"] = args_data.get("dataset_name", "ADE20k")
-    if dataset_name.lower() not in ("ade20k", "cityscapes"):
+    if dataset_name.lower() not in ("ade20k", "cityscapes", "cocostuff"):
         raise ValueError(
-            f"Only ADE20k and Cityscapes datasets are supported for semantic segmentation probing, "
+            f"Only ADE20k, Cityscapes, and COCOStuff datasets are supported for semantic segmentation probing, "
             f"but {dataset_name} was requested."
         )
-    default_num_classes = 150 if dataset_name.lower() == "ade20k" else 19
+    if dataset_name.lower() == "ade20k":
+        default_num_classes = 150
+    elif dataset_name.lower() == "cityscapes":
+        default_num_classes = 19
+    elif dataset_name.lower() == "cocostuff":
+        default_num_classes = 171
     num_classes = args_data["num_classes"] = args_data.get("num_classes", default_num_classes)
     resolution = args_data["resolution"] = args_data.get("resolution", args_data.get("crop_size", 512))
     persistent_workers = args_data["persistent_workers"] = args_data.get("persistent_workers", True)
@@ -394,7 +400,12 @@ def main(
     torch.manual_seed(global_seed + rank + start_epoch * world_size)
 
     # -- init data-loaders/samplers
-    get_dataset_fn = get_cityscapes if dataset_name.lower() == "cityscapes" else get_ADE
+    if dataset_name.lower() == "cityscapes":
+        get_dataset_fn = get_cityscapes
+    elif dataset_name.lower() == "cocostuff":
+        get_dataset_fn = get_cocostuff
+    else:
+        get_dataset_fn = get_ADE
     train_loader = get_dataset_fn(
         is_train=True,
         img_size=resolution,

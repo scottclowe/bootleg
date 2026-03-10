@@ -38,6 +38,7 @@ from evals._common.third_party import load_pretrained_model as load_third_party_
 from evals._common.utils import resample_abs_pos_embed
 from evals.semantic_segmentation_finetune.ade20k import IGNORE_CLASS_INDEX, get_ADE
 from evals.semantic_segmentation_finetune.cityscapes import get_cityscapes
+from evals.semantic_segmentation_finetune.cocostuff import get_cocostuff
 from src.utils.checkpoint import safe_torch_save
 from src.utils.diagnostics import log_gpu_diagnostics
 from src.utils.distributed import init_distributed
@@ -983,6 +984,8 @@ def main(
         # Select dataset loader based on dataset_name
         if dataset_name.lower() == "cityscapes":
             get_dataset_fn = get_cityscapes
+        elif dataset_name.lower() == "cocostuff":
+            get_dataset_fn = get_cocostuff
         else:
             get_dataset_fn = get_ADE
 
