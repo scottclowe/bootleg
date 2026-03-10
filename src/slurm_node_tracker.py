@@ -27,7 +27,16 @@ from typing import Dict, List, Optional, Tuple
 
 logger = logging.getLogger(__name__)
 
-_DEFAULT_STATE_FILE = Path.home() / ".slurm_node_failures.tsv"
+
+def _get_slurm_tracker_dir() -> Path:
+    """Return the base directory for SLURM tracker files.
+
+    Uses ``SLURM_TRACKER_DIR`` env var if set, otherwise ``Path.home()``.
+    """
+    return Path(os.environ.get("SLURM_TRACKER_DIR") or Path.home())
+
+
+_DEFAULT_STATE_FILE = _get_slurm_tracker_dir() / ".slurm_node_failures.tsv"
 _TSV_COLUMNS = ["timestamp", "status", "node", "job_id", "error_type"]
 
 
@@ -947,7 +956,7 @@ def _is_job_requeueable(job_id: str, scontrol_output: Optional[str] = None) -> O
     return None
 
 
-_DEFAULT_EMAIL_FILE = Path.home() / ".slurm_error_email"
+_DEFAULT_EMAIL_FILE = _get_slurm_tracker_dir() / ".slurm_error_email"
 
 
 def _resolve_email_address(job_id: str, scontrol_output: Optional[str] = None) -> Optional[str]:
@@ -1281,7 +1290,7 @@ def _get_job_state(job_id):
     return None
 
 
-_DDP_SENTINEL_DIR = Path.home() / ".slurm_ddp_sentinels"
+_DDP_SENTINEL_DIR = _get_slurm_tracker_dir() / ".slurm_ddp_sentinels"
 
 
 def write_ddp_sentinel():
