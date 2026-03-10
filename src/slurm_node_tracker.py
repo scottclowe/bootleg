@@ -1318,12 +1318,16 @@ def write_ddp_sentinel():
     if not job_id or local_rank != 0:
         return None
 
-    sentinel_dir = _DDP_SENTINEL_DIR
-    sentinel_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        sentinel_dir = _DDP_SENTINEL_DIR
+        sentinel_dir.mkdir(parents=True, exist_ok=True)
 
-    sentinel_file = sentinel_dir / f"{job_id}_{node}.sentinel"
-    sentinel_file.write_text(f"{datetime.now().isoformat()}\n")
-    return sentinel_file
+        sentinel_file = sentinel_dir / f"{job_id}_{node}.sentinel"
+        sentinel_file.write_text(f"{datetime.now().isoformat()}\n")
+        return sentinel_file
+    except Exception as exc:
+        logger.warning(f"Failed to write DDP sentinel: {exc}")
+        return None
 
 
 def remove_ddp_sentinel():
