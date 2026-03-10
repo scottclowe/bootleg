@@ -61,12 +61,19 @@ if [ ! -d "$TARGET_DIR/annotations/train2017" ] || [ ! -d "$TARGET_DIR/annotatio
     wget -q --show-progress -O "$TARGET_DIR/stuffthingmaps_trainval2017.zip" \
         http://calvin.inf.ed.ac.uk/wp-content/uploads/data/cocostuffdataset/stuffthingmaps_trainval2017.zip
     mkdir -p "$TARGET_DIR/annotations"
-    # The zip contains stuffthingmaps_trainval2017/{train2017,val2017}/ at its root
-    unzip -q "$TARGET_DIR/stuffthingmaps_trainval2017.zip" -d "$TARGET_DIR"
-    # Move from stuffthingmaps_trainval2017/ to annotations/ (use -n to avoid overwriting)
-    mv -n "$TARGET_DIR/stuffthingmaps_trainval2017/train2017" "$TARGET_DIR/annotations/train2017"
-    mv -n "$TARGET_DIR/stuffthingmaps_trainval2017/val2017" "$TARGET_DIR/annotations/val2017"
-    rm -rf "$TARGET_DIR/stuffthingmaps_trainval2017"
+    # Extract to a temp dir to handle both zip layouts:
+    #   wrapped: stuffthingmaps_trainval2017/{train2017,val2017}/
+    #   flat: {train2017,val2017}/
+    TMP_EXTRACT=$(mktemp -d "$TARGET_DIR/extract_XXXXXX")
+    unzip -q "$TARGET_DIR/stuffthingmaps_trainval2017.zip" -d "$TMP_EXTRACT"
+    if [ -d "$TMP_EXTRACT/stuffthingmaps_trainval2017" ]; then
+        EXTRACT_ROOT="$TMP_EXTRACT/stuffthingmaps_trainval2017"
+    else
+        EXTRACT_ROOT="$TMP_EXTRACT"
+    fi
+    mv -n "$EXTRACT_ROOT/train2017" "$TARGET_DIR/annotations/train2017"
+    mv -n "$EXTRACT_ROOT/val2017" "$TARGET_DIR/annotations/val2017"
+    rm -rf "$TMP_EXTRACT"
     rm "$TARGET_DIR/stuffthingmaps_trainval2017.zip"
     echo "Annotations downloaded."
 else

@@ -132,17 +132,24 @@ def _download_cocostuff(root_path):
         zip_path = os.path.join(root_path, "stuffthingmaps_trainval2017.zip")
         _download_file(_COCOSTUFF_ANNOTATIONS_URL, zip_path)
         logger.info(f"Extracting {zip_path} ...")
-        with zipfile.ZipFile(zip_path, "r") as zf:
-            zf.extractall(root_path)
-        # Move from stuffthingmaps_trainval2017/ to annotations/
-        extracted_dir = os.path.join(root_path, "stuffthingmaps_trainval2017")
-        os.makedirs(annotations_dir, exist_ok=True)
-        for split_name in ("train2017", "val2017"):
-            src = os.path.join(extracted_dir, split_name)
-            dst = os.path.join(annotations_dir, split_name)
-            if os.path.isdir(src) and not os.path.isdir(dst):
-                shutil.move(src, dst)
-        shutil.rmtree(extracted_dir, ignore_errors=True)
+        # The zip may extract as either:
+        #   {root}/stuffthingmaps_trainval2017/{train2017,val2017}/  (wrapped)
+        #   {root}/{train2017,val2017}/  (flat)
+        # Extract to a temp location to detect which layout we get.
+        import tempfile
+
+        with tempfile.TemporaryDirectory(dir=root_path) as tmp:
+            with zipfile.ZipFile(zip_path, "r") as zf:
+                zf.extractall(tmp)
+            os.makedirs(annotations_dir, exist_ok=True)
+            # Check for wrapped layout first
+            wrapped = os.path.join(tmp, "stuffthingmaps_trainval2017")
+            extract_root = wrapped if os.path.isdir(wrapped) else tmp
+            for split_name in ("train2017", "val2017"):
+                src = os.path.join(extract_root, split_name)
+                dst = os.path.join(annotations_dir, split_name)
+                if os.path.isdir(src) and not os.path.isdir(dst):
+                    shutil.move(src, dst)
         os.remove(zip_path)
 
     logger.info(f"COCO-Stuff 164k download complete at {root_path}")
