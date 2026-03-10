@@ -4,10 +4,17 @@ VTAB dataset definitions and loading utilities.
 Uses canonical preprocessed VTAB-1k data (NOAH/RepAdapter format).
 Expected at {root_path}/vtab-1k/{task_folder}/ with train800.txt etc.
 Download: pip install gdown && gdown 1yZKwiKdsBzTfBgnStRveYMokc7GMMd5p
+
+Supports copying data to node-local scratch (SLURM_TMPDIR) via per-task tar.gz
+archives for reliable I/O on cluster filesystems. Create the archives with::
+
+    cd ~/datasets/vtab-1k && for d in */; do tar czf "${d%/}.tar.gz" "$d"; done
 """
 
 import logging
 import os
+import subprocess
+import time
 
 from PIL import Image
 from torch.utils.data import Dataset
@@ -155,6 +162,90 @@ def download_vtab1k(dest_dir):
         logger.info(f"VTAB-1k data extracted to {dest_dir}")
 
 
+def _find_local_scratch():
+    """Find a node-local scratch directory for the current job."""
+    slurm_tmpdir = os.environ.get("SLURM_TMPDIR")
+    if slurm_tmpdir and os.path.isdir(slurm_tmpdir):
+        return slurm_tmpdir
+    tmpdir = os.environ.get("TMPDIR")
+    if tmpdir and tmpdir != "/tmp" and os.path.isdir(tmpdir):
+        return tmpdir
+    return None
+
+
+def _get_local_rank():
+    """Return the local rank within this node, or None if unavailable."""
+    for var in ("SLURM_LOCALID", "LOCAL_RANK"):
+        val = os.environ.get(var)
+        if val is not None:
+            return int(val)
+    return None
+
+
+def _copy_vtab_task_to_scratch(vtab_data_path, folder_name):
+    """Copy a single VTAB task to node-local scratch from a per-task tar.gz.
+
+    Looks for ``{vtab_data_path}/{folder_name}.tar.gz``.
+    Rank 0 extracts the archive; other ranks wait for a signal file.
+
+    Args:
+        vtab_data_path: Network path to the vtab-1k/ directory.
+        folder_name: Task folder name (e.g. ``"resisc45"``).
+
+    Returns:
+        Local scratch path to the extracted task directory,
+        or ``None`` if copy is not possible (no scratch, no tar.gz, etc.).
+    """
+    local_scratch = _find_local_scratch()
+    if local_scratch is None:
+        return None
+
+    tar_path = os.path.join(vtab_data_path, folder_name + ".tar.gz")
+    if not os.path.isfile(tar_path):
+        logger.info(f"No tar.gz archive at {tar_path}, reading from network path")
+        return None
+
+    target_dir = os.path.join(local_scratch, "vtab-1k", folder_name)
+    signal_path = os.path.join(local_scratch, "vtab-1k", folder_name + ".done")
+    local_rank = _get_local_rank()
+
+    if os.path.exists(signal_path):
+        logger.info(f"VTAB {folder_name} already on local scratch: {target_dir}")
+        return target_dir
+
+    if local_rank == 0 or local_rank is None:
+        # Check disk space before extracting.
+        # Estimate extracted size as 2x compressed size (JPEGs barely compress)
+        # to avoid reading the entire tar.gz over the network to sum member sizes.
+        import shutil
+
+        compressed_size = os.path.getsize(tar_path)
+        needed = compressed_size * 2
+        free = shutil.disk_usage(local_scratch).free
+        if free < needed:
+            logger.warning(
+                f"Not enough space on {local_scratch} to extract VTAB {folder_name} "
+                f"({free / 1e6:.0f} MB free, {needed / 1e6:.0f} MB estimated needed)"
+            )
+            return None
+
+        t0 = time.time()
+        extract_dir = os.path.join(local_scratch, "vtab-1k")
+        os.makedirs(extract_dir, exist_ok=True)
+        logger.info(f"Extracting {tar_path} to {extract_dir} ...")
+        subprocess.run(["tar", "xzf", tar_path, "-C", extract_dir], check=True)
+        with open(signal_path, "w") as f:
+            f.write("done\n")
+        logger.info(f"VTAB {folder_name} extracted to scratch in {time.time() - t0:.1f}s")
+    else:
+        logger.info(f"Rank {local_rank}: waiting for rank 0 to extract VTAB {folder_name} ...")
+        while not os.path.exists(signal_path):
+            time.sleep(1)
+        logger.info(f"Rank {local_rank}: VTAB {folder_name} ready on scratch")
+
+    return target_dir
+
+
 def _load_vtab_local(task_name, task_dir, transform):
     """Load a VTAB task from canonical preprocessed split files."""
     task = VTAB_TASKS[task_name]
@@ -168,7 +259,7 @@ def _load_vtab_local(task_name, task_dir, transform):
     return train_dataset, val_dataset, test_dataset, num_classes
 
 
-def load_vtab_task(task_name, transform, vtab_data_path):
+def load_vtab_task(task_name, transform, vtab_data_path, copy_data=None):
     """
     Load a VTAB task from the canonical preprocessed splits.
 
@@ -176,10 +267,17 @@ def load_vtab_task(task_name, transform, vtab_data_path):
     train800/val200/test splits. If the data is not found locally,
     attempts to auto-download it via gdown.
 
+    When ``copy_data`` is enabled (auto-detected from SLURM_TMPDIR by default),
+    extracts a per-task tar.gz to node-local scratch for reliable I/O.
+    Create the archives with::
+
+        cd ~/datasets/vtab-1k && for d in */; do tar czf "${d%/}.tar.gz" "$d"; done
+
     Args:
         task_name: Name of the VTAB task (key in VTAB_TASKS)
         transform: Image transform to apply
         vtab_data_path: Path to the vtab-1k/ directory with preprocessed data
+        copy_data: Whether to copy data to local scratch. None = auto-detect.
 
     Returns:
         (train_dataset, val_dataset, test_dataset, num_classes)
@@ -190,6 +288,8 @@ def load_vtab_task(task_name, transform, vtab_data_path):
     logger.info(f"Loading VTAB task: {task_name}")
 
     vtab_data_path = os.path.expanduser(vtab_data_path)
+
+    # Ensure canonical data exists on network path
     folder_name = VTAB_FOLDER_NAMES[task_name]
     task_dir = os.path.join(vtab_data_path, folder_name)
 
@@ -202,6 +302,15 @@ def load_vtab_task(task_name, transform, vtab_data_path):
             f"Download manually: pip install gdown && gdown {VTAB_1K_GDRIVE_ID} && "
             f"unzip vtab-1k.zip -d {os.path.dirname(vtab_data_path)}"
         )
+
+    # Try to copy to local scratch for reliable I/O
+    if copy_data is None:
+        copy_data = os.environ.get("SLURM_TMPDIR") is not None
+    if copy_data:
+        scratch_task_dir = _copy_vtab_task_to_scratch(vtab_data_path, folder_name)
+        if scratch_task_dir is not None:
+            logger.info(f"  Using local scratch data from {scratch_task_dir}")
+            return _load_vtab_local(task_name, scratch_task_dir, transform)
 
     logger.info(f"  Using canonical preprocessed data from {task_dir}")
     return _load_vtab_local(task_name, task_dir, transform)

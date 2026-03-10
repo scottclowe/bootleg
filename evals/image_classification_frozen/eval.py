@@ -433,6 +433,7 @@ def main(
             vtab_task_name,
             transform=None,
             vtab_data_path=vtab_data_path,
+            copy_data=copy_data,
         )
         vtab_test_dataset = vtab_test_ds  # Save for phase 2
 
