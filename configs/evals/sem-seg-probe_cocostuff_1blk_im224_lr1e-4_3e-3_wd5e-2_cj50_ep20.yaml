@@ -15,7 +15,7 @@ data:
   persistent_workers: true
   use_multi_epochs_loader: ddp
 optimization:
-  num_epochs: 128
+  num_epochs: 20
   batch_size: 64
   use_bfloat16: true
   label_smoothing: 0.0
