@@ -25,37 +25,17 @@ classifiers:
   - classifier_type: attentive
     ipe_scale: 1.0
     lr_final: 0.0
-    lr_ref: 0.0005
+    lr_ref: 0.0001
     lr_start: 0.0002
     num_heads: null
     num_probe_blocks: 1
     warmup: 5
-    wd_final: 0.008
-    wd_ref: 0.008
+    wd_final: 0.0003
+    wd_ref: 0.0003
   - classifier_type: attentive
     ipe_scale: 1.0
     lr_final: 0.0
-    lr_ref: 0.0005
-    lr_start: 0.0002
-    num_heads: null
-    num_probe_blocks: 1
-    warmup: 5
-    wd_final: 0.004
-    wd_ref: 0.004
-  - classifier_type: attentive
-    ipe_scale: 1.0
-    lr_final: 0.0
-    lr_ref: 0.0005
-    lr_start: 0.0002
-    num_heads: null
-    num_probe_blocks: 1
-    warmup: 5
-    wd_final: 0.002
-    wd_ref: 0.002
-  - classifier_type: attentive
-    ipe_scale: 1.0
-    lr_final: 0.0
-    lr_ref: 0.0005
+    lr_ref: 0.0001
     lr_start: 0.0002
     num_heads: null
     num_probe_blocks: 1
@@ -65,97 +45,47 @@ classifiers:
   - classifier_type: attentive
     ipe_scale: 1.0
     lr_final: 0.0
-    lr_ref: 0.0005
+    lr_ref: 0.0001
     lr_start: 0.0002
     num_heads: null
     num_probe_blocks: 1
     warmup: 5
-    wd_final: 0.0005
-    wd_ref: 0.0005
+    wd_final: 0.003
+    wd_ref: 0.003
   - classifier_type: attentive
     ipe_scale: 1.0
     lr_final: 0.0
-    lr_ref: 0.001
+    lr_ref: 0.0001
     lr_start: 0.0002
     num_heads: null
     num_probe_blocks: 1
     warmup: 5
-    wd_final: 0.008
-    wd_ref: 0.008
+    wd_final: 0.01
+    wd_ref: 0.01
   - classifier_type: attentive
     ipe_scale: 1.0
     lr_final: 0.0
-    lr_ref: 0.001
+    lr_ref: 0.0001
     lr_start: 0.0002
     num_heads: null
     num_probe_blocks: 1
     warmup: 5
-    wd_final: 0.004
-    wd_ref: 0.004
+    wd_final: 0.03
+    wd_ref: 0.03
   - classifier_type: attentive
     ipe_scale: 1.0
     lr_final: 0.0
-    lr_ref: 0.001
+    lr_ref: 0.0003
     lr_start: 0.0002
     num_heads: null
     num_probe_blocks: 1
     warmup: 5
-    wd_final: 0.002
-    wd_ref: 0.002
+    wd_final: 0.0003
+    wd_ref: 0.0003
   - classifier_type: attentive
     ipe_scale: 1.0
     lr_final: 0.0
-    lr_ref: 0.001
-    lr_start: 0.0002
-    num_heads: null
-    num_probe_blocks: 1
-    warmup: 5
-    wd_final: 0.001
-    wd_ref: 0.001
-  - classifier_type: attentive
-    ipe_scale: 1.0
-    lr_final: 0.0
-    lr_ref: 0.001
-    lr_start: 0.0002
-    num_heads: null
-    num_probe_blocks: 1
-    warmup: 5
-    wd_final: 0.0005
-    wd_ref: 0.0005
-  - classifier_type: attentive
-    ipe_scale: 1.0
-    lr_final: 0.0
-    lr_ref: 0.002
-    lr_start: 0.0002
-    num_heads: null
-    num_probe_blocks: 1
-    warmup: 5
-    wd_final: 0.008
-    wd_ref: 0.008
-  - classifier_type: attentive
-    ipe_scale: 1.0
-    lr_final: 0.0
-    lr_ref: 0.002
-    lr_start: 0.0002
-    num_heads: null
-    num_probe_blocks: 1
-    warmup: 5
-    wd_final: 0.004
-    wd_ref: 0.004
-  - classifier_type: attentive
-    ipe_scale: 1.0
-    lr_final: 0.0
-    lr_ref: 0.002
-    lr_start: 0.0002
-    num_heads: null
-    num_probe_blocks: 1
-    warmup: 5
-    wd_final: 0.002
-    wd_ref: 0.002
-  - classifier_type: attentive
-    ipe_scale: 1.0
-    lr_final: 0.0
-    lr_ref: 0.002
+    lr_ref: 0.0003
     lr_start: 0.0002
     num_heads: null
     num_probe_blocks: 1
@@ -165,97 +95,47 @@ classifiers:
   - classifier_type: attentive
     ipe_scale: 1.0
     lr_final: 0.0
-    lr_ref: 0.002
+    lr_ref: 0.0003
     lr_start: 0.0002
     num_heads: null
     num_probe_blocks: 1
     warmup: 5
-    wd_final: 0.0005
-    wd_ref: 0.0005
+    wd_final: 0.003
+    wd_ref: 0.003
   - classifier_type: attentive
     ipe_scale: 1.0
     lr_final: 0.0
-    lr_ref: 0.004
+    lr_ref: 0.0003
     lr_start: 0.0002
     num_heads: null
     num_probe_blocks: 1
     warmup: 5
-    wd_final: 0.008
-    wd_ref: 0.008
+    wd_final: 0.01
+    wd_ref: 0.01
   - classifier_type: attentive
     ipe_scale: 1.0
     lr_final: 0.0
-    lr_ref: 0.004
+    lr_ref: 0.0003
     lr_start: 0.0002
     num_heads: null
     num_probe_blocks: 1
     warmup: 5
-    wd_final: 0.004
-    wd_ref: 0.004
+    wd_final: 0.03
+    wd_ref: 0.03
   - classifier_type: attentive
     ipe_scale: 1.0
     lr_final: 0.0
-    lr_ref: 0.004
+    lr_ref: 0.001
     lr_start: 0.0002
     num_heads: null
     num_probe_blocks: 1
     warmup: 5
-    wd_final: 0.002
-    wd_ref: 0.002
+    wd_final: 0.0003
+    wd_ref: 0.0003
   - classifier_type: attentive
     ipe_scale: 1.0
     lr_final: 0.0
-    lr_ref: 0.004
-    lr_start: 0.0002
-    num_heads: null
-    num_probe_blocks: 1
-    warmup: 5
-    wd_final: 0.001
-    wd_ref: 0.001
-  - classifier_type: attentive
-    ipe_scale: 1.0
-    lr_final: 0.0
-    lr_ref: 0.004
-    lr_start: 0.0002
-    num_heads: null
-    num_probe_blocks: 1
-    warmup: 5
-    wd_final: 0.0005
-    wd_ref: 0.0005
-  - classifier_type: attentive
-    ipe_scale: 1.0
-    lr_final: 0.0
-    lr_ref: 0.008
-    lr_start: 0.0002
-    num_heads: null
-    num_probe_blocks: 1
-    warmup: 5
-    wd_final: 0.008
-    wd_ref: 0.008
-  - classifier_type: attentive
-    ipe_scale: 1.0
-    lr_final: 0.0
-    lr_ref: 0.008
-    lr_start: 0.0002
-    num_heads: null
-    num_probe_blocks: 1
-    warmup: 5
-    wd_final: 0.004
-    wd_ref: 0.004
-  - classifier_type: attentive
-    ipe_scale: 1.0
-    lr_final: 0.0
-    lr_ref: 0.008
-    lr_start: 0.0002
-    num_heads: null
-    num_probe_blocks: 1
-    warmup: 5
-    wd_final: 0.002
-    wd_ref: 0.002
-  - classifier_type: attentive
-    ipe_scale: 1.0
-    lr_final: 0.0
-    lr_ref: 0.008
+    lr_ref: 0.001
     lr_start: 0.0002
     num_heads: null
     num_probe_blocks: 1
@@ -265,51 +145,149 @@ classifiers:
   - classifier_type: attentive
     ipe_scale: 1.0
     lr_final: 0.0
-    lr_ref: 0.008
+    lr_ref: 0.001
     lr_start: 0.0002
     num_heads: null
     num_probe_blocks: 1
     warmup: 5
-    wd_final: 0.0005
-    wd_ref: 0.0005
-  - classifier_type: attpool
-    complete_block: false
+    wd_final: 0.003
+    wd_ref: 0.003
+  - classifier_type: attentive
     ipe_scale: 1.0
     lr_final: 0.0
-    lr_ref: 0.0005
+    lr_ref: 0.001
     lr_start: 0.0002
     num_heads: null
     num_probe_blocks: 1
     warmup: 5
-    wd_final: 0.008
-    wd_ref: 0.008
-  - classifier_type: attpool
-    complete_block: false
+    wd_final: 0.01
+    wd_ref: 0.01
+  - classifier_type: attentive
     ipe_scale: 1.0
     lr_final: 0.0
-    lr_ref: 0.0005
+    lr_ref: 0.001
     lr_start: 0.0002
     num_heads: null
     num_probe_blocks: 1
     warmup: 5
-    wd_final: 0.004
-    wd_ref: 0.004
-  - classifier_type: attpool
-    complete_block: false
+    wd_final: 0.03
+    wd_ref: 0.03
+  - classifier_type: attentive
     ipe_scale: 1.0
     lr_final: 0.0
-    lr_ref: 0.0005
+    lr_ref: 0.003
     lr_start: 0.0002
     num_heads: null
     num_probe_blocks: 1
     warmup: 5
-    wd_final: 0.002
-    wd_ref: 0.002
+    wd_final: 0.0003
+    wd_ref: 0.0003
+  - classifier_type: attentive
+    ipe_scale: 1.0
+    lr_final: 0.0
+    lr_ref: 0.003
+    lr_start: 0.0002
+    num_heads: null
+    num_probe_blocks: 1
+    warmup: 5
+    wd_final: 0.001
+    wd_ref: 0.001
+  - classifier_type: attentive
+    ipe_scale: 1.0
+    lr_final: 0.0
+    lr_ref: 0.003
+    lr_start: 0.0002
+    num_heads: null
+    num_probe_blocks: 1
+    warmup: 5
+    wd_final: 0.003
+    wd_ref: 0.003
+  - classifier_type: attentive
+    ipe_scale: 1.0
+    lr_final: 0.0
+    lr_ref: 0.003
+    lr_start: 0.0002
+    num_heads: null
+    num_probe_blocks: 1
+    warmup: 5
+    wd_final: 0.01
+    wd_ref: 0.01
+  - classifier_type: attentive
+    ipe_scale: 1.0
+    lr_final: 0.0
+    lr_ref: 0.003
+    lr_start: 0.0002
+    num_heads: null
+    num_probe_blocks: 1
+    warmup: 5
+    wd_final: 0.03
+    wd_ref: 0.03
+  - classifier_type: attentive
+    ipe_scale: 1.0
+    lr_final: 0.0
+    lr_ref: 0.01
+    lr_start: 0.0002
+    num_heads: null
+    num_probe_blocks: 1
+    warmup: 5
+    wd_final: 0.0003
+    wd_ref: 0.0003
+  - classifier_type: attentive
+    ipe_scale: 1.0
+    lr_final: 0.0
+    lr_ref: 0.01
+    lr_start: 0.0002
+    num_heads: null
+    num_probe_blocks: 1
+    warmup: 5
+    wd_final: 0.001
+    wd_ref: 0.001
+  - classifier_type: attentive
+    ipe_scale: 1.0
+    lr_final: 0.0
+    lr_ref: 0.01
+    lr_start: 0.0002
+    num_heads: null
+    num_probe_blocks: 1
+    warmup: 5
+    wd_final: 0.003
+    wd_ref: 0.003
+  - classifier_type: attentive
+    ipe_scale: 1.0
+    lr_final: 0.0
+    lr_ref: 0.01
+    lr_start: 0.0002
+    num_heads: null
+    num_probe_blocks: 1
+    warmup: 5
+    wd_final: 0.01
+    wd_ref: 0.01
+  - classifier_type: attentive
+    ipe_scale: 1.0
+    lr_final: 0.0
+    lr_ref: 0.01
+    lr_start: 0.0002
+    num_heads: null
+    num_probe_blocks: 1
+    warmup: 5
+    wd_final: 0.03
+    wd_ref: 0.03
   - classifier_type: attpool
     complete_block: false
     ipe_scale: 1.0
     lr_final: 0.0
-    lr_ref: 0.0005
+    lr_ref: 0.0001
+    lr_start: 0.0002
+    num_heads: null
+    num_probe_blocks: 1
+    warmup: 5
+    wd_final: 0.0003
+    wd_ref: 0.0003
+  - classifier_type: attpool
+    complete_block: false
+    ipe_scale: 1.0
+    lr_final: 0.0
+    lr_ref: 0.0001
     lr_start: 0.0002
     num_heads: null
     num_probe_blocks: 1
@@ -320,13 +298,90 @@ classifiers:
     complete_block: false
     ipe_scale: 1.0
     lr_final: 0.0
-    lr_ref: 0.0005
+    lr_ref: 0.0001
     lr_start: 0.0002
     num_heads: null
     num_probe_blocks: 1
     warmup: 5
-    wd_final: 0.0005
-    wd_ref: 0.0005
+    wd_final: 0.003
+    wd_ref: 0.003
+  - classifier_type: attpool
+    complete_block: false
+    ipe_scale: 1.0
+    lr_final: 0.0
+    lr_ref: 0.0001
+    lr_start: 0.0002
+    num_heads: null
+    num_probe_blocks: 1
+    warmup: 5
+    wd_final: 0.01
+    wd_ref: 0.01
+  - classifier_type: attpool
+    complete_block: false
+    ipe_scale: 1.0
+    lr_final: 0.0
+    lr_ref: 0.0001
+    lr_start: 0.0002
+    num_heads: null
+    num_probe_blocks: 1
+    warmup: 5
+    wd_final: 0.03
+    wd_ref: 0.03
+  - classifier_type: attpool
+    complete_block: false
+    ipe_scale: 1.0
+    lr_final: 0.0
+    lr_ref: 0.0003
+    lr_start: 0.0002
+    num_heads: null
+    num_probe_blocks: 1
+    warmup: 5
+    wd_final: 0.0003
+    wd_ref: 0.0003
+  - classifier_type: attpool
+    complete_block: false
+    ipe_scale: 1.0
+    lr_final: 0.0
+    lr_ref: 0.0003
+    lr_start: 0.0002
+    num_heads: null
+    num_probe_blocks: 1
+    warmup: 5
+    wd_final: 0.001
+    wd_ref: 0.001
+  - classifier_type: attpool
+    complete_block: false
+    ipe_scale: 1.0
+    lr_final: 0.0
+    lr_ref: 0.0003
+    lr_start: 0.0002
+    num_heads: null
+    num_probe_blocks: 1
+    warmup: 5
+    wd_final: 0.003
+    wd_ref: 0.003
+  - classifier_type: attpool
+    complete_block: false
+    ipe_scale: 1.0
+    lr_final: 0.0
+    lr_ref: 0.0003
+    lr_start: 0.0002
+    num_heads: null
+    num_probe_blocks: 1
+    warmup: 5
+    wd_final: 0.01
+    wd_ref: 0.01
+  - classifier_type: attpool
+    complete_block: false
+    ipe_scale: 1.0
+    lr_final: 0.0
+    lr_ref: 0.0003
+    lr_start: 0.0002
+    num_heads: null
+    num_probe_blocks: 1
+    warmup: 5
+    wd_final: 0.03
+    wd_ref: 0.03
   - classifier_type: attpool
     complete_block: false
     ipe_scale: 1.0
@@ -336,30 +391,8 @@ classifiers:
     num_heads: null
     num_probe_blocks: 1
     warmup: 5
-    wd_final: 0.008
-    wd_ref: 0.008
-  - classifier_type: attpool
-    complete_block: false
-    ipe_scale: 1.0
-    lr_final: 0.0
-    lr_ref: 0.001
-    lr_start: 0.0002
-    num_heads: null
-    num_probe_blocks: 1
-    warmup: 5
-    wd_final: 0.004
-    wd_ref: 0.004
-  - classifier_type: attpool
-    complete_block: false
-    ipe_scale: 1.0
-    lr_final: 0.0
-    lr_ref: 0.001
-    lr_start: 0.0002
-    num_heads: null
-    num_probe_blocks: 1
-    warmup: 5
-    wd_final: 0.002
-    wd_ref: 0.002
+    wd_final: 0.0003
+    wd_ref: 0.0003
   - classifier_type: attpool
     complete_block: false
     ipe_scale: 1.0
@@ -380,101 +413,46 @@ classifiers:
     num_heads: null
     num_probe_blocks: 1
     warmup: 5
-    wd_final: 0.0005
-    wd_ref: 0.0005
+    wd_final: 0.003
+    wd_ref: 0.003
   - classifier_type: attpool
     complete_block: false
     ipe_scale: 1.0
     lr_final: 0.0
-    lr_ref: 0.002
+    lr_ref: 0.001
     lr_start: 0.0002
     num_heads: null
     num_probe_blocks: 1
     warmup: 5
-    wd_final: 0.008
-    wd_ref: 0.008
+    wd_final: 0.01
+    wd_ref: 0.01
   - classifier_type: attpool
     complete_block: false
     ipe_scale: 1.0
     lr_final: 0.0
-    lr_ref: 0.002
+    lr_ref: 0.001
     lr_start: 0.0002
     num_heads: null
     num_probe_blocks: 1
     warmup: 5
-    wd_final: 0.004
-    wd_ref: 0.004
+    wd_final: 0.03
+    wd_ref: 0.03
   - classifier_type: attpool
     complete_block: false
     ipe_scale: 1.0
     lr_final: 0.0
-    lr_ref: 0.002
+    lr_ref: 0.003
     lr_start: 0.0002
     num_heads: null
     num_probe_blocks: 1
     warmup: 5
-    wd_final: 0.002
-    wd_ref: 0.002
+    wd_final: 0.0003
+    wd_ref: 0.0003
   - classifier_type: attpool
     complete_block: false
     ipe_scale: 1.0
     lr_final: 0.0
-    lr_ref: 0.002
-    lr_start: 0.0002
-    num_heads: null
-    num_probe_blocks: 1
-    warmup: 5
-    wd_final: 0.001
-    wd_ref: 0.001
-  - classifier_type: attpool
-    complete_block: false
-    ipe_scale: 1.0
-    lr_final: 0.0
-    lr_ref: 0.002
-    lr_start: 0.0002
-    num_heads: null
-    num_probe_blocks: 1
-    warmup: 5
-    wd_final: 0.0005
-    wd_ref: 0.0005
-  - classifier_type: attpool
-    complete_block: false
-    ipe_scale: 1.0
-    lr_final: 0.0
-    lr_ref: 0.004
-    lr_start: 0.0002
-    num_heads: null
-    num_probe_blocks: 1
-    warmup: 5
-    wd_final: 0.008
-    wd_ref: 0.008
-  - classifier_type: attpool
-    complete_block: false
-    ipe_scale: 1.0
-    lr_final: 0.0
-    lr_ref: 0.004
-    lr_start: 0.0002
-    num_heads: null
-    num_probe_blocks: 1
-    warmup: 5
-    wd_final: 0.004
-    wd_ref: 0.004
-  - classifier_type: attpool
-    complete_block: false
-    ipe_scale: 1.0
-    lr_final: 0.0
-    lr_ref: 0.004
-    lr_start: 0.0002
-    num_heads: null
-    num_probe_blocks: 1
-    warmup: 5
-    wd_final: 0.002
-    wd_ref: 0.002
-  - classifier_type: attpool
-    complete_block: false
-    ipe_scale: 1.0
-    lr_final: 0.0
-    lr_ref: 0.004
+    lr_ref: 0.003
     lr_start: 0.0002
     num_heads: null
     num_probe_blocks: 1
@@ -485,51 +463,51 @@ classifiers:
     complete_block: false
     ipe_scale: 1.0
     lr_final: 0.0
-    lr_ref: 0.004
+    lr_ref: 0.003
     lr_start: 0.0002
     num_heads: null
     num_probe_blocks: 1
     warmup: 5
-    wd_final: 0.0005
-    wd_ref: 0.0005
+    wd_final: 0.003
+    wd_ref: 0.003
   - classifier_type: attpool
     complete_block: false
     ipe_scale: 1.0
     lr_final: 0.0
-    lr_ref: 0.008
+    lr_ref: 0.003
     lr_start: 0.0002
     num_heads: null
     num_probe_blocks: 1
     warmup: 5
-    wd_final: 0.008
-    wd_ref: 0.008
+    wd_final: 0.01
+    wd_ref: 0.01
   - classifier_type: attpool
     complete_block: false
     ipe_scale: 1.0
     lr_final: 0.0
-    lr_ref: 0.008
+    lr_ref: 0.003
     lr_start: 0.0002
     num_heads: null
     num_probe_blocks: 1
     warmup: 5
-    wd_final: 0.004
-    wd_ref: 0.004
+    wd_final: 0.03
+    wd_ref: 0.03
   - classifier_type: attpool
     complete_block: false
     ipe_scale: 1.0
     lr_final: 0.0
-    lr_ref: 0.008
+    lr_ref: 0.01
     lr_start: 0.0002
     num_heads: null
     num_probe_blocks: 1
     warmup: 5
-    wd_final: 0.002
-    wd_ref: 0.002
+    wd_final: 0.0003
+    wd_ref: 0.0003
   - classifier_type: attpool
     complete_block: false
     ipe_scale: 1.0
     lr_final: 0.0
-    lr_ref: 0.008
+    lr_ref: 0.01
     lr_start: 0.0002
     num_heads: null
     num_probe_blocks: 1
@@ -540,49 +518,51 @@ classifiers:
     complete_block: false
     ipe_scale: 1.0
     lr_final: 0.0
-    lr_ref: 0.008
+    lr_ref: 0.01
     lr_start: 0.0002
     num_heads: null
     num_probe_blocks: 1
     warmup: 5
-    wd_final: 0.0005
-    wd_ref: 0.0005
+    wd_final: 0.003
+    wd_ref: 0.003
+  - classifier_type: attpool
+    complete_block: false
+    ipe_scale: 1.0
+    lr_final: 0.0
+    lr_ref: 0.01
+    lr_start: 0.0002
+    num_heads: null
+    num_probe_blocks: 1
+    warmup: 5
+    wd_final: 0.01
+    wd_ref: 0.01
+  - classifier_type: attpool
+    complete_block: false
+    ipe_scale: 1.0
+    lr_final: 0.0
+    lr_ref: 0.01
+    lr_start: 0.0002
+    num_heads: null
+    num_probe_blocks: 1
+    warmup: 5
+    wd_final: 0.03
+    wd_ref: 0.03
   - classifier_type: linear
     batchnorm_after_average: true
     batchnorm_before_average: false
     ipe_scale: 1.0
     lr_final: 0.0
-    lr_ref: 0.0005
+    lr_ref: 0.0001
     lr_start: 0.0002
     warmup: 5
-    wd_final: 0.008
-    wd_ref: 0.008
+    wd_final: 0.0003
+    wd_ref: 0.0003
   - classifier_type: linear
     batchnorm_after_average: true
     batchnorm_before_average: false
     ipe_scale: 1.0
     lr_final: 0.0
-    lr_ref: 0.0005
-    lr_start: 0.0002
-    warmup: 5
-    wd_final: 0.004
-    wd_ref: 0.004
-  - classifier_type: linear
-    batchnorm_after_average: true
-    batchnorm_before_average: false
-    ipe_scale: 1.0
-    lr_final: 0.0
-    lr_ref: 0.0005
-    lr_start: 0.0002
-    warmup: 5
-    wd_final: 0.002
-    wd_ref: 0.002
-  - classifier_type: linear
-    batchnorm_after_average: true
-    batchnorm_before_average: false
-    ipe_scale: 1.0
-    lr_final: 0.0
-    lr_ref: 0.0005
+    lr_ref: 0.0001
     lr_start: 0.0002
     warmup: 5
     wd_final: 0.001
@@ -592,11 +572,81 @@ classifiers:
     batchnorm_before_average: false
     ipe_scale: 1.0
     lr_final: 0.0
-    lr_ref: 0.0005
+    lr_ref: 0.0001
     lr_start: 0.0002
     warmup: 5
-    wd_final: 0.0005
-    wd_ref: 0.0005
+    wd_final: 0.003
+    wd_ref: 0.003
+  - classifier_type: linear
+    batchnorm_after_average: true
+    batchnorm_before_average: false
+    ipe_scale: 1.0
+    lr_final: 0.0
+    lr_ref: 0.0001
+    lr_start: 0.0002
+    warmup: 5
+    wd_final: 0.01
+    wd_ref: 0.01
+  - classifier_type: linear
+    batchnorm_after_average: true
+    batchnorm_before_average: false
+    ipe_scale: 1.0
+    lr_final: 0.0
+    lr_ref: 0.0001
+    lr_start: 0.0002
+    warmup: 5
+    wd_final: 0.03
+    wd_ref: 0.03
+  - classifier_type: linear
+    batchnorm_after_average: true
+    batchnorm_before_average: false
+    ipe_scale: 1.0
+    lr_final: 0.0
+    lr_ref: 0.0003
+    lr_start: 0.0002
+    warmup: 5
+    wd_final: 0.0003
+    wd_ref: 0.0003
+  - classifier_type: linear
+    batchnorm_after_average: true
+    batchnorm_before_average: false
+    ipe_scale: 1.0
+    lr_final: 0.0
+    lr_ref: 0.0003
+    lr_start: 0.0002
+    warmup: 5
+    wd_final: 0.001
+    wd_ref: 0.001
+  - classifier_type: linear
+    batchnorm_after_average: true
+    batchnorm_before_average: false
+    ipe_scale: 1.0
+    lr_final: 0.0
+    lr_ref: 0.0003
+    lr_start: 0.0002
+    warmup: 5
+    wd_final: 0.003
+    wd_ref: 0.003
+  - classifier_type: linear
+    batchnorm_after_average: true
+    batchnorm_before_average: false
+    ipe_scale: 1.0
+    lr_final: 0.0
+    lr_ref: 0.0003
+    lr_start: 0.0002
+    warmup: 5
+    wd_final: 0.01
+    wd_ref: 0.01
+  - classifier_type: linear
+    batchnorm_after_average: true
+    batchnorm_before_average: false
+    ipe_scale: 1.0
+    lr_final: 0.0
+    lr_ref: 0.0003
+    lr_start: 0.0002
+    warmup: 5
+    wd_final: 0.03
+    wd_ref: 0.03
   - classifier_type: linear
     batchnorm_after_average: true
     batchnorm_before_average: false
@@ -605,28 +655,8 @@ classifiers:
     lr_ref: 0.001
     lr_start: 0.0002
     warmup: 5
-    wd_final: 0.008
-    wd_ref: 0.008
-  - classifier_type: linear
-    batchnorm_after_average: true
-    batchnorm_before_average: false
-    ipe_scale: 1.0
-    lr_final: 0.0
-    lr_ref: 0.001
-    lr_start: 0.0002
-    warmup: 5
-    wd_final: 0.004
-    wd_ref: 0.004
-  - classifier_type: linear
-    batchnorm_after_average: true
-    batchnorm_before_average: false
-    ipe_scale: 1.0
-    lr_final: 0.0
-    lr_ref: 0.001
-    lr_start: 0.0002
-    warmup: 5
-    wd_final: 0.002
-    wd_ref: 0.002
+    wd_final: 0.0003
+    wd_ref: 0.0003
   - classifier_type: linear
     batchnorm_after_average: true
     batchnorm_before_average: false
@@ -645,44 +675,44 @@ classifiers:
     lr_ref: 0.001
     lr_start: 0.0002
     warmup: 5
-    wd_final: 0.0005
-    wd_ref: 0.0005
+    wd_final: 0.003
+    wd_ref: 0.003
   - classifier_type: linear
     batchnorm_after_average: true
     batchnorm_before_average: false
     ipe_scale: 1.0
     lr_final: 0.0
-    lr_ref: 0.002
+    lr_ref: 0.001
     lr_start: 0.0002
     warmup: 5
-    wd_final: 0.008
-    wd_ref: 0.008
+    wd_final: 0.01
+    wd_ref: 0.01
   - classifier_type: linear
     batchnorm_after_average: true
     batchnorm_before_average: false
     ipe_scale: 1.0
     lr_final: 0.0
-    lr_ref: 0.002
+    lr_ref: 0.001
     lr_start: 0.0002
     warmup: 5
-    wd_final: 0.004
-    wd_ref: 0.004
+    wd_final: 0.03
+    wd_ref: 0.03
   - classifier_type: linear
     batchnorm_after_average: true
     batchnorm_before_average: false
     ipe_scale: 1.0
     lr_final: 0.0
-    lr_ref: 0.002
+    lr_ref: 0.003
     lr_start: 0.0002
     warmup: 5
-    wd_final: 0.002
-    wd_ref: 0.002
+    wd_final: 0.0003
+    wd_ref: 0.0003
   - classifier_type: linear
     batchnorm_after_average: true
     batchnorm_before_average: false
     ipe_scale: 1.0
     lr_final: 0.0
-    lr_ref: 0.002
+    lr_ref: 0.003
     lr_start: 0.0002
     warmup: 5
     wd_final: 0.001
@@ -692,47 +722,47 @@ classifiers:
     batchnorm_before_average: false
     ipe_scale: 1.0
     lr_final: 0.0
-    lr_ref: 0.002
+    lr_ref: 0.003
     lr_start: 0.0002
     warmup: 5
-    wd_final: 0.0005
-    wd_ref: 0.0005
+    wd_final: 0.003
+    wd_ref: 0.003
   - classifier_type: linear
     batchnorm_after_average: true
     batchnorm_before_average: false
     ipe_scale: 1.0
     lr_final: 0.0
-    lr_ref: 0.004
+    lr_ref: 0.003
     lr_start: 0.0002
     warmup: 5
-    wd_final: 0.008
-    wd_ref: 0.008
+    wd_final: 0.01
+    wd_ref: 0.01
   - classifier_type: linear
     batchnorm_after_average: true
     batchnorm_before_average: false
     ipe_scale: 1.0
     lr_final: 0.0
-    lr_ref: 0.004
+    lr_ref: 0.003
     lr_start: 0.0002
     warmup: 5
-    wd_final: 0.004
-    wd_ref: 0.004
+    wd_final: 0.03
+    wd_ref: 0.03
   - classifier_type: linear
     batchnorm_after_average: true
     batchnorm_before_average: false
     ipe_scale: 1.0
     lr_final: 0.0
-    lr_ref: 0.004
+    lr_ref: 0.01
     lr_start: 0.0002
     warmup: 5
-    wd_final: 0.002
-    wd_ref: 0.002
+    wd_final: 0.0003
+    wd_ref: 0.0003
   - classifier_type: linear
     batchnorm_after_average: true
     batchnorm_before_average: false
     ipe_scale: 1.0
     lr_final: 0.0
-    lr_ref: 0.004
+    lr_ref: 0.01
     lr_start: 0.0002
     warmup: 5
     wd_final: 0.001
@@ -742,93 +772,45 @@ classifiers:
     batchnorm_before_average: false
     ipe_scale: 1.0
     lr_final: 0.0
-    lr_ref: 0.004
+    lr_ref: 0.01
     lr_start: 0.0002
     warmup: 5
-    wd_final: 0.0005
-    wd_ref: 0.0005
+    wd_final: 0.003
+    wd_ref: 0.003
   - classifier_type: linear
     batchnorm_after_average: true
     batchnorm_before_average: false
     ipe_scale: 1.0
     lr_final: 0.0
-    lr_ref: 0.008
+    lr_ref: 0.01
     lr_start: 0.0002
     warmup: 5
-    wd_final: 0.008
-    wd_ref: 0.008
+    wd_final: 0.01
+    wd_ref: 0.01
   - classifier_type: linear
     batchnorm_after_average: true
     batchnorm_before_average: false
     ipe_scale: 1.0
     lr_final: 0.0
-    lr_ref: 0.008
+    lr_ref: 0.01
     lr_start: 0.0002
     warmup: 5
-    wd_final: 0.004
-    wd_ref: 0.004
-  - classifier_type: linear
-    batchnorm_after_average: true
-    batchnorm_before_average: false
-    ipe_scale: 1.0
-    lr_final: 0.0
-    lr_ref: 0.008
-    lr_start: 0.0002
-    warmup: 5
-    wd_final: 0.002
-    wd_ref: 0.002
-  - classifier_type: linear
-    batchnorm_after_average: true
-    batchnorm_before_average: false
-    ipe_scale: 1.0
-    lr_final: 0.0
-    lr_ref: 0.008
-    lr_start: 0.0002
-    warmup: 5
-    wd_final: 0.001
-    wd_ref: 0.001
-  - classifier_type: linear
-    batchnorm_after_average: true
-    batchnorm_before_average: false
-    ipe_scale: 1.0
-    lr_final: 0.0
-    lr_ref: 0.008
-    lr_start: 0.0002
-    warmup: 5
-    wd_final: 0.0005
-    wd_ref: 0.0005
+    wd_final: 0.03
+    wd_ref: 0.03
   - classifier_type: cls
     norm: batchnorm
     ipe_scale: 1.0
     lr_final: 0.0
-    lr_ref: 0.0005
+    lr_ref: 0.0001
     lr_start: 0.0002
     warmup: 5
-    wd_final: 0.008
-    wd_ref: 0.008
+    wd_final: 0.0003
+    wd_ref: 0.0003
   - classifier_type: cls
     norm: batchnorm
     ipe_scale: 1.0
     lr_final: 0.0
-    lr_ref: 0.0005
-    lr_start: 0.0002
-    warmup: 5
-    wd_final: 0.004
-    wd_ref: 0.004
-  - classifier_type: cls
-    norm: batchnorm
-    ipe_scale: 1.0
-    lr_final: 0.0
-    lr_ref: 0.0005
-    lr_start: 0.0002
-    warmup: 5
-    wd_final: 0.002
-    wd_ref: 0.002
-  - classifier_type: cls
-    norm: batchnorm
-    ipe_scale: 1.0
-    lr_final: 0.0
-    lr_ref: 0.0005
+    lr_ref: 0.0001
     lr_start: 0.0002
     warmup: 5
     wd_final: 0.001
@@ -837,11 +819,74 @@ classifiers:
     norm: batchnorm
     ipe_scale: 1.0
     lr_final: 0.0
-    lr_ref: 0.0005
+    lr_ref: 0.0001
     lr_start: 0.0002
     warmup: 5
-    wd_final: 0.0005
-    wd_ref: 0.0005
+    wd_final: 0.003
+    wd_ref: 0.003
+  - classifier_type: cls
+    norm: batchnorm
+    ipe_scale: 1.0
+    lr_final: 0.0
+    lr_ref: 0.0001
+    lr_start: 0.0002
+    warmup: 5
+    wd_final: 0.01
+    wd_ref: 0.01
+  - classifier_type: cls
+    norm: batchnorm
+    ipe_scale: 1.0
+    lr_final: 0.0
+    lr_ref: 0.0001
+    lr_start: 0.0002
+    warmup: 5
+    wd_final: 0.03
+    wd_ref: 0.03
+  - classifier_type: cls
+    norm: batchnorm
+    ipe_scale: 1.0
+    lr_final: 0.0
+    lr_ref: 0.0003
+    lr_start: 0.0002
+    warmup: 5
+    wd_final: 0.0003
+    wd_ref: 0.0003
+  - classifier_type: cls
+    norm: batchnorm
+    ipe_scale: 1.0
+    lr_final: 0.0
+    lr_ref: 0.0003
+    lr_start: 0.0002
+    warmup: 5
+    wd_final: 0.001
+    wd_ref: 0.001
+  - classifier_type: cls
+    norm: batchnorm
+    ipe_scale: 1.0
+    lr_final: 0.0
+    lr_ref: 0.0003
+    lr_start: 0.0002
+    warmup: 5
+    wd_final: 0.003
+    wd_ref: 0.003
+  - classifier_type: cls
+    norm: batchnorm
+    ipe_scale: 1.0
+    lr_final: 0.0
+    lr_ref: 0.0003
+    lr_start: 0.0002
+    warmup: 5
+    wd_final: 0.01
+    wd_ref: 0.01
+  - classifier_type: cls
+    norm: batchnorm
+    ipe_scale: 1.0
+    lr_final: 0.0
+    lr_ref: 0.0003
+    lr_start: 0.0002
+    warmup: 5
+    wd_final: 0.03
+    wd_ref: 0.03
   - classifier_type: cls
     norm: batchnorm
     ipe_scale: 1.0
@@ -849,26 +894,8 @@ classifiers:
     lr_ref: 0.001
     lr_start: 0.0002
     warmup: 5
-    wd_final: 0.008
-    wd_ref: 0.008
-  - classifier_type: cls
-    norm: batchnorm
-    ipe_scale: 1.0
-    lr_final: 0.0
-    lr_ref: 0.001
-    lr_start: 0.0002
-    warmup: 5
-    wd_final: 0.004
-    wd_ref: 0.004
-  - classifier_type: cls
-    norm: batchnorm
-    ipe_scale: 1.0
-    lr_final: 0.0
-    lr_ref: 0.001
-    lr_start: 0.0002
-    warmup: 5
-    wd_final: 0.002
-    wd_ref: 0.002
+    wd_final: 0.0003
+    wd_ref: 0.0003
   - classifier_type: cls
     norm: batchnorm
     ipe_scale: 1.0
@@ -885,40 +912,40 @@ classifiers:
     lr_ref: 0.001
     lr_start: 0.0002
     warmup: 5
-    wd_final: 0.0005
-    wd_ref: 0.0005
+    wd_final: 0.003
+    wd_ref: 0.003
   - classifier_type: cls
     norm: batchnorm
     ipe_scale: 1.0
     lr_final: 0.0
-    lr_ref: 0.002
+    lr_ref: 0.001
     lr_start: 0.0002
     warmup: 5
-    wd_final: 0.008
-    wd_ref: 0.008
+    wd_final: 0.01
+    wd_ref: 0.01
   - classifier_type: cls
     norm: batchnorm
     ipe_scale: 1.0
     lr_final: 0.0
-    lr_ref: 0.002
+    lr_ref: 0.001
     lr_start: 0.0002
     warmup: 5
-    wd_final: 0.004
-    wd_ref: 0.004
+    wd_final: 0.03
+    wd_ref: 0.03
   - classifier_type: cls
     norm: batchnorm
     ipe_scale: 1.0
     lr_final: 0.0
-    lr_ref: 0.002
+    lr_ref: 0.003
     lr_start: 0.0002
     warmup: 5
-    wd_final: 0.002
-    wd_ref: 0.002
+    wd_final: 0.0003
+    wd_ref: 0.0003
   - classifier_type: cls
     norm: batchnorm
     ipe_scale: 1.0
     lr_final: 0.0
-    lr_ref: 0.002
+    lr_ref: 0.003
     lr_start: 0.0002
     warmup: 5
     wd_final: 0.001
@@ -927,43 +954,43 @@ classifiers:
     norm: batchnorm
     ipe_scale: 1.0
     lr_final: 0.0
-    lr_ref: 0.002
+    lr_ref: 0.003
     lr_start: 0.0002
     warmup: 5
-    wd_final: 0.0005
-    wd_ref: 0.0005
+    wd_final: 0.003
+    wd_ref: 0.003
   - classifier_type: cls
     norm: batchnorm
     ipe_scale: 1.0
     lr_final: 0.0
-    lr_ref: 0.004
+    lr_ref: 0.003
     lr_start: 0.0002
     warmup: 5
-    wd_final: 0.008
-    wd_ref: 0.008
+    wd_final: 0.01
+    wd_ref: 0.01
   - classifier_type: cls
     norm: batchnorm
     ipe_scale: 1.0
     lr_final: 0.0
-    lr_ref: 0.004
+    lr_ref: 0.003
     lr_start: 0.0002
     warmup: 5
-    wd_final: 0.004
-    wd_ref: 0.004
+    wd_final: 0.03
+    wd_ref: 0.03
   - classifier_type: cls
     norm: batchnorm
     ipe_scale: 1.0
     lr_final: 0.0
-    lr_ref: 0.004
+    lr_ref: 0.01
     lr_start: 0.0002
     warmup: 5
-    wd_final: 0.002
-    wd_ref: 0.002
+    wd_final: 0.0003
+    wd_ref: 0.0003
   - classifier_type: cls
     norm: batchnorm
     ipe_scale: 1.0
     lr_final: 0.0
-    lr_ref: 0.004
+    lr_ref: 0.01
     lr_start: 0.0002
     warmup: 5
     wd_final: 0.001
@@ -972,88 +999,43 @@ classifiers:
     norm: batchnorm
     ipe_scale: 1.0
     lr_final: 0.0
-    lr_ref: 0.004
+    lr_ref: 0.01
     lr_start: 0.0002
     warmup: 5
-    wd_final: 0.0005
-    wd_ref: 0.0005
+    wd_final: 0.003
+    wd_ref: 0.003
   - classifier_type: cls
     norm: batchnorm
     ipe_scale: 1.0
     lr_final: 0.0
-    lr_ref: 0.008
+    lr_ref: 0.01
     lr_start: 0.0002
     warmup: 5
-    wd_final: 0.008
-    wd_ref: 0.008
+    wd_final: 0.01
+    wd_ref: 0.01
   - classifier_type: cls
     norm: batchnorm
     ipe_scale: 1.0
     lr_final: 0.0
-    lr_ref: 0.008
+    lr_ref: 0.01
     lr_start: 0.0002
     warmup: 5
-    wd_final: 0.004
-    wd_ref: 0.004
-  - classifier_type: cls
-    norm: batchnorm
-    ipe_scale: 1.0
-    lr_final: 0.0
-    lr_ref: 0.008
-    lr_start: 0.0002
-    warmup: 5
-    wd_final: 0.002
-    wd_ref: 0.002
-  - classifier_type: cls
-    norm: batchnorm
-    ipe_scale: 1.0
-    lr_final: 0.0
-    lr_ref: 0.008
-    lr_start: 0.0002
-    warmup: 5
-    wd_final: 0.001
-    wd_ref: 0.001
-  - classifier_type: cls
-    norm: batchnorm
-    ipe_scale: 1.0
-    lr_final: 0.0
-    lr_ref: 0.008
-    lr_start: 0.0002
-    warmup: 5
-    wd_final: 0.0005
-    wd_ref: 0.0005
+    wd_final: 0.03
+    wd_ref: 0.03
   - classifier_type: cls+reg
     norm: batchnorm
     ipe_scale: 1.0
     lr_final: 0.0
-    lr_ref: 0.0005
+    lr_ref: 0.0001
     lr_start: 0.0002
     warmup: 5
-    wd_final: 0.008
-    wd_ref: 0.008
+    wd_final: 0.0003
+    wd_ref: 0.0003
   - classifier_type: cls+reg
     norm: batchnorm
     ipe_scale: 1.0
     lr_final: 0.0
-    lr_ref: 0.0005
-    lr_start: 0.0002
-    warmup: 5
-    wd_final: 0.004
-    wd_ref: 0.004
-  - classifier_type: cls+reg
-    norm: batchnorm
-    ipe_scale: 1.0
-    lr_final: 0.0
-    lr_ref: 0.0005
-    lr_start: 0.0002
-    warmup: 5
-    wd_final: 0.002
-    wd_ref: 0.002
-  - classifier_type: cls+reg
-    norm: batchnorm
-    ipe_scale: 1.0
-    lr_final: 0.0
-    lr_ref: 0.0005
+    lr_ref: 0.0001
     lr_start: 0.0002
     warmup: 5
     wd_final: 0.001
@@ -1062,11 +1044,74 @@ classifiers:
     norm: batchnorm
     ipe_scale: 1.0
     lr_final: 0.0
-    lr_ref: 0.0005
+    lr_ref: 0.0001
     lr_start: 0.0002
     warmup: 5
-    wd_final: 0.0005
-    wd_ref: 0.0005
+    wd_final: 0.003
+    wd_ref: 0.003
+  - classifier_type: cls+reg
+    norm: batchnorm
+    ipe_scale: 1.0
+    lr_final: 0.0
+    lr_ref: 0.0001
+    lr_start: 0.0002
+    warmup: 5
+    wd_final: 0.01
+    wd_ref: 0.01
+  - classifier_type: cls+reg
+    norm: batchnorm
+    ipe_scale: 1.0
+    lr_final: 0.0
+    lr_ref: 0.0001
+    lr_start: 0.0002
+    warmup: 5
+    wd_final: 0.03
+    wd_ref: 0.03
+  - classifier_type: cls+reg
+    norm: batchnorm
+    ipe_scale: 1.0
+    lr_final: 0.0
+    lr_ref: 0.0003
+    lr_start: 0.0002
+    warmup: 5
+    wd_final: 0.0003
+    wd_ref: 0.0003
+  - classifier_type: cls+reg
+    norm: batchnorm
+    ipe_scale: 1.0
+    lr_final: 0.0
+    lr_ref: 0.0003
+    lr_start: 0.0002
+    warmup: 5
+    wd_final: 0.001
+    wd_ref: 0.001
+  - classifier_type: cls+reg
+    norm: batchnorm
+    ipe_scale: 1.0
+    lr_final: 0.0
+    lr_ref: 0.0003
+    lr_start: 0.0002
+    warmup: 5
+    wd_final: 0.003
+    wd_ref: 0.003
+  - classifier_type: cls+reg
+    norm: batchnorm
+    ipe_scale: 1.0
+    lr_final: 0.0
+    lr_ref: 0.0003
+    lr_start: 0.0002
+    warmup: 5
+    wd_final: 0.01
+    wd_ref: 0.01
+  - classifier_type: cls+reg
+    norm: batchnorm
+    ipe_scale: 1.0
+    lr_final: 0.0
+    lr_ref: 0.0003
+    lr_start: 0.0002
+    warmup: 5
+    wd_final: 0.03
+    wd_ref: 0.03
   - classifier_type: cls+reg
     norm: batchnorm
     ipe_scale: 1.0
@@ -1074,26 +1119,8 @@ classifiers:
     lr_ref: 0.001
     lr_start: 0.0002
     warmup: 5
-    wd_final: 0.008
-    wd_ref: 0.008
-  - classifier_type: cls+reg
-    norm: batchnorm
-    ipe_scale: 1.0
-    lr_final: 0.0
-    lr_ref: 0.001
-    lr_start: 0.0002
-    warmup: 5
-    wd_final: 0.004
-    wd_ref: 0.004
-  - classifier_type: cls+reg
-    norm: batchnorm
-    ipe_scale: 1.0
-    lr_final: 0.0
-    lr_ref: 0.001
-    lr_start: 0.0002
-    warmup: 5
-    wd_final: 0.002
-    wd_ref: 0.002
+    wd_final: 0.0003
+    wd_ref: 0.0003
   - classifier_type: cls+reg
     norm: batchnorm
     ipe_scale: 1.0
@@ -1110,85 +1137,40 @@ classifiers:
     lr_ref: 0.001
     lr_start: 0.0002
     warmup: 5
-    wd_final: 0.0005
-    wd_ref: 0.0005
+    wd_final: 0.003
+    wd_ref: 0.003
   - classifier_type: cls+reg
     norm: batchnorm
     ipe_scale: 1.0
     lr_final: 0.0
-    lr_ref: 0.002
+    lr_ref: 0.001
     lr_start: 0.0002
     warmup: 5
-    wd_final: 0.008
-    wd_ref: 0.008
+    wd_final: 0.01
+    wd_ref: 0.01
   - classifier_type: cls+reg
     norm: batchnorm
     ipe_scale: 1.0
     lr_final: 0.0
-    lr_ref: 0.002
+    lr_ref: 0.001
     lr_start: 0.0002
     warmup: 5
-    wd_final: 0.004
-    wd_ref: 0.004
+    wd_final: 0.03
+    wd_ref: 0.03
   - classifier_type: cls+reg
     norm: batchnorm
     ipe_scale: 1.0
     lr_final: 0.0
-    lr_ref: 0.002
+    lr_ref: 0.003
     lr_start: 0.0002
     warmup: 5
-    wd_final: 0.002
-    wd_ref: 0.002
+    wd_final: 0.0003
+    wd_ref: 0.0003
   - classifier_type: cls+reg
     norm: batchnorm
     ipe_scale: 1.0
     lr_final: 0.0
-    lr_ref: 0.002
-    lr_start: 0.0002
-    warmup: 5
-    wd_final: 0.001
-    wd_ref: 0.001
-  - classifier_type: cls+reg
-    norm: batchnorm
-    ipe_scale: 1.0
-    lr_final: 0.0
-    lr_ref: 0.002
-    lr_start: 0.0002
-    warmup: 5
-    wd_final: 0.0005
-    wd_ref: 0.0005
-  - classifier_type: cls+reg
-    norm: batchnorm
-    ipe_scale: 1.0
-    lr_final: 0.0
-    lr_ref: 0.004
-    lr_start: 0.0002
-    warmup: 5
-    wd_final: 0.008
-    wd_ref: 0.008
-  - classifier_type: cls+reg
-    norm: batchnorm
-    ipe_scale: 1.0
-    lr_final: 0.0
-    lr_ref: 0.004
-    lr_start: 0.0002
-    warmup: 5
-    wd_final: 0.004
-    wd_ref: 0.004
-  - classifier_type: cls+reg
-    norm: batchnorm
-    ipe_scale: 1.0
-    lr_final: 0.0
-    lr_ref: 0.004
-    lr_start: 0.0002
-    warmup: 5
-    wd_final: 0.002
-    wd_ref: 0.002
-  - classifier_type: cls+reg
-    norm: batchnorm
-    ipe_scale: 1.0
-    lr_final: 0.0
-    lr_ref: 0.004
+    lr_ref: 0.003
     lr_start: 0.0002
     warmup: 5
     wd_final: 0.001
@@ -1197,43 +1179,43 @@ classifiers:
     norm: batchnorm
     ipe_scale: 1.0
     lr_final: 0.0
-    lr_ref: 0.004
+    lr_ref: 0.003
     lr_start: 0.0002
     warmup: 5
-    wd_final: 0.0005
-    wd_ref: 0.0005
+    wd_final: 0.003
+    wd_ref: 0.003
   - classifier_type: cls+reg
     norm: batchnorm
     ipe_scale: 1.0
     lr_final: 0.0
-    lr_ref: 0.008
+    lr_ref: 0.003
     lr_start: 0.0002
     warmup: 5
-    wd_final: 0.008
-    wd_ref: 0.008
+    wd_final: 0.01
+    wd_ref: 0.01
   - classifier_type: cls+reg
     norm: batchnorm
     ipe_scale: 1.0
     lr_final: 0.0
-    lr_ref: 0.008
+    lr_ref: 0.003
     lr_start: 0.0002
     warmup: 5
-    wd_final: 0.004
-    wd_ref: 0.004
+    wd_final: 0.03
+    wd_ref: 0.03
   - classifier_type: cls+reg
     norm: batchnorm
     ipe_scale: 1.0
     lr_final: 0.0
-    lr_ref: 0.008
+    lr_ref: 0.01
     lr_start: 0.0002
     warmup: 5
-    wd_final: 0.002
-    wd_ref: 0.002
+    wd_final: 0.0003
+    wd_ref: 0.0003
   - classifier_type: cls+reg
     norm: batchnorm
     ipe_scale: 1.0
     lr_final: 0.0
-    lr_ref: 0.008
+    lr_ref: 0.01
     lr_start: 0.0002
     warmup: 5
     wd_final: 0.001
@@ -1242,11 +1224,29 @@ classifiers:
     norm: batchnorm
     ipe_scale: 1.0
     lr_final: 0.0
-    lr_ref: 0.008
+    lr_ref: 0.01
     lr_start: 0.0002
     warmup: 5
-    wd_final: 0.0005
-    wd_ref: 0.0005
+    wd_final: 0.003
+    wd_ref: 0.003
+  - classifier_type: cls+reg
+    norm: batchnorm
+    ipe_scale: 1.0
+    lr_final: 0.0
+    lr_ref: 0.01
+    lr_start: 0.0002
+    warmup: 5
+    wd_final: 0.01
+    wd_ref: 0.01
+  - classifier_type: cls+reg
+    norm: batchnorm
+    ipe_scale: 1.0
+    lr_final: 0.0
+    lr_ref: 0.01
+    lr_start: 0.0002
+    warmup: 5
+    wd_final: 0.03
+    wd_ref: 0.03
 pretrain:
   checkpoint_key: target_encoder
   use_sdpa: true
