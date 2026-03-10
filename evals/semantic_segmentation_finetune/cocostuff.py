@@ -99,13 +99,9 @@ _COCOSTUFF_ANNOTATIONS_URL = (
 
 
 def _download_file(url, dest_path):
-    """Download a file using urllib with progress logging."""
-    import urllib.request
-
+    """Download a file using wget subprocess."""
     logger.info(f"Downloading {url} ...")
-    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-    with urllib.request.urlopen(req) as response, open(dest_path, "wb") as out:
-        shutil.copyfileobj(response, out)
+    subprocess.run(["wget", "-q", "--show-progress", "-O", dest_path, url], check=True)
     logger.info(f"Downloaded to {dest_path}")
 
 
