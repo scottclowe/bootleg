@@ -912,85 +912,118 @@ def run_one_epoch(
             [s.step() for s in schedulers]
             [wds.step() for wds in wd_schedulers]
 
+        start = torch.cuda.Event(enable_timing=True)
+        encoder_end = torch.cuda.Event(enable_timing=True)
+
         with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
             imgs, labels = imgs_cpu.to(device, non_blocking=True), labels_cpu.to(device, non_blocking=True)
             if mixup_fn is not None:
                 imgs, labels = mixup_fn(imgs, labels)
 
             with nullcontext() if training and finetuning else torch.no_grad():
-                start = torch.cuda.Event(enable_timing=True)
-                encoder_end = torch.cuda.Event(enable_timing=True)
-                classifier_end = torch.cuda.Event(enable_timing=True)
                 start.record()
                 features = encoder(imgs, **encoder_kwargs)
                 encoder_end.record()
                 torch.cuda.synchronize()
                 if itr == 0:
                     logger.info(f"encoder output shape.......: {features.shape}")
-            with nullcontext() if training else torch.no_grad():
-                outputs = [c(features) for c in classifiers]
-                if itr == 0:
-                    logger.info(f"classifiers[0] output shape.: {outputs[0].shape}")
 
-        losses = [criterion(o, labels) for o in outputs]
-        if mixup_fn is None:
-            # Get predictions for each classifier
-            preds = [o.max(dim=1).indices for o in outputs]
+        if training and not finetuning:
+            # Interleave classifier forward/backward to reduce peak GPU memory.
+            # Only one classifier's computation graph is alive at a time,
+            # instead of holding all N classifiers' autograd graphs simultaneously.
+            losses = []
+            preds = [] if mixup_fn is None else None
+            for idx, c in enumerate(classifiers):
+                with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
+                    o = c(features)
+                if itr == 0 and idx == 0:
+                    logger.info(f"classifiers[0] output shape.: {o.shape}")
+                loss = criterion(o, labels)
+                if preds is not None:
+                    preds.append(o.detach().max(dim=1).indices)
+                losses.append(loss.detach())
+                if scalers is not None:
+                    scalers[idx].scale(loss).backward()
+                    scalers[idx].step(optimizers[idx])
+                    scalers[idx].update()
+                else:
+                    loss.backward()
+                    optimizers[idx].step()
+                optimizers[idx].zero_grad()
 
-            if training:
-                # For training: use the original per-batch accuracy with AllReduce
+            if preds is not None:
                 top1_accs = [100.0 * p.eq(labels).sum() / len(imgs) for p in preds]
                 top1_accs = [float(AllReduce.apply(t)) for t in top1_accs]
                 for t1m, t1a in zip(top1_meters, top1_accs):
                     t1m.update(t1a)
-            else:
-                preds = torch.stack(preds, dim=0)  # (num_classifiers, batch_size)
-                # For validation: gather predictions and labels to rank 0 to handle DDP padding
-                if world_size == 1:
-                    all_preds = preds
-                    all_labels = labels
+
+        else:
+            with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
+                with nullcontext() if training else torch.no_grad():
+                    outputs = [c(features) for c in classifiers]
+                    if itr == 0:
+                        logger.info(f"classifiers[0] output shape.: {outputs[0].shape}")
+
+            losses = [criterion(o, labels) for o in outputs]
+            if mixup_fn is None:
+                preds = [o.max(dim=1).indices for o in outputs]
+
+                if training:
+                    # Fine-tuning path
+                    top1_accs = [100.0 * p.eq(labels).sum() / len(imgs) for p in preds]
+                    top1_accs = [float(AllReduce.apply(t)) for t in top1_accs]
+                    for t1m, t1a in zip(top1_meters, top1_accs):
+                        t1m.update(t1a)
                 else:
-                    # Gather predictions and labels from all ranks to rank 0
-                    all_preds = concat_all_gather(preds, dim=1)
-                    all_labels = concat_all_gather(labels)
+                    preds = torch.stack(preds, dim=0)  # (num_classifiers, batch_size)
+                    # For validation: gather predictions and labels to rank 0 to handle DDP padding
+                    if world_size == 1:
+                        all_preds = preds
+                        all_labels = labels
+                    else:
+                        # Gather predictions and labels from all ranks to rank 0
+                        all_preds = concat_all_gather(preds, dim=1)
+                        all_labels = concat_all_gather(labels)
 
-                # Determine how many samples are real (not padding) in this batch
-                real_samples = min(len(all_labels), dataset_length - running_total_samples)
-                all_preds = all_preds[:, :real_samples]
-                all_labels = all_labels[:real_samples]
+                    # Determine how many samples are real (not padding) in this batch
+                    real_samples = min(len(all_labels), dataset_length - running_total_samples)
+                    all_preds = all_preds[:, :real_samples]
+                    all_labels = all_labels[:real_samples]
 
-                # Update running totals
-                running_total_samples += real_samples
+                    # Update running totals
+                    running_total_samples += real_samples
 
-                # Update meters for logging (using batch accuracy for display)
-                for t1m, p in zip(top1_meters, all_preds):
-                    batch_acc = 100.0 * p.eq(all_labels).sum() / len(p)
-                    t1m.update(float(batch_acc), n=len(p))
+                    # Update meters for logging (using batch accuracy for display)
+                    for t1m, p in zip(top1_meters, all_preds):
+                        batch_acc = 100.0 * p.eq(all_labels).sum() / len(p)
+                        t1m.update(float(batch_acc), n=len(p))
+
+            if training:
+                # Fine-tuning backward
+                if scalers is not None:
+                    [s.scale(l).backward() for s, l in zip(scalers, losses)]
+                    [s.step(o) for s, o in zip(scalers, optimizers)]
+                    [s.update() for s in scalers]
+                else:
+                    [loss.backward() for loss in losses]
+                    [o.step() for o in optimizers]
+                [o.zero_grad() for o in optimizers]
 
         for lm, lv in zip(loss_meters, losses):
             lm.update(float(lv))
 
-        classifier_end.record()
+        step_end = torch.cuda.Event(enable_timing=True)
+        step_end.record()
         torch.cuda.synchronize()
         etime_enc = start.elapsed_time(encoder_end)
-        etime_clf = encoder_end.elapsed_time(classifier_end)
+        etime_clf = encoder_end.elapsed_time(step_end)
 
         if training:
-            backward_end = torch.cuda.Event(enable_timing=True)
-            if scalers is not None:
-                [s.scale(l).backward() for s, l in zip(scalers, losses)]
-                [s.step(o) for s, o in zip(scalers, optimizers)]
-                [s.update() for s in scalers]
-            else:
-                [loss.backward() for loss in losses]
-                [o.step() for o in optimizers]
-            [o.zero_grad() for o in optimizers]
-            backward_end.record()
-            torch.cuda.synchronize()
-            time_backward_meter.update(encoder_end.elapsed_time(backward_end))
-            etime = start.elapsed_time(backward_end)
+            time_backward_meter.update(etime_clf / 1000)
+            etime = start.elapsed_time(step_end)
         else:
-            etime = start.elapsed_time(classifier_end)
+            etime = start.elapsed_time(step_end)
 
         time_meter.update(etime)
         time_enc_meter.update(etime_enc)
