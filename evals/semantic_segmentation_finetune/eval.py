@@ -824,7 +824,7 @@ def run_one_epoch(
 
             with nullcontext() if training else torch.no_grad():
                 masks = [c(features, (H, W)) for c in classifiers]
-                masks = [F.interpolate(m, size=(H, W), mode="bilinear") for m in masks]
+                masks = [F.interpolate(m.contiguous(), size=(H, W), mode="bilinear") for m in masks]
                 logits = [segmentation.unpadding(m, (H_ori, W_ori)) for m in masks]
                 if itr == 0:
                     logger.info(f"classifiers[0] output shape.: {logits[0].shape}")
