@@ -811,12 +811,12 @@ def main(
         if preempted:
             return
 
-    # Clean up checkpoint and log files on successful completion
+    # Clean up checkpoint file on successful completion
     if cleanup and rank == 0:
-        for path in [latest_path, log_file]:
-            if os.path.exists(path):
-                os.remove(path)
-                logger.info(f"Cleanup: removed {path}")
+        path = latest_path
+        if os.path.exists(path):
+            os.remove(path)
+            logger.info(f"Cleanup: removed {path}")
         # Remove folder if empty
         try:
             os.rmdir(folder)
