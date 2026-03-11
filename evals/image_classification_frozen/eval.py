@@ -170,6 +170,7 @@ def main(
     mixup = args_opt["mixup"] = args_opt.get("mixup", 0.0)
     cutmix = args_opt["cutmix"] = args_opt.get("cutmix", 0.0)
     classifiers_kwargs = args_eval["classifiers"] = args_eval.get("classifiers", args_opt.get("multihead_kwargs"))
+    cleanup = args_eval.get("cleanup", False)
 
     # -- ENCODER OVERWRITE ARGS
     # Ensure encoder section exists (use defaults if not specified in config)
@@ -807,6 +808,19 @@ def main(
         )
         if preempted:
             return
+
+    # Clean up checkpoint and log files on successful completion
+    if cleanup and rank == 0:
+        for path in [latest_path, log_file]:
+            if os.path.exists(path):
+                os.remove(path)
+                logger.info(f"Cleanup: removed {path}")
+        # Remove folder if empty
+        try:
+            os.rmdir(folder)
+            logger.info(f"Cleanup: removed empty directory {folder}")
+        except OSError:
+            pass  # Directory not empty, that's fine
 
     # Everything done; finish up
     if use_wandb:

@@ -1,5 +1,6 @@
 eval_name: image_classification_frozen
 resume_checkpoint: true
+cleanup: true
 logging:
   use_wandb: true
 data:
