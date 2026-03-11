@@ -1089,7 +1089,9 @@ def main(
         wandb_run_id = os.environ.get("SLURM_JOB_ID", None)
         if wandb_run_id is not None and os.environ.get("SLURM_CLUSTER_NAME", "") != "":
             wandb_run_id = os.environ["SLURM_CLUSTER_NAME"] + "." + wandb_run_id
-        tags = ["eval", "semantic_segmentation", "knn", "logreg", eval_tag]
+        tags = ["eval", "semantic_segmentation", "knn", "logreg"]
+        if eval_tag:
+            tags.append(eval_tag[:64])
 
         wandb_args = {
             "project": "bootleg",
