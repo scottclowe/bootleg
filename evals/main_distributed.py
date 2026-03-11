@@ -266,9 +266,33 @@ def launch_evals():
     # ---------------------------------------------------------------------- #
 
     # ---------------------------------------------------------------------- #
-    # 3. Launch evals with parsed config files
+    # 3. Construct job name to match wandb run name pattern:
+    #    {eval_tag}{_vtab_dataset}__{ckpt_name}
     # ---------------------------------------------------------------------- #
-    job_name = f"{os.path.splitext(os.path.basename(args.fname))[0]}"
+    if args.batch_launch:
+        # For batch launches, use the batch config filename as base
+        eval_tag = os.path.splitext(os.path.basename(args.fname))[0]
+    else:
+        # For single config, derive eval_tag the same way eval modules do
+        cfg = configs[0]
+        _logging = cfg.get("logging", {})
+        eval_tag = _logging.get("tag", cfg.get("tag", None))
+        if eval_tag is None:
+            eval_tag = cfg.get("config_file", os.path.splitext(os.path.basename(args.fname))[0])
+
+    job_name = eval_tag
+    if args.vtab_dataset:
+        job_name += f"_{args.vtab_dataset}"
+    if args.pretrained_checkpoint:
+        ckpt = args.pretrained_checkpoint.rstrip("/")
+        if os.sep in ckpt or ckpt.endswith((".tar", ".pth")):
+            # File path — use parent directory name as checkpoint identifier
+            ckpt_name = os.path.basename(os.path.dirname(ckpt))
+        else:
+            # Model name (third-party)
+            ckpt_name = ckpt
+        if ckpt_name:
+            job_name += f"__{ckpt_name}"
     sbatch_params = None
     if args.sbatch is not None:
         sbatch_params = {}
