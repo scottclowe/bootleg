@@ -624,6 +624,8 @@ def main(
         log_gpu_diagnostics()
 
     def save_checkpoint(epoch, best_val_per_clf=None):
+        if not resume_checkpoint:
+            return
         all_classifier_dicts = [c.state_dict() for c in classifiers]
         all_opt_dicts = [o.state_dict() for o in optimizers]
 
