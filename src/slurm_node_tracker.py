@@ -959,6 +959,36 @@ def _is_job_requeueable(job_id: str, scontrol_output: Optional[str] = None) -> O
 _DEFAULT_EMAIL_FILE = _get_slurm_tracker_dir() / ".slurm_error_email"
 
 
+def _resolve_job_name(job_id: str, scontrol_output: Optional[str] = None) -> str:
+    """
+    Resolve the SLURM job name.
+
+    Tries sources in order:
+
+    1. ``JobName`` field from ``scontrol show job`` output
+    2. ``SLURM_JOB_NAME`` environment variable
+
+    Parameters
+    ----------
+    job_id : str
+        SLURM job ID to query.
+    scontrol_output : str, optional
+        Pre-fetched ``scontrol show job`` output. If None, queries scontrol.
+
+    Returns
+    -------
+    str
+        Job name, or ``"unknown"`` if not found.
+    """
+    if scontrol_output is None:
+        scontrol_output = _query_scontrol_job(job_id)
+    if scontrol_output is not None:
+        match = re.search(r"JobName=(\S+)", scontrol_output)
+        if match:
+            return match.group(1)
+    return os.environ.get("SLURM_JOB_NAME", "unknown")
+
+
 def _resolve_email_address(job_id: str, scontrol_output: Optional[str] = None) -> Optional[str]:
     """
     Resolve the email address for error notifications.
@@ -1508,6 +1538,7 @@ def _handle_stale_sentinels(stale_failures, node_tracker, merge_exc_node_list="d
     cluster = os.environ.get("SLURM_CLUSTER_NAME", "unknown")
     scontrol_output = _query_scontrol_job(SLURM_JOB_ID)
     email_addr = _resolve_email_address(SLURM_JOB_ID, scontrol_output=scontrol_output)
+    job_name = _resolve_job_name(SLURM_JOB_ID, scontrol_output=scontrol_output)
 
     # Group failures by job_id for a clearer email
     failed_jobs = collections.defaultdict(set)
@@ -1534,6 +1565,7 @@ def _handle_stale_sentinels(stale_failures, node_tracker, merge_exc_node_list="d
             f"[{cluster}] Job {subject_jobs} SIGABRT/NCCL timeout on {subject_nodes}",
             f"Cluster: {cluster}\n"
             f"Detected by: Job {SLURM_JOB_ID}\n"
+            f"Job name: {job_name}\n"
             f"Error type: SIGABRT_NCCL_DDP_init\n"
             f"\n"
             f"The following job(s) were killed by SIGABRT during DDP init\n"
@@ -1609,6 +1641,7 @@ def _handle_stale_sentinels(stale_failures, node_tracker, merge_exc_node_list="d
                         f"[{cluster}] Job {SLURM_JOB_ID} on excluded node(s): {sorted(bad_nodes)}",
                         f"Cluster: {cluster}\n"
                         f"Job ID: {SLURM_JOB_ID}\n"
+                        f"Job name: {job_name}\n"
                         f"Current nodes: {current_nodes}\n"
                         f"Excluded node(s): {sorted(bad_nodes)}\n"
                         f"\n"
@@ -1663,6 +1696,7 @@ def _handle_stale_sentinels(stale_failures, node_tracker, merge_exc_node_list="d
                             f" landed on excluded node(s) {sorted(bad_nodes)}",
                             f"Cluster: {cluster}\n"
                             f"Job ID: {SLURM_JOB_ID}\n"
+                            f"Job name: {job_name}\n"
                             f"Current nodes: {current_nodes}\n"
                             f"Excluded node(s) detected: {sorted(bad_nodes)}\n"
                             f"\n"
@@ -1759,11 +1793,13 @@ def slurm_error_handler(logger=None, node_tracker=None, merge_exc_node_list="dyn
             scontrol_output = _query_scontrol_job(SLURM_JOB_ID)
             email_addr = _resolve_email_address(SLURM_JOB_ID, scontrol_output=scontrol_output)
             if email_addr:
+                job_name = _resolve_job_name(SLURM_JOB_ID, scontrol_output=scontrol_output)
                 _send_error_email(
                     email_addr,
                     f"[{cluster}] Job {SLURM_JOB_ID} CRASHED: {error_type} on {node}",
                     f"Cluster: {cluster}\n"
                     f"Job ID: {SLURM_JOB_ID}\n"
+                    f"Job name: {job_name}\n"
                     f"Node: {node}\n"
                     f"Error type: {error_type}\n"
                     f"Error message: {e}\n"
@@ -1883,11 +1919,13 @@ def slurm_error_handler(logger=None, node_tracker=None, merge_exc_node_list="dyn
                 # Send email notification
                 email_addr = _resolve_email_address(SLURM_JOB_ID, scontrol_output=scontrol_output)
                 if email_addr:
+                    job_name = _resolve_job_name(SLURM_JOB_ID, scontrol_output=scontrol_output)
                     _send_error_email(
                         email_addr,
                         f"[{cluster}] Job {SLURM_JOB_ID} {status}: {error_type} on {node}",
                         f"Cluster: {cluster}\n"
                         f"Job ID: {SLURM_JOB_ID}\n"
+                        f"Job name: {job_name}\n"
                         f"Node: {node}\n"
                         f"Error type: {error_type}\n"
                         f"Error message: {e}\n"
