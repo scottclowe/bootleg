@@ -16,7 +16,7 @@ data:
   use_multi_epochs_loader: ddp
 optimization:
   num_epochs: 128
-  batch_size: 64
+  batch_size: 32
   use_bfloat16: true
   lr_layer_decay: 0.75
   label_smoothing: 0.0
