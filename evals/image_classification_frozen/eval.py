@@ -807,6 +807,8 @@ def main(
             timeout=timeout,
             folder=folder,
             phase2_checkpoint=phase2_checkpoint,
+            resume_checkpoint=resume_checkpoint,
+            cleanup=cleanup,
         )
         if preempted:
             return
@@ -1373,6 +1375,8 @@ def _run_vtab_phase2(
     timeout=None,
     folder=None,
     phase2_checkpoint=None,
+    resume_checkpoint=False,
+    cleanup=False,
 ):
     """VTAB Phase 2: retrain best hparams per classifier type on train+val, evaluate on test.
 
@@ -1559,7 +1563,7 @@ def _run_vtab_phase2(
         logger.info(f"[Phase2 {epoch + 1:3d}] train+val: {train_acc:.3f}% test: {test_acc:.3f}%")
 
         # Save phase 2 checkpoint
-        if rank == 0 and phase2_latest_path is not None:
+        if resume_checkpoint and rank == 0 and phase2_latest_path is not None:
             save_dict = {
                 "classifiers": [c.state_dict() for c in phase2_classifiers],
                 "opt": [o.state_dict() for o in phase2_optimizers],
@@ -1593,9 +1597,9 @@ def _run_vtab_phase2(
             wandb.run.summary[f"Probe/phase2/best_{clf_type}/phase1_best_code"] = ckwargs["phase1_best_code"]
 
     # Clean up phase 2 checkpoint on successful completion
-    if rank == 0 and phase2_latest_path is not None and os.path.exists(phase2_latest_path):
+    if cleanup and rank == 0 and phase2_latest_path is not None and os.path.exists(phase2_latest_path):
         os.remove(phase2_latest_path)
-        logger.info(f"Removed phase 2 checkpoint: {phase2_latest_path}")
+        logger.info(f"Cleanup: removed phase 2 checkpoint: {phase2_latest_path}")
 
     # Cleanup
     del phase2_classifiers, phase2_ddp, phase2_optimizers, phase2_schedulers, phase2_wd_schedulers, phase2_scalers
