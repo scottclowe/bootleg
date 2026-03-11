@@ -831,13 +831,29 @@ class VisionTransformer(nn.Module):
 
         reps["tokenize.out"] = x
 
+        # -- determine which blocks need intermediaries stored
+        _blocks_needing_intermediaries = set()
+        for key in requested:
+            if key.startswith("block"):
+                dot_pos = key.find(".", len("block"))
+                if dot_pos >= 0:
+                    try:
+                        _blocks_needing_intermediaries.add(int(key[len("block") : dot_pos]))
+                    except ValueError:
+                        pass
+
         # -- fwd prop
         for i, blk in enumerate(self.blocks):
             if not requested.difference(reps.keys()):
                 return reps
-            x, hidden = blk(x, return_intermediaries=True, rope_emb=rope_embed)
-            for k, v in hidden.items():
-                reps[f"block{i}.{k}"] = v
+            if i in _blocks_needing_intermediaries:
+                x, hidden = blk(x, return_intermediaries=True, rope_emb=rope_embed)
+                for k, v in hidden.items():
+                    key = f"block{i}.{k}"
+                    if key in requested:
+                        reps[key] = v
+            else:
+                x = blk(x, rope_emb=rope_embed)
 
         if self.norm is not None:
             x = self.norm(x)
