@@ -1521,28 +1521,31 @@ def _run_vtab_phase2(
             partition_override="train+val",
         )
 
-        test_acc, _, _ = run_one_epoch(
-            device=device,
-            training=False,
-            encoder=encoder,
-            classifiers=phase2_ddp,
-            scalers=phase2_scalers,
-            optimizers=phase2_optimizers,
-            schedulers=phase2_schedulers,
-            wd_schedulers=phase2_wd_schedulers,
-            data_loader=test_loader,
-            amp_dtype=amp_dtype,
-            finetuning=False,
-            epoch=epoch,
-            num_epochs=num_epochs,
-            use_wandb=use_wandb,
-            total_batches=total_batches,
-            classifiers_kwargs=phase2_kwargs_use,
-            wandb_prefix="Probe",
-            partition_override="test",
-        )
-
-        logger.info(f"[Phase2 {epoch + 1:3d}] train+val: {train_acc:.3f}% test: {test_acc:.3f}%")
+        if epoch + 1 == num_epochs:
+            # Only evaluate on the test set at the final epoch
+            test_acc, _, _ = run_one_epoch(
+                device=device,
+                training=False,
+                encoder=encoder,
+                classifiers=phase2_ddp,
+                scalers=phase2_scalers,
+                optimizers=phase2_optimizers,
+                schedulers=phase2_schedulers,
+                wd_schedulers=phase2_wd_schedulers,
+                data_loader=test_loader,
+                amp_dtype=amp_dtype,
+                finetuning=False,
+                epoch=epoch,
+                num_epochs=num_epochs,
+                use_wandb=use_wandb,
+                total_batches=total_batches,
+                classifiers_kwargs=phase2_kwargs_use,
+                wandb_prefix="Probe",
+                partition_override="test",
+            )
+            logger.info(f"[Phase2 {epoch + 1:3d}] train+val: {train_acc:.3f}% test: {test_acc:.3f}%")
+        else:
+            logger.info(f"[Phase2 {epoch + 1:3d}] train+val: {train_acc:.3f}%")
 
         # Save phase 2 checkpoint
         if resume_checkpoint and rank == 0 and phase2_latest_path is not None:
