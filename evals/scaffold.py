@@ -19,7 +19,17 @@ logger = logging.getLogger()
 _GLOBAL_T0 = time.time()
 
 
-def check_time_and_requeue(timeout, time_step, use_wandb, rank, logger, t0=None, steps_remaining=None):
+def check_time_and_requeue(
+    timeout,
+    time_step,
+    use_wandb,
+    rank,
+    logger,
+    t0=None,
+    steps_remaining=None,
+    total_steps_from_scratch=None,
+    steps_completed=None,
+):
     """Check remaining wall-time and requeue SLURM job if insufficient.
 
     Call after saving a progress checkpoint. Returns True if requeue was
@@ -28,10 +38,18 @@ def check_time_and_requeue(timeout, time_step, use_wandb, rank, logger, t0=None,
     Parameters
     ----------
     steps_remaining : int, optional
-        Number of steps remaining after the current one. If provided, the
-        requeued job's time limit is reduced to
+        Number of steps remaining after the current one (with-checkpoint path).
+        If provided, the requeued job's time limit is reduced to
         ``min(timeout, ceil(time_step * (steps_remaining + 2) * 1.1 / 60))``
         minutes via ``scontrol update``.
+    total_steps_from_scratch : int, optional
+        Total steps needed if restarting from scratch (no-checkpoint path).
+        When provided alongside ``steps_completed``, the time limit is
+        *increased* to accommodate a full restart. If the ``scontrol update``
+        fails (e.g. exceeds partition limit), the job is cancelled.
+    steps_completed : int, optional
+        Steps completed so far in the current run (used with
+        ``total_steps_from_scratch`` to estimate time per step).
     """
     if timeout is None:
         return False
@@ -66,7 +84,30 @@ def check_time_and_requeue(timeout, time_step, use_wandb, rank, logger, t0=None,
             import subprocess
 
             subprocess.run(["scontrol", "requeue", SLURM_JOB_ID], check=True)
-            if steps_remaining is not None:
+            if total_steps_from_scratch is not None and steps_completed is not None and steps_completed > 0:
+                # No checkpoint: increase time limit for full restart from scratch
+                new_time_min = math.ceil(time_elapsed / steps_completed * total_steps_from_scratch * 1.15 / 60)
+                if new_time_min > timeout:
+                    logger.info(
+                        f"Increasing time limit from {timeout} to {new_time_min} minutes"
+                        f" (no checkpoint; est. {time_elapsed / steps_completed / 60:.1f} min/step"
+                        f" x {total_steps_from_scratch} steps x 1.15)."
+                    )
+                    try:
+                        subprocess.run(
+                            ["scontrol", "update", f"jobid={SLURM_JOB_ID}", f"TimeLimit={new_time_min}"],
+                            check=True,
+                        )
+                    except subprocess.CalledProcessError:
+                        logger.error(
+                            f"Failed to increase time limit to {new_time_min} minutes."
+                            " Cancelling job to avoid infinite restart loop."
+                        )
+                        subprocess.run(["scancel", SLURM_JOB_ID], check=False)
+                else:
+                    logger.info(f"Not increasing time limit" f" (est. {new_time_min} min <= current {timeout} min).")
+            elif steps_remaining is not None:
+                # Has checkpoint: optionally reduce time limit
                 new_time_min = math.ceil(time_step * (steps_remaining + 2) * 1.1 / 60)
                 if new_time_min < timeout:
                     logger.info(

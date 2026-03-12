@@ -720,54 +720,33 @@ def main(
             csv_logger.log(epoch + 1, train_acc, val_acc)
         save_checkpoint(epoch + 1, best_val_per_classifier)
 
-        if epoch + 1 < num_epochs and timeout is not None:
-            logger.info("Checking whether there is enough time for another epoch...")
-            for h in logger.handlers:
-                h.flush()
-            # If this isn't the last epoch, check to see if we have time to do another epoch
-            # Time elapsed since the start of the epoch
-            time_epoch = time.time() - t_start_epoch
-            # Time elapsed since the job was launched
-            time_elapsed = time.time() - _GLOBAL_T0 + 5
-            # timeout is in minutes, so we have to convert it to seconds
-            time_remaining = (timeout - 2) * 60 - time_elapsed
-            if time_epoch * 1.05 > time_remaining:
-                logger.info(
-                    f"Only {time_remaining / 60:.1f} minutes remaining for the job,"
-                    f" but an epoch takes {time_epoch / 60:.1f} minutes."
-                )
-                if rank != 0:
-                    pass
-                elif "SLURM_JOB_ID" not in os.environ:
-                    logger.info("Not running on SLURM, so can not requeue.")
-                else:
-                    if use_wandb:
-                        wandb.mark_preempting()
-                        wandb.finish(exit_code=1)
-                    SLURM_JOB_ID = os.environ["SLURM_JOB_ID"]
-                    logger.info(f"Requeuing job {SLURM_JOB_ID}...")
-                    import subprocess
+        if epoch + 1 < num_epochs:
+            from evals.scaffold import check_time_and_requeue
 
-                    subprocess.run(["scontrol", "requeue", SLURM_JOB_ID], check=True)
-                    epochs_remaining = num_epochs - (epoch + 1)
-                    new_time_min = math.ceil(time_epoch * (epochs_remaining + 2) * 1.1 / 60)
-                    if new_time_min < timeout:
-                        logger.info(
-                            f"Updating job time limit from {timeout} to {new_time_min} minutes"
-                            f" (est. {time_epoch / 60:.1f} min/epoch x {epochs_remaining + 2} epochs x 1.1)."
-                        )
-                        subprocess.run(
-                            ["scontrol", "update", f"jobid={SLURM_JOB_ID}", f"TimeLimit={new_time_min}"],
-                            check=True,
-                        )
-                    else:
-                        logger.info(
-                            f"Not reducing job time limit" f" (est. {new_time_min} min >= current {timeout} min)."
-                        )
-                    logger.info("Waiting for job to be requeued.")
-                for h in logger.handlers:
-                    h.flush()
-                time.sleep(120)  # wait for the job to be requeued
+            time_epoch = time.time() - t_start_epoch
+            has_checkpoint = resume_checkpoint and not is_vtab
+            if has_checkpoint:
+                preempted = check_time_and_requeue(
+                    timeout=timeout,
+                    time_step=time_epoch,
+                    use_wandb=use_wandb,
+                    rank=rank,
+                    logger=logger,
+                    steps_remaining=num_epochs - (epoch + 1),
+                )
+            else:
+                total_epochs = num_epochs * (2 if is_vtab else 1)
+                preempted = check_time_and_requeue(
+                    timeout=timeout,
+                    time_step=time_epoch,
+                    use_wandb=use_wandb,
+                    rank=rank,
+                    logger=logger,
+                    total_steps_from_scratch=total_epochs,
+                    steps_completed=epoch + 1,
+                )
+            if preempted:
+                return
 
     # ------------------------------------------------------------------- #
     # VTAB Phase 2: Retrain best hparams on train+val, evaluate on test
@@ -1580,6 +1559,8 @@ def _run_vtab_phase2(
             safe_torch_save(save_dict, phase2_latest_path)
 
         # Check wall-time for preemption
+        # Phase 2 is VTAB-only and never saves checkpoints, so always use
+        # the no-checkpoint requeue path (request time for full restart).
         if epoch + 1 < num_epochs:
             time_epoch = time.time() - t_start_epoch
             preempted = check_time_and_requeue(
@@ -1588,7 +1569,8 @@ def _run_vtab_phase2(
                 use_wandb=use_wandb,
                 rank=rank,
                 logger=logger,
-                steps_remaining=num_epochs - (epoch + 1),
+                total_steps_from_scratch=2 * num_epochs,
+                steps_completed=num_epochs + (epoch + 1),
             )
             if preempted:
                 return True
