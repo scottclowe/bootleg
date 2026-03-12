@@ -626,6 +626,9 @@ def main(
     def save_checkpoint(epoch, best_val_per_clf=None):
         if not resume_checkpoint:
             return
+        if is_vtab:
+            logger.warning("Skipping checkpointing for VTAB datasets")
+            return
         all_classifier_dicts = [c.state_dict() for c in classifiers]
         all_opt_dicts = [o.state_dict() for o in optimizers]
 
@@ -1564,6 +1567,8 @@ def _run_vtab_phase2(
 
         # Save phase 2 checkpoint
         if resume_checkpoint and rank == 0 and phase2_latest_path is not None:
+            logger.warning("Skipping checkpointing for VTAB datasets")
+        elif False:
             save_dict = {
                 "classifiers": [c.state_dict() for c in phase2_classifiers],
                 "opt": [o.state_dict() for o in phase2_optimizers],
