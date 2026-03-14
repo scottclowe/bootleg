@@ -1619,84 +1619,11 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
                             max(_iter_times) - min(_iter_times)
                         ) / 1000
 
-                    # -- GPU metrics at training cadence (temperature, clock, power)
-                    try:
-                        import pynvml
+                    # -- Hardware metrics (GPU clock/power/PCIe, CPU freq, CUDA memory)
+                    from src.utils.diagnostics import collect_hardware_metrics
 
-                        if not hasattr(pynvml, "_nvml_initialized"):
-                            pynvml.nvmlInit()
-                            pynvml._nvml_initialized = True
-                        _gpu_handle = pynvml.nvmlDeviceGetHandleByIndex(int(os.environ.get("SLURM_LOCALID", "0")))
-                        log_dict["Pretraining/stepwise/gpu/temperature"] = pynvml.nvmlDeviceGetTemperature(
-                            _gpu_handle, pynvml.NVML_TEMPERATURE_GPU
-                        )
-                        log_dict["Pretraining/stepwise/gpu/clock_sm_mhz"] = pynvml.nvmlDeviceGetClockInfo(
-                            _gpu_handle, pynvml.NVML_CLOCK_SM
-                        )
-                        # Power draw in watts (pynvml returns milliwatts)
-                        log_dict["Pretraining/stepwise/gpu/power_w"] = (
-                            pynvml.nvmlDeviceGetPowerUsage(_gpu_handle) / 1000.0
-                        )
-                        # GPU utilization percentage
-                        _util = pynvml.nvmlDeviceGetUtilizationRates(_gpu_handle)
-                        log_dict["Pretraining/stepwise/gpu/utilization_pct"] = _util.gpu
-                        # Memory clock (separate from SM clock)
-                        log_dict["Pretraining/stepwise/gpu/clock_mem_mhz"] = pynvml.nvmlDeviceGetClockInfo(
-                            _gpu_handle, pynvml.NVML_CLOCK_MEM
-                        )
-                        # Clock throttle reasons bitmask (0 = no throttling)
-                        try:
-                            log_dict["Pretraining/stepwise/gpu/throttle_reasons"] = (
-                                pynvml.nvmlDeviceGetCurrentClocksEventReasons(_gpu_handle)
-                            )
-                        except AttributeError:
-                            # Older pynvml versions use a different name
-                            try:
-                                log_dict["Pretraining/stepwise/gpu/throttle_reasons"] = (
-                                    pynvml.nvmlDeviceGetCurrentClocksThrottleReasons(_gpu_handle)
-                                )
-                            except Exception:
-                                pass
-                        # PCIe link speed (detect Gen 1 vs Gen 4 during training)
-                        try:
-                            log_dict["Pretraining/stepwise/gpu/pcie_gen"] = pynvml.nvmlDeviceGetCurrPcieLinkGeneration(
-                                _gpu_handle
-                            )
-                            log_dict["Pretraining/stepwise/gpu/pcie_width"] = pynvml.nvmlDeviceGetCurrPcieLinkWidth(
-                                _gpu_handle
-                            )
-                        except Exception:
-                            pass
-                    except Exception:
-                        try:
-                            _smi_step = subprocess.run(
-                                [
-                                    "nvidia-smi",
-                                    "--query-gpu=temperature.gpu,clocks.sm,power.draw,utilization.gpu,clocks.mem",
-                                    "--format=csv,noheader,nounits",
-                                ],
-                                capture_output=True,
-                                text=True,
-                                timeout=5,
-                            )
-                            if _smi_step.returncode == 0:
-                                _vals = _smi_step.stdout.strip().split(", ")
-                                if len(_vals) >= 2:
-                                    log_dict["Pretraining/stepwise/gpu/temperature"] = int(_vals[0])
-                                    log_dict["Pretraining/stepwise/gpu/clock_sm_mhz"] = int(_vals[1])
-                                if len(_vals) >= 5:
-                                    log_dict["Pretraining/stepwise/gpu/power_w"] = float(_vals[2])
-                                    log_dict["Pretraining/stepwise/gpu/utilization_pct"] = int(_vals[3])
-                                    log_dict["Pretraining/stepwise/gpu/clock_mem_mhz"] = int(_vals[4])
-                        except Exception:
-                            pass
-
-                    # -- CPU frequency tracking (diagnose CPU throttling)
-                    try:
-                        with open("/sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq") as _f:
-                            log_dict["Pretraining/stepwise/cpu/freq_mhz"] = int(_f.read().strip()) / 1000
-                    except Exception:
-                        pass
+                    for _k, _v in collect_hardware_metrics().items():
+                        log_dict[f"Pretraining/stepwise/{_k}"] = _v
 
                     # -- Data source tracking (rank-0 node only; other nodes may differ)
                     try:
@@ -1707,13 +1634,6 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
                             log_dict["Pretraining/stepwise/data/is_local"] = int(_ds._copy_switched)
                     except Exception:
                         pass
-
-                    # -- CUDA memory tracking
-                    log_dict["Pretraining/stepwise/gpu/memory_allocated_mb"] = torch.cuda.memory_allocated() / 1024**2
-                    log_dict["Pretraining/stepwise/gpu/memory_reserved_mb"] = torch.cuda.memory_reserved() / 1024**2
-                    log_dict["Pretraining/stepwise/gpu/max_memory_allocated_mb"] = (
-                        torch.cuda.max_memory_allocated() / 1024**2
-                    )
 
                     etime_logging = time.time() - t_start_logging + etime_log_stats
                     time_logging_meter.update(etime_logging)

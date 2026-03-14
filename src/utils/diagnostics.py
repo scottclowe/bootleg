@@ -9,6 +9,109 @@ import torch
 
 logger = logging.getLogger(__name__)
 
+# Module-level state for pynvml initialization
+_nvml_handle = None
+
+
+def _get_nvml_handle():
+    """Get or initialize the pynvml handle for the local GPU."""
+    global _nvml_handle
+    if _nvml_handle is not None:
+        return _nvml_handle
+    try:
+        import pynvml
+
+        pynvml.nvmlInit()
+        _nvml_handle = pynvml.nvmlDeviceGetHandleByIndex(int(os.environ.get("SLURM_LOCALID", "0")))
+    except Exception:
+        _nvml_handle = None
+    return _nvml_handle
+
+
+def collect_hardware_metrics():
+    """Collect GPU, CPU, and PCIe metrics for the current node.
+
+    Returns a dict of metric_name -> value suitable for adding to a wandb
+    log_dict.  Keys use short names (no wandb prefix) so the caller can
+    prepend whatever prefix they need.
+
+    Silently returns partial results if some metrics are unavailable.
+    """
+    metrics = {}
+
+    # -- GPU metrics via pynvml (preferred, no subprocess overhead)
+    handle = _get_nvml_handle()
+    if handle is not None:
+        import pynvml
+
+        try:
+            metrics["gpu/temperature"] = pynvml.nvmlDeviceGetTemperature(handle, pynvml.NVML_TEMPERATURE_GPU)
+            metrics["gpu/clock_sm_mhz"] = pynvml.nvmlDeviceGetClockInfo(handle, pynvml.NVML_CLOCK_SM)
+            metrics["gpu/power_w"] = pynvml.nvmlDeviceGetPowerUsage(handle) / 1000.0
+            _util = pynvml.nvmlDeviceGetUtilizationRates(handle)
+            metrics["gpu/utilization_pct"] = _util.gpu
+            metrics["gpu/clock_mem_mhz"] = pynvml.nvmlDeviceGetClockInfo(handle, pynvml.NVML_CLOCK_MEM)
+        except Exception:
+            pass
+        # Clock throttle reasons
+        try:
+            metrics["gpu/throttle_reasons"] = pynvml.nvmlDeviceGetCurrentClocksEventReasons(handle)
+        except AttributeError:
+            try:
+                metrics["gpu/throttle_reasons"] = pynvml.nvmlDeviceGetCurrentClocksThrottleReasons(handle)
+            except Exception:
+                pass
+        except Exception:
+            pass
+        # PCIe link
+        try:
+            metrics["gpu/pcie_gen"] = pynvml.nvmlDeviceGetCurrPcieLinkGeneration(handle)
+            metrics["gpu/pcie_width"] = pynvml.nvmlDeviceGetCurrPcieLinkWidth(handle)
+        except Exception:
+            pass
+
+    # -- Fallback: nvidia-smi subprocess (if pynvml failed entirely)
+    if "gpu/temperature" not in metrics:
+        try:
+            _smi = subprocess.run(
+                [
+                    "nvidia-smi",
+                    "--query-gpu=temperature.gpu,clocks.sm,power.draw,utilization.gpu,clocks.mem",
+                    "--format=csv,noheader,nounits",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            if _smi.returncode == 0:
+                _vals = _smi.stdout.strip().split(", ")
+                if len(_vals) >= 2:
+                    metrics["gpu/temperature"] = int(_vals[0])
+                    metrics["gpu/clock_sm_mhz"] = int(_vals[1])
+                if len(_vals) >= 5:
+                    metrics["gpu/power_w"] = float(_vals[2])
+                    metrics["gpu/utilization_pct"] = int(_vals[3])
+                    metrics["gpu/clock_mem_mhz"] = int(_vals[4])
+        except Exception:
+            pass
+
+    # -- CPU frequency
+    try:
+        with open("/sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq") as _f:
+            metrics["cpu/freq_mhz"] = int(_f.read().strip()) / 1000
+    except Exception:
+        pass
+
+    # -- CUDA memory
+    try:
+        metrics["gpu/memory_allocated_mb"] = torch.cuda.memory_allocated() / 1024**2
+        metrics["gpu/memory_reserved_mb"] = torch.cuda.memory_reserved() / 1024**2
+        metrics["gpu/max_memory_allocated_mb"] = torch.cuda.max_memory_allocated() / 1024**2
+    except Exception:
+        pass
+
+    return metrics
+
 
 def log_gpu_diagnostics(device=None):
     """Log GPU properties, NCCL config, and node identity to wandb config.

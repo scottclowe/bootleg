@@ -1031,6 +1031,11 @@ def run_one_epoch(
                         )
                     except OSError:
                         logger.warning("Failed to create wandb.Image (disk full?), skipping stimuli logging")
+                # Hardware diagnostics (GPU clock/power/PCIe, CPU freq)
+                from src.utils.diagnostics import collect_hardware_metrics
+
+                for _k, _v in collect_hardware_metrics().items():
+                    log_dict[f"{wandb_prefix}/stepwise/{_k}"] = _v
                 # Send to wandb
                 wandb.log(log_dict, step=total_batches)
 
