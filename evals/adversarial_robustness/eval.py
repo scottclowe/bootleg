@@ -24,6 +24,13 @@ try:
 except Exception:
     pass
 
+try:
+    from src.utils.diagnostics import bind_to_gpu_numa
+
+    bind_to_gpu_numa()
+except Exception:
+    pass
+
 import logging
 import pickle
 import pprint

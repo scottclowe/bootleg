@@ -9,6 +9,78 @@ import torch
 
 logger = logging.getLogger(__name__)
 
+
+def bind_to_gpu_numa():
+    """Bind the current process to the NUMA node of its assigned GPU.
+
+    On multi-socket machines, GPUs are physically attached to one NUMA node.
+    If SLURM assigns CPU cores on a different NUMA node, every kernel launch
+    and PCIe DMA crosses the inter-socket interconnect, causing ~3x slowdown
+    on compute-bound workloads.
+
+    Call early in each worker process, after CUDA_VISIBLE_DEVICES is set but
+    before any CUDA operations.  Falls back silently if NUMA info or ctypes
+    is unavailable.
+    """
+    try:
+        import ctypes
+        import ctypes.util
+
+        gpu_id = int(os.environ.get("CUDA_VISIBLE_DEVICES", "0").split(",")[0])
+
+        # Get PCI bus ID for this GPU
+        smi = subprocess.run(
+            ["nvidia-smi", "--query-gpu=pci.bus_id", "--format=csv,noheader", f"--id={gpu_id}"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        if smi.returncode != 0:
+            return
+        pci_bus = smi.stdout.strip().lower().replace("0000:", "")
+
+        # Read GPU's NUMA node from sysfs
+        numa_path = f"/sys/bus/pci/devices/{pci_bus}/numa_node"
+        with open(numa_path) as f:
+            gpu_numa = int(f.read().strip())
+        if gpu_numa < 0:
+            return  # NUMA info not available
+
+        # Check if we're already on the right NUMA node
+        try:
+            numactl = subprocess.run(
+                ["numactl", "--show"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            if numactl.returncode == 0:
+                for line in numactl.stdout.splitlines():
+                    if line.startswith("nodebind:"):
+                        current_nodes = line.split(":", 1)[1].strip().split()
+                        if current_nodes == [str(gpu_numa)]:
+                            return  # already correctly bound
+        except Exception:
+            pass
+
+        # Bind to GPU's NUMA node using libnuma
+        libnuma_path = ctypes.util.find_library("numa")
+        if not libnuma_path:
+            return
+        libnuma = ctypes.CDLL(libnuma_path)
+
+        if libnuma.numa_available() < 0:
+            return
+
+        # numa_run_on_node binds the current thread; numa_set_preferred sets memory policy
+        libnuma.numa_run_on_node(gpu_numa)
+        libnuma.numa_set_preferred(gpu_numa)
+
+        logging.getLogger(__name__).info("Bound process to NUMA node %d (GPU PCI bus %s)", gpu_numa, pci_bus)
+    except Exception as e:
+        logging.getLogger(__name__).debug("NUMA binding skipped: %s", e)
+
+
 # Module-level state for pynvml initialization
 _nvml_handle = None
 

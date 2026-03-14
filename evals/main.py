@@ -42,6 +42,10 @@ def process_main(
 
     os.environ["CUDA_VISIBLE_DEVICES"] = str(devices[rank].split(":")[-1])
 
+    from src.utils.diagnostics import bind_to_gpu_numa
+
+    bind_to_gpu_numa()
+
     import logging
 
     logging.basicConfig()
