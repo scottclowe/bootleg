@@ -1657,6 +1657,16 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
                                 )
                             except Exception:
                                 pass
+                        # PCIe link speed (detect Gen 1 vs Gen 4 during training)
+                        try:
+                            log_dict["Pretraining/stepwise/gpu/pcie_gen"] = pynvml.nvmlDeviceGetCurrPcieLinkGeneration(
+                                _gpu_handle
+                            )
+                            log_dict["Pretraining/stepwise/gpu/pcie_width"] = pynvml.nvmlDeviceGetCurrPcieLinkWidth(
+                                _gpu_handle
+                            )
+                        except Exception:
+                            pass
                     except Exception:
                         try:
                             _smi_step = subprocess.run(
