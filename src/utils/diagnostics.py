@@ -79,6 +79,26 @@ def log_gpu_diagnostics(device=None):
             gpu_info["gpu/nvidia_smi_startup"] = smi.stdout.strip()
     except Exception:
         pass
+    # -- PCIe link info (detect link degradation)
+    try:
+        smi_pcie = subprocess.run(
+            [
+                "nvidia-smi",
+                "--query-gpu=pcie.link.gen.current,pcie.link.gen.max,pcie.link.width.current,pcie.link.width.max",
+                "--format=csv,noheader,nounits",
+                f"--id={int(os.environ.get('SLURM_LOCALID', '0'))}",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        if smi_pcie.returncode == 0:
+            vals = [v.strip() for v in smi_pcie.stdout.strip().split(",")]
+            if len(vals) >= 4:
+                gpu_info["gpu/pcie_gen"] = f"{vals[0]}/{vals[1]}"
+                gpu_info["gpu/pcie_width"] = f"{vals[2]}/{vals[3]}"
+    except Exception:
+        pass
     # -- CPU frequency diagnostics (detect CPU throttling)
     try:
         with open("/sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq") as f:

@@ -1619,7 +1619,7 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
                             max(_iter_times) - min(_iter_times)
                         ) / 1000
 
-                    # -- GPU metrics at training cadence (temperature, clock)
+                    # -- GPU metrics at training cadence (temperature, clock, power)
                     try:
                         import pynvml
 
@@ -1633,12 +1633,23 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
                         log_dict["Pretraining/stepwise/gpu/clock_sm_mhz"] = pynvml.nvmlDeviceGetClockInfo(
                             _gpu_handle, pynvml.NVML_CLOCK_SM
                         )
+                        # Power draw in watts (pynvml returns milliwatts)
+                        log_dict["Pretraining/stepwise/gpu/power_w"] = (
+                            pynvml.nvmlDeviceGetPowerUsage(_gpu_handle) / 1000.0
+                        )
+                        # GPU utilization percentage
+                        _util = pynvml.nvmlDeviceGetUtilizationRates(_gpu_handle)
+                        log_dict["Pretraining/stepwise/gpu/utilization_pct"] = _util.gpu
+                        # Memory clock (separate from SM clock)
+                        log_dict["Pretraining/stepwise/gpu/clock_mem_mhz"] = pynvml.nvmlDeviceGetClockInfo(
+                            _gpu_handle, pynvml.NVML_CLOCK_MEM
+                        )
                     except Exception:
                         try:
                             _smi_step = subprocess.run(
                                 [
                                     "nvidia-smi",
-                                    "--query-gpu=temperature.gpu,clocks.sm",
+                                    "--query-gpu=temperature.gpu,clocks.sm,power.draw,utilization.gpu,clocks.mem",
                                     "--format=csv,noheader,nounits",
                                 ],
                                 capture_output=True,
@@ -1650,6 +1661,10 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
                                 if len(_vals) >= 2:
                                     log_dict["Pretraining/stepwise/gpu/temperature"] = int(_vals[0])
                                     log_dict["Pretraining/stepwise/gpu/clock_sm_mhz"] = int(_vals[1])
+                                if len(_vals) >= 5:
+                                    log_dict["Pretraining/stepwise/gpu/power_w"] = float(_vals[2])
+                                    log_dict["Pretraining/stepwise/gpu/utilization_pct"] = int(_vals[3])
+                                    log_dict["Pretraining/stepwise/gpu/clock_mem_mhz"] = int(_vals[4])
                         except Exception:
                             pass
 
