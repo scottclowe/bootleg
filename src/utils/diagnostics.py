@@ -79,6 +79,22 @@ def log_gpu_diagnostics(device=None):
             gpu_info["gpu/nvidia_smi_startup"] = smi.stdout.strip()
     except Exception:
         pass
+    # -- CPU frequency diagnostics (detect CPU throttling)
+    try:
+        with open("/sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq") as f:
+            gpu_info["cpu/startup_freq_mhz"] = int(f.read().strip()) / 1000
+    except Exception:
+        pass
+    try:
+        with open("/sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq") as f:
+            gpu_info["cpu/max_freq_mhz"] = int(f.read().strip()) / 1000
+    except Exception:
+        pass
+    try:
+        with open("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor") as f:
+            gpu_info["cpu/scaling_governor"] = f.read().strip()
+    except Exception:
+        pass
     logger.warning("GPU/node diagnostics: %s", gpu_info)
     wandb.config.update(gpu_info, allow_val_change=True)
     return hostname

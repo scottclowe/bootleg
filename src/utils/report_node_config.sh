@@ -86,6 +86,34 @@ echo ""
 echo "numactl --show"
 numactl --show || echo "No numactl"
 echo ""
+echo "-------- Reporting CPU frequency configuration --------------------------"
+date
+echo ""
+echo "CPU frequency governor:"
+cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor 2>/dev/null || echo "N/A"
+echo ""
+echo "CPU frequency driver:"
+cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_driver 2>/dev/null || echo "N/A"
+echo ""
+echo "CPU frequency limits (kHz): min / cur / max"
+CPU_MIN=$(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_min_freq 2>/dev/null || echo "N/A")
+CPU_CUR=$(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq 2>/dev/null || echo "N/A")
+CPU_MAX=$(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_max_freq 2>/dev/null || echo "N/A")
+CPU_HW_MIN=$(cat /sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_min_freq 2>/dev/null || echo "N/A")
+CPU_HW_MAX=$(cat /sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq 2>/dev/null || echo "N/A")
+echo "  scaling:  $CPU_MIN / $CPU_CUR / $CPU_MAX"
+echo "  hw:       $CPU_HW_MIN / - / $CPU_HW_MAX"
+echo ""
+echo "Per-CPU current frequencies (kHz):"
+paste /sys/devices/system/cpu/cpu*/cpufreq/scaling_cur_freq 2>/dev/null \
+    | tr '\t' '\n' | sort -n | uniq -c | sort -rn || echo "N/A"
+echo ""
+echo "Available governors:"
+cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_available_governors 2>/dev/null || echo "N/A"
+echo ""
+echo "cpupower frequency-info (cpu0):"
+cpupower -c 0 frequency-info 2>/dev/null || echo "No cpupower"
+echo ""
 echo "torch info:"
 python -c "import torch; print(f'pytorch={torch.__version__}, cuda={torch.cuda.is_available()}, gpus={torch.cuda.device_count()}')"
 python -c "import torch; print(str(torch.ones(1, device=torch.device('cuda')))); print('able to use cuda')"

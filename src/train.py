@@ -1653,6 +1653,13 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
                         except Exception:
                             pass
 
+                    # -- CPU frequency tracking (diagnose CPU throttling)
+                    try:
+                        with open("/sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq") as _f:
+                            log_dict["Pretraining/stepwise/cpu/freq_mhz"] = int(_f.read().strip()) / 1000
+                    except Exception:
+                        pass
+
                     # -- CUDA memory tracking
                     log_dict["Pretraining/stepwise/gpu/memory_allocated_mb"] = torch.cuda.memory_allocated() / 1024**2
                     log_dict["Pretraining/stepwise/gpu/memory_reserved_mb"] = torch.cuda.memory_reserved() / 1024**2
