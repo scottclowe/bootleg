@@ -1644,6 +1644,19 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
                         log_dict["Pretraining/stepwise/gpu/clock_mem_mhz"] = pynvml.nvmlDeviceGetClockInfo(
                             _gpu_handle, pynvml.NVML_CLOCK_MEM
                         )
+                        # Clock throttle reasons bitmask (0 = no throttling)
+                        try:
+                            log_dict["Pretraining/stepwise/gpu/throttle_reasons"] = (
+                                pynvml.nvmlDeviceGetCurrentClocksEventReasons(_gpu_handle)
+                            )
+                        except AttributeError:
+                            # Older pynvml versions use a different name
+                            try:
+                                log_dict["Pretraining/stepwise/gpu/throttle_reasons"] = (
+                                    pynvml.nvmlDeviceGetCurrentClocksThrottleReasons(_gpu_handle)
+                                )
+                            except Exception:
+                                pass
                     except Exception:
                         try:
                             _smi_step = subprocess.run(
@@ -1672,6 +1685,16 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
                     try:
                         with open("/sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq") as _f:
                             log_dict["Pretraining/stepwise/cpu/freq_mhz"] = int(_f.read().strip()) / 1000
+                    except Exception:
+                        pass
+
+                    # -- Data source tracking (rank-0 node only; other nodes may differ)
+                    try:
+                        _ds = unsupervised_loader.dataset
+                        if hasattr(_ds, "dataset"):
+                            _ds = _ds.dataset  # unwrap subset wrapper
+                        if hasattr(_ds, "_copy_switched"):
+                            log_dict["Pretraining/stepwise/data/is_local"] = int(_ds._copy_switched)
                     except Exception:
                         pass
 
