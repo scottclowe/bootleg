@@ -167,6 +167,52 @@ def log_gpu_diagnostics(device=None):
     gpu_info["node/slurm_localid"] = os.environ.get("SLURM_LOCALID", "")
     gpu_info["node/slurm_job_id"] = os.environ.get("SLURM_JOB_ID", "")
     gpu_info["node/slurm_cluster"] = os.environ.get("SLURM_CLUSTER_NAME", "")
+    # -- GPU PCI bus and NUMA affinity (detect cross-NUMA GPU access)
+    try:
+        smi_pci = subprocess.run(
+            [
+                "nvidia-smi",
+                "--query-gpu=pci.bus_id",
+                "--format=csv,noheader",
+                f"--id={int(os.environ.get('SLURM_LOCALID', '0'))}",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        if smi_pci.returncode == 0:
+            pci_bus = smi_pci.stdout.strip()
+            gpu_info["gpu/pci_bus"] = pci_bus
+            # Read the NUMA node for this GPU from sysfs
+            pci_addr = pci_bus.lower().replace("0000:", "")
+            numa_path = f"/sys/bus/pci/devices/{pci_addr}/numa_node"
+            try:
+                with open(numa_path) as f:
+                    gpu_info["gpu/numa_node"] = int(f.read().strip())
+            except Exception:
+                pass
+    except Exception:
+        pass
+    try:
+        cpu_affinity = os.sched_getaffinity(0)
+        gpu_info["process/cpu_cores"] = f"{min(cpu_affinity)}-{max(cpu_affinity)}"
+        gpu_info["process/n_cpu_cores"] = len(cpu_affinity)
+    except Exception:
+        pass
+    try:
+        numactl = subprocess.run(
+            ["numactl", "--show"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        if numactl.returncode == 0:
+            for line in numactl.stdout.splitlines():
+                if line.startswith("nodebind:"):
+                    gpu_info["process/numa_nodes"] = line.split(":", 1)[1].strip()
+                    break
+    except Exception:
+        pass
     try:
         smi = subprocess.run(
             [
