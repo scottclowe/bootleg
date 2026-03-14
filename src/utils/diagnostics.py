@@ -239,6 +239,30 @@ def log_gpu_diagnostics(device=None):
     gpu_info["node/slurm_localid"] = os.environ.get("SLURM_LOCALID", "")
     gpu_info["node/slurm_job_id"] = os.environ.get("SLURM_JOB_ID", "")
     gpu_info["node/slurm_cluster"] = os.environ.get("SLURM_CLUSTER_NAME", "")
+    # -- BIOS/firmware versions (detect node-level hardware differences)
+    for sysfs_key, config_key in [
+        ("bios_version", "node/bios_version"),
+        ("bios_date", "node/bios_date"),
+        ("board_name", "node/board_name"),
+        ("board_version", "node/board_version"),
+        ("product_name", "node/product_name"),
+    ]:
+        try:
+            with open(f"/sys/class/dmi/id/{sysfs_key}") as f:
+                gpu_info[config_key] = f.read().strip()
+        except Exception:
+            pass
+    try:
+        smi_vbios = subprocess.run(
+            ["nvidia-smi", "--query-gpu=vbios_version", "--format=csv,noheader"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        if smi_vbios.returncode == 0:
+            gpu_info["gpu/vbios_version"] = smi_vbios.stdout.strip().replace("\n", "; ")
+    except Exception:
+        pass
     # -- GPU PCI bus and NUMA affinity (detect cross-NUMA GPU access)
     try:
         smi_pci = subprocess.run(
