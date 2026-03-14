@@ -263,6 +263,27 @@ def log_gpu_diagnostics(device=None):
             gpu_info["gpu/vbios_version"] = smi_vbios.stdout.strip().replace("\n", "; ")
     except Exception:
         pass
+    # -- CPU microcode/stepping (detect silicon revision differences)
+    try:
+        with open("/proc/cpuinfo") as f:
+            for line in f:
+                if line.startswith("stepping"):
+                    gpu_info["cpu/stepping"] = int(line.split(":")[1].strip())
+                elif line.startswith("microcode"):
+                    gpu_info["cpu/microcode"] = line.split(":")[1].strip()
+                if "cpu/stepping" in gpu_info and "cpu/microcode" in gpu_info:
+                    break
+    except Exception:
+        pass
+    # -- Memory config
+    try:
+        with open("/proc/meminfo") as f:
+            for line in f:
+                if line.startswith("MemTotal:"):
+                    gpu_info["node/mem_total_gb"] = round(int(line.split()[1]) / 1024**2, 1)
+                    break
+    except Exception:
+        pass
     # -- GPU PCI bus and NUMA affinity (detect cross-NUMA GPU access)
     try:
         smi_pci = subprocess.run(
