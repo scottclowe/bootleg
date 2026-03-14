@@ -121,6 +121,67 @@ echo "torch info:"
 python -c "import torch; print(f'pytorch={torch.__version__}, cuda={torch.cuda.is_available()}, gpus={torch.cuda.device_count()}')"
 python -c "import torch; print(str(torch.ones(1, device=torch.device('cuda')))); print('able to use cuda')"
 echo ""
+echo "-------- GPU compute and NUMA diagnostic --------------------------------"
+python -c "
+import torch, time, os, subprocess
+
+dev = int(os.environ.get('SLURM_LOCALID', '0'))
+torch.cuda.set_device(dev)
+
+# NUMA affinity
+try:
+    r = subprocess.run(['nvidia-smi', '--query-gpu=pci.bus_id', '--format=csv,noheader', f'--id={dev}'], capture_output=True, text=True, timeout=5)
+    pci_bus = r.stdout.strip() if r.returncode == 0 else 'N/A'
+    pci_addr = pci_bus.lower().replace('0000:', '')
+    with open(f'/sys/bus/pci/devices/{pci_addr}/numa_node') as f:
+        gpu_numa = f.read().strip()
+except Exception:
+    pci_bus, gpu_numa = 'N/A', 'N/A'
+
+try:
+    cpus = os.sched_getaffinity(0)
+    cpu_range = f'{min(cpus)}-{max(cpus)} ({len(cpus)} cores)'
+except Exception:
+    cpu_range = 'N/A'
+
+print(f'GPU PCI bus:    {pci_bus}')
+print(f'GPU NUMA node:  {gpu_numa}')
+print(f'Process CPUs:   {cpu_range}')
+
+# Small matmul benchmark (compute-bound, sensitive to NUMA misaffinity)
+A = torch.randn(256, 256, device='cuda')
+B = torch.randn(256, 256, device='cuda')
+for _ in range(100):
+    torch.mm(A, B)
+torch.cuda.synchronize()
+t0 = time.time()
+for _ in range(50000):
+    torch.mm(A, B)
+torch.cuda.synchronize()
+elapsed = time.time() - t0
+ms = elapsed / 50000 * 1000
+
+# Many small ops benchmark (sensitive to kernel launch overhead)
+xs = [torch.randn(64, 64, device='cuda') for _ in range(20)]
+for _ in range(100):
+    y = xs[0]
+    for x in xs[1:]:
+        y = y + x
+torch.cuda.synchronize()
+t0 = time.time()
+for _ in range(10000):
+    y = xs[0]
+    for x in xs[1:]:
+        y = y + x
+torch.cuda.synchronize()
+elapsed2 = time.time() - t0
+ms2 = elapsed2 / 10000 * 1000
+
+status = 'OK' if ms < 0.03 else 'SLOW (possible NUMA misaffinity)'
+print(f'Matmul 256x256: {ms:.4f} ms/iter  [{status}]')
+print(f'Small ops (19x add 64x64): {ms2:.4f} ms/iter')
+" 2>/dev/null || echo "GPU benchmark failed"
+echo ""
 echo "-------- Reporting NCCL configuration ----------------------------------"
 echo ""
 echo "NCCL_MIN_NCHANNELS      = $NCCL_MIN_NCHANNELS"
