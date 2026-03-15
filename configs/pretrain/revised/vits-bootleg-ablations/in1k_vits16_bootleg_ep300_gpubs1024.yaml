@@ -70,4 +70,4 @@ optimization:
   warmup: 69
   weight_decay: 0.05
 knn_monitor:
-  enabled: true
+  enabled: false
