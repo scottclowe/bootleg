@@ -176,7 +176,7 @@ def cluster_and_evaluate(
     Returns
     -------
     results : dict
-        Nested dict: {method: {label_type + "_ami": ami_score, ...}, ...}.
+        Nested dict: {method: {label_type + "/ami": ami_score, ...}, ...}.
     pred_labels_dict : dict
         Nested dict: {method: {label_type: np.ndarray of shape (N,)}, ...}.
         Cluster assignments for each method and label type (since k may
@@ -207,7 +207,7 @@ def cluster_and_evaluate(
         for method, label_name, gt_labels, k in tasks:
             logger.info(f"Clustering with {method}, k={k} for label type '{label_name}'")
             pred_labels, ami = _clustering_task(reduced, gt_labels, k, method, seed)
-            results[method][f"{label_name}_ami"] = ami
+            results[method][f"{label_name}/ami"] = ami
             pred_labels_dict[method][label_name] = pred_labels
             logger.info(f"  {method}/{label_name}: AMI={ami:.4f}")
     else:
@@ -221,7 +221,7 @@ def cluster_and_evaluate(
             for future in as_completed(future_to_key):
                 method, label_name = future_to_key[future]
                 pred_labels, ami = future.result()
-                results[method][f"{label_name}_ami"] = ami
+                results[method][f"{label_name}/ami"] = ami
                 pred_labels_dict[method][label_name] = pred_labels
                 logger.info(f"  {method}/{label_name}: AMI={ami:.4f}")
 

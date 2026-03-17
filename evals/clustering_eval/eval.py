@@ -427,10 +427,8 @@ def main(
             for metric_name, value in metrics.items():
                 if ds_name.startswith("_"):
                     log_dict[f"clustering/{method}/{metric_name}"] = value
-                elif multi_datasets is not None:
-                    log_dict[f"clustering/{method}/{ds_name}/{metric_name}"] = value
                 else:
-                    log_dict[f"clustering/{method}/{metric_name}"] = value
+                    log_dict[f"clustering/{method}/{ds_name}/{metric_name}"] = value
         if log_dict:
             wandb.log(log_dict, commit=True)
 
@@ -553,9 +551,9 @@ def main(
                 for ds_name, results in all_results.items():
                     u_name = ds_name.lower().replace("-", "").replace("_", "")
                     if "mixedsame" in u_name and method in results:
-                        mixed_same_ami = results[method].get("class_ami")
+                        mixed_same_ami = results[method].get("class/ami")
                     elif "mixedrand" in u_name and method in results:
-                        mixed_rand_ami = results[method].get("class_ami")
+                        mixed_rand_ami = results[method].get("class/ami")
                 if mixed_same_ami is not None and mixed_rand_ami is not None:
                     gap = mixed_same_ami - mixed_rand_ami
                     all_results.setdefault("_summary", {})[method] = {"background_gap": gap}
