@@ -40,6 +40,7 @@ from evals._common.helper import init_model
 from evals._common.third_party import load_pretrained_model as load_third_party_model
 from evals.ood_detection.eval import make_eval_transform
 from evals.ood_detection.feature_extraction import extract_features_single_layer
+from evals.scaffold import check_time_and_requeue
 from src.datasets.image_dataset import make_image_dataloader
 from src.utils.checkpoint import safe_torch_save
 from src.utils.diagnostics import log_gpu_diagnostics
@@ -335,11 +336,37 @@ def main(
     if not os.path.exists(folder):
         os.makedirs(folder, exist_ok=True)
 
+    # -- Checkpoint for resuming after preemption
+    progress_checkpoint_path = os.path.join(folder, "clustering-checkpoint.pth.tar")
+    resume_checkpoint = resume_preempt or args_eval.get("resume_checkpoint", False)
+    clustering_config_signature = {
+        "pca_dim": pca_dim,
+        "umap_dim": umap_dim,
+        "umap_n_neighbors": umap_n_neighbors,
+        "n_clusters": n_clusters,
+        "methods": sorted(methods),
+    }
+    saved_state = None
+    if resume_checkpoint and os.path.exists(progress_checkpoint_path):
+        logger.info(f"Loading progress checkpoint from {progress_checkpoint_path}")
+        saved_state = torch.load(progress_checkpoint_path, map_location="cpu", weights_only=False)
+        logger.info(f"  Completed datasets: {saved_state.get('completed_datasets', [])}")
+        # Invalidate if clustering config changed
+        saved_signature = saved_state.get("clustering_config_signature")
+        if saved_signature is not None and saved_signature != clustering_config_signature:
+            logger.warning(
+                "Clustering config changed since checkpoint was saved. Invalidating cached results.\n"
+                f"  Saved: {saved_signature}\n"
+                f"  Current: {clustering_config_signature}"
+            )
+            saved_state = None
+
     # Synchronize before wandb.init
     if dist.is_initialized():
         dist.barrier()
 
     # -- wandb
+    wandb_run_id = None
     if use_wandb:
         import wandb
 
@@ -357,9 +384,13 @@ def main(
             wandb_run_name = f"{eval_tag}__{pretrain_id}"
         else:
             wandb_run_name = eval_tag or "clustering_eval"
-        wandb_run_id = os.environ.get("SLURM_JOB_ID", None)
-        if wandb_run_id is not None and os.environ.get("SLURM_CLUSTER_NAME", "") != "":
-            wandb_run_id = os.environ["SLURM_CLUSTER_NAME"] + "." + wandb_run_id
+        # Reuse wandb run ID from progress checkpoint if available (allows
+        # resuming the same wandb run across different SLURM job IDs).
+        wandb_run_id = saved_state.get("run_id", None) if saved_state else None
+        if wandb_run_id is None:
+            wandb_run_id = os.environ.get("SLURM_JOB_ID", None)
+            if wandb_run_id is not None and os.environ.get("SLURM_CLUSTER_NAME", "") != "":
+                wandb_run_id = os.environ["SLURM_CLUSTER_NAME"] + "." + wandb_run_id
         tags = ["eval", "clustering", eval_tag] if eval_tag else ["eval", "clustering"]
         wandb.init(
             project="bootleg",
@@ -369,16 +400,46 @@ def main(
             dir=folder,
             job_type="clustering",
             tags=tags,
-            resume="never",
+            resume="allow" if resume_checkpoint else "never",
             settings=wandb.Settings(init_timeout=120),
         )
         log_gpu_diagnostics()
+
+    # -- Helper closures for incremental saving / logging
+    def save_progress_checkpoint():
+        if rank == 0:
+            state = {
+                "all_results": all_results,
+                "completed_datasets": sorted(completed_datasets),
+                "clustering_config_signature": clustering_config_signature,
+                "run_id": wandb_run_id,
+            }
+            safe_torch_save(state, progress_checkpoint_path)
+            logger.info(f"Progress checkpoint saved to {progress_checkpoint_path}")
+
+    def log_wandb_dataset(ds_name, ds_results):
+        """Push results for one dataset to wandb."""
+        if not use_wandb:
+            return
+        log_dict = {}
+        for method, metrics in ds_results.items():
+            for metric_name, value in metrics.items():
+                if ds_name.startswith("_"):
+                    log_dict[f"clustering/{method}/{metric_name}"] = value
+                elif multi_datasets is not None:
+                    log_dict[f"clustering/{method}/{ds_name}/{metric_name}"] = value
+                else:
+                    log_dict[f"clustering/{method}/{metric_name}"] = value
+        if log_dict:
+            wandb.log(log_dict, commit=True)
 
     # ===================================================================== #
     # CLUSTERING EVALUATION
     # ===================================================================== #
 
-    all_results = {}
+    # Initialize state from checkpoint or fresh
+    all_results = saved_state.get("all_results", {}) if saved_state else {}
+    completed_datasets = set(saved_state.get("completed_datasets", [])) if saved_state else set()
 
     if multi_datasets is not None:
         # -- IN-9 multi-dataset mode: iterate over variants
@@ -455,12 +516,31 @@ def main(
                 "n_workers": n_workers,
             }
             for ds_name in multi_datasets:
+                if ds_name in completed_datasets:
+                    logger.info(f"Skipping {ds_name} (loaded from checkpoint)")
+                    continue
+                t_start_ds = time.time()
                 all_results[ds_name] = _cluster_one_dataset(
                     ds_name,
                     all_ds_data[ds_name],
                     folder,
                     cluster_kwargs,
                 )
+                completed_datasets.add(ds_name)
+                log_wandb_dataset(ds_name, all_results[ds_name])
+                save_progress_checkpoint()
+                t_ds = time.time() - t_start_ds
+                remaining = sum(1 for d in multi_datasets if d not in completed_datasets)
+                if check_time_and_requeue(
+                    timeout,
+                    t_ds,
+                    use_wandb,
+                    rank,
+                    logger,
+                    t0=_GLOBAL_T0,
+                    steps_remaining=remaining,
+                ):
+                    return
 
         # Compute background gap: mixed_same - mixed_rand
         if rank == 0:
@@ -477,6 +557,8 @@ def main(
                     gap = mixed_same_ami - mixed_rand_ami
                     all_results.setdefault("_summary", {})[method] = {"background_gap": gap}
                     logger.info(f"Background gap ({method}): {gap:.4f}")
+            if "_summary" in all_results:
+                log_wandb_dataset("_summary", all_results["_summary"])
 
     else:
         # -- Single dataset mode (e.g., ImageNet-R)
@@ -546,20 +628,26 @@ def main(
                 features_np = features.numpy()
 
         if rank == 0:
-            results, pred_labels_dict = cluster_and_evaluate(
-                features=features_np,
-                labels_dict=labels_dict,
-                pca_dim=pca_dim,
-                umap_dim=umap_dim,
-                umap_n_neighbors=umap_n_neighbors,
-                n_clusters=n_clusters,
-                methods=methods,
-                n_workers=n_workers,
-            )
-            all_results[dataset_name] = results
-            for method, label_map in pred_labels_dict.items():
-                for label_name, pred_labels in label_map.items():
-                    _save_clustering_labels(folder, dataset_name, method, label_name, pred_labels)
+            if dataset_name in completed_datasets:
+                logger.info(f"Skipping {dataset_name} (loaded from checkpoint)")
+            else:
+                results, pred_labels_dict = cluster_and_evaluate(
+                    features=features_np,
+                    labels_dict=labels_dict,
+                    pca_dim=pca_dim,
+                    umap_dim=umap_dim,
+                    umap_n_neighbors=umap_n_neighbors,
+                    n_clusters=n_clusters,
+                    methods=methods,
+                    n_workers=n_workers,
+                )
+                all_results[dataset_name] = results
+                for method, label_map in pred_labels_dict.items():
+                    for label_name, pred_labels in label_map.items():
+                        _save_clustering_labels(folder, dataset_name, method, label_name, pred_labels)
+                completed_datasets.add(dataset_name)
+                log_wandb_dataset(dataset_name, all_results[dataset_name])
+                save_progress_checkpoint()
 
     # ===================================================================== #
     # Output results
@@ -588,21 +676,7 @@ def main(
                         f.write(f"{ds_name},{method},{metric_name},{value:.6f}\n")
         logger.info(f"Results written to {csv_file}")
 
-    # Log to wandb
     if use_wandb:
-        log_dict = {}
-        for ds_name, ds_results in all_results.items():
-            for method, metrics in ds_results.items():
-                for metric_name, value in metrics.items():
-                    if ds_name.startswith("_"):
-                        log_dict[f"clustering/{method}/{metric_name}"] = value
-                    elif multi_datasets is not None:
-                        # IN-9 mode: include variant name
-                        log_dict[f"clustering/{method}/{ds_name}/{metric_name}"] = value
-                    else:
-                        log_dict[f"clustering/{method}/{metric_name}"] = value
-
-        wandb.log(log_dict)
         wandb.finish(exit_code=0)
 
     logger.info("Clustering evaluation complete!")
