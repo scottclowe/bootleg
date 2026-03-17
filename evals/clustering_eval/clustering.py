@@ -19,7 +19,7 @@ logger = logging.getLogger(__name__)
 
 def reduce_features(
     features: np.ndarray,
-    pca_dim: int = 200,
+    pca_dim: int = 0,
     umap_dim: int = 50,
     umap_n_neighbors: int = 30,
     do_zscore: bool = None,
@@ -32,7 +32,7 @@ def reduce_features(
     ----------
     features : np.ndarray
         Feature matrix of shape (N, D).
-    pca_dim : int, default=200
+    pca_dim : int, default=0
         Number of PCA components. Set to 0 to skip PCA.
     umap_dim : int, default=50
         Number of UMAP components. Set to 0 to skip UMAP.
