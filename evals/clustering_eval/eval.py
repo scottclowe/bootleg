@@ -442,6 +442,15 @@ def main(
     all_results = saved_state.get("all_results", {}) if saved_state else {}
     completed_datasets = set(saved_state.get("completed_datasets", [])) if saved_state else set()
 
+    cluster_kwargs = {
+        "pca_dim": pca_dim,
+        "umap_dim": umap_dim,
+        "umap_n_neighbors": umap_n_neighbors,
+        "n_clusters": n_clusters,
+        "methods": methods,
+        "n_workers": n_workers,
+    }
+
     if multi_datasets is not None:
         # -- IN-9 multi-dataset mode: iterate over variants
         logger.info(f"Multi-dataset mode: {multi_datasets}")
@@ -509,14 +518,6 @@ def main(
 
         # -- Cluster all datasets sequentially (each uses all CPUs internally)
         if rank == 0:
-            cluster_kwargs = {
-                "pca_dim": pca_dim,
-                "umap_dim": umap_dim,
-                "umap_n_neighbors": umap_n_neighbors,
-                "n_clusters": n_clusters,
-                "methods": methods,
-                "n_workers": n_workers,
-            }
             for ds_name in multi_datasets:
                 if ds_name in completed_datasets:
                     logger.info(f"Skipping {ds_name} (loaded from checkpoint)")
@@ -575,9 +576,7 @@ def main(
                     f" current config specifies '{pretrained_path}'."
                 )
             if rank == 0:
-                f = cached["features"]
-                features_np = f.numpy() if isinstance(f, torch.Tensor) else f
-                labels_dict = cached["labels_dict"]
+                ds_entry = {"features": cached["features"], "labels_dict": cached["labels_dict"]}
         else:
             # -- Extract features from encoder
             _, data_loader, _ = make_image_dataloader(
@@ -628,26 +627,18 @@ def main(
                 return
 
             if rank == 0:
-                features_np = features.numpy()
+                ds_entry = {"features": features, "labels_dict": labels_dict}
 
         if rank == 0:
             if dataset_name in completed_datasets:
                 logger.info(f"Skipping {dataset_name} (loaded from checkpoint)")
             else:
-                results, pred_labels_dict = cluster_and_evaluate(
-                    features=features_np,
-                    labels_dict=labels_dict,
-                    pca_dim=pca_dim,
-                    umap_dim=umap_dim,
-                    umap_n_neighbors=umap_n_neighbors,
-                    n_clusters=n_clusters,
-                    methods=methods,
-                    n_workers=n_workers,
+                all_results[dataset_name] = _cluster_one_dataset(
+                    dataset_name,
+                    ds_entry,
+                    folder,
+                    cluster_kwargs,
                 )
-                all_results[dataset_name] = results
-                for method, label_map in pred_labels_dict.items():
-                    for label_name, pred_labels in label_map.items():
-                        _save_clustering_labels(folder, dataset_name, method, label_name, pred_labels)
                 completed_datasets.add(dataset_name)
                 log_wandb_dataset(dataset_name, all_results[dataset_name])
                 save_progress_checkpoint()
