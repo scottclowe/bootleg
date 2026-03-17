@@ -145,6 +145,31 @@ def _load_clustering_features(features_path):
     return data
 
 
+def _get_available_cpus():
+    """Get number of available CPUs from OS affinity (respects SLURM cgroups)."""
+    try:
+        return len(os.sched_getaffinity(0))
+    except AttributeError:
+        # sched_getaffinity is Linux-only
+        return os.cpu_count() or 1
+
+
+def _cluster_one_dataset(ds_name, entry, folder, cluster_kwargs):
+    """Run cluster_and_evaluate for one dataset and save predicted labels."""
+    f = entry["features"]
+    features_np = f.numpy() if isinstance(f, torch.Tensor) else f
+    labels_dict = entry["labels_dict"]
+    results, pred_labels_dict = cluster_and_evaluate(
+        features=features_np,
+        labels_dict=labels_dict,
+        **cluster_kwargs,
+    )
+    for method, label_map in pred_labels_dict.items():
+        for label_name, pred_labels in label_map.items():
+            _save_clustering_labels(folder, ds_name, method, label_name, pred_labels)
+    return results
+
+
 def main(
     args_eval,
     resume_preempt=False,
@@ -201,6 +226,9 @@ def main(
     methods = args_clustering.get("methods", ["kmeans", "agglomerative"])
     multi_datasets = args_clustering.get("datasets", None)
     extract_features_only = args_clustering.get("extract_features_only", False)
+    n_workers = args_clustering.get("n_workers", 0)
+    if n_workers <= 0:
+        n_workers = _get_available_cpus()
 
     # -- ENCODER OVERWRITE ARGS
     args_encoder = args_eval.get("encoder", {})
@@ -364,29 +392,10 @@ def main(
                     f"Features were extracted from '{cached['pretrained_path']}',"
                     f" current config specifies '{pretrained_path}'."
                 )
-            ds_data = cached["datasets"]
-            missing = [ds for ds in multi_datasets if ds not in ds_data]
+            all_ds_data = cached["datasets"]
+            missing = [ds for ds in multi_datasets if ds not in all_ds_data]
             if missing:
                 raise RuntimeError(f"Features file missing datasets: {missing}. Re-extract.")
-            for ds_name in multi_datasets:
-                if rank == 0:
-                    entry = ds_data[ds_name]
-                    f = entry["features"]
-                    features_np = f.numpy() if isinstance(f, torch.Tensor) else f
-                    labels_dict = entry["labels_dict"]
-                    results, pred_labels_dict = cluster_and_evaluate(
-                        features=features_np,
-                        labels_dict=labels_dict,
-                        pca_dim=pca_dim,
-                        umap_dim=umap_dim,
-                        umap_n_neighbors=umap_n_neighbors,
-                        n_clusters=n_clusters,
-                        methods=methods,
-                    )
-                    all_results[ds_name] = results
-                    for method, label_map in pred_labels_dict.items():
-                        for label_name, pred_labels in label_map.items():
-                            _save_clustering_labels(folder, ds_name, method, label_name, pred_labels)
         else:
             # -- Extract features (and optionally cluster)
             all_ds_data = {}
@@ -421,20 +430,6 @@ def main(
                 if rank == 0:
                     labels_dict = {"class": labels.numpy()}
                     all_ds_data[ds_name] = {"features": features, "labels_dict": labels_dict}
-                    if not extract_features_only:
-                        results, pred_labels_dict = cluster_and_evaluate(
-                            features=features.numpy(),
-                            labels_dict=labels_dict,
-                            pca_dim=pca_dim,
-                            umap_dim=umap_dim,
-                            umap_n_neighbors=umap_n_neighbors,
-                            n_clusters=n_clusters,
-                            methods=methods,
-                        )
-                        all_results[ds_name] = results
-                        for method, label_map in pred_labels_dict.items():
-                            for label_name, pred_labels in label_map.items():
-                                _save_clustering_labels(folder, ds_name, method, label_name, pred_labels)
 
             if extract_features_only:
                 if rank == 0:
@@ -448,6 +443,24 @@ def main(
                     )
                 logger.info("Feature extraction complete (extract_only mode).")
                 return
+
+        # -- Cluster all datasets sequentially (each uses all CPUs internally)
+        if rank == 0:
+            cluster_kwargs = {
+                "pca_dim": pca_dim,
+                "umap_dim": umap_dim,
+                "umap_n_neighbors": umap_n_neighbors,
+                "n_clusters": n_clusters,
+                "methods": methods,
+                "n_workers": n_workers,
+            }
+            for ds_name in multi_datasets:
+                all_results[ds_name] = _cluster_one_dataset(
+                    ds_name,
+                    all_ds_data[ds_name],
+                    folder,
+                    cluster_kwargs,
+                )
 
         # Compute background gap: mixed_same - mixed_rand
         if rank == 0:
@@ -541,6 +554,7 @@ def main(
                 umap_n_neighbors=umap_n_neighbors,
                 n_clusters=n_clusters,
                 methods=methods,
+                n_workers=n_workers,
             )
             all_results[dataset_name] = results
             for method, label_map in pred_labels_dict.items():

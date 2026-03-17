@@ -6,6 +6,7 @@ and measure alignment with ground truth labels via Adjusted Mutual Information.
 """
 
 import logging
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Dict, List, Optional
 
 import numpy as np
@@ -133,6 +134,13 @@ def run_clustering(
     return labels
 
 
+def _clustering_task(reduced, gt_labels, k, method, seed):
+    """Run clustering and compute AMI for a single (method, label_type) pair."""
+    pred_labels = run_clustering(reduced, n_clusters=k, method=method, seed=seed)
+    ami = adjusted_mutual_info_score(gt_labels, pred_labels)
+    return pred_labels, float(ami)
+
+
 def cluster_and_evaluate(
     features: np.ndarray,
     labels_dict: Dict[str, np.ndarray],
@@ -142,6 +150,7 @@ def cluster_and_evaluate(
     n_clusters: Optional[int] = None,
     methods: Optional[List[str]] = None,
     seed: int = 0,
+    n_workers: int = 0,
 ) -> Dict[str, Dict[str, float]]:
     """
     Full pipeline: reduce features, cluster, compute AMI per label type per method.
@@ -184,19 +193,39 @@ def cluster_and_evaluate(
         features, pca_dim=pca_dim, umap_dim=umap_dim, umap_n_neighbors=umap_n_neighbors, seed=seed
     )
 
-    results = {}
-    pred_labels_dict = {}
+    # Build task list: all (method, label_type) combinations
+    tasks = []
     for method in methods:
-        results[method] = {}
-        pred_labels_dict[method] = {}
         for label_name, gt_labels in labels_dict.items():
             k = n_clusters if n_clusters is not None else len(np.unique(gt_labels))
-            logger.info(f"Clustering with {method}, k={k} for label type '{label_name}'")
+            tasks.append((method, label_name, gt_labels, k))
 
-            pred_labels = run_clustering(reduced, n_clusters=k, method=method, seed=seed)
-            ami = adjusted_mutual_info_score(gt_labels, pred_labels)
-            results[method][f"{label_name}_ami"] = float(ami)
+    # Determine effective number of workers
+    effective_workers = min(n_workers, len(tasks))
+
+    results = {method: {} for method in methods}
+    pred_labels_dict = {method: {} for method in methods}
+
+    if effective_workers <= 1:
+        for method, label_name, gt_labels, k in tasks:
+            logger.info(f"Clustering with {method}, k={k} for label type '{label_name}'")
+            pred_labels, ami = _clustering_task(reduced, gt_labels, k, method, seed)
+            results[method][f"{label_name}_ami"] = ami
             pred_labels_dict[method][label_name] = pred_labels
             logger.info(f"  {method}/{label_name}: AMI={ami:.4f}")
+    else:
+        logger.info(f"Running {len(tasks)} clustering tasks with {effective_workers} workers")
+        with ThreadPoolExecutor(max_workers=effective_workers) as executor:
+            future_to_key = {}
+            for method, label_name, gt_labels, k in tasks:
+                logger.info(f"Submitting: {method}, k={k} for '{label_name}'")
+                future = executor.submit(_clustering_task, reduced, gt_labels, k, method, seed)
+                future_to_key[future] = (method, label_name)
+            for future in as_completed(future_to_key):
+                method, label_name = future_to_key[future]
+                pred_labels, ami = future.result()
+                results[method][f"{label_name}_ami"] = ami
+                pred_labels_dict[method][label_name] = pred_labels
+                logger.info(f"  {method}/{label_name}: AMI={ami:.4f}")
 
     return results, pred_labels_dict
