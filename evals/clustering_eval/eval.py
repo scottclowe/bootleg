@@ -122,13 +122,13 @@ def _parse_imagenet_r_labels(dataset):
     }
 
 
-def _save_clustering_labels(folder, dataset_name, method, label_name, pred_labels):
-    """Save predicted cluster labels to a .npy file."""
-    ds_key = dataset_name.lower().replace("-", "_").replace(" ", "_")
-    fname = f"labels_{ds_key}_{method}_{label_name}.npy"
+def _save_cluster_assignments(folder, dataset_name, method, k, pred_labels):
+    """Save predicted cluster assignments to a .npy file."""
+    ds_key = dataset_name.lower().replace(" ", "-")
+    fname = f"clusters_{ds_key}_{method}-{k}.npy"
     fpath = os.path.join(folder, fname)
     np.save(fpath, pred_labels)
-    logger.info(f"Cluster labels saved to {fpath}")
+    logger.info(f"Cluster assignments saved to {fpath}")
 
 
 def _save_clustering_features(features_path, save_dict):
@@ -156,7 +156,7 @@ def _get_available_cpus():
 
 
 def _cluster_one_dataset(ds_name, entry, folder, cluster_kwargs):
-    """Run cluster_and_evaluate for one dataset and save predicted labels."""
+    """Run cluster_and_evaluate for one dataset and save cluster assignments."""
     f = entry["features"]
     features_np = f.numpy() if isinstance(f, torch.Tensor) else f
     labels_dict = entry["labels_dict"]
@@ -165,9 +165,9 @@ def _cluster_one_dataset(ds_name, entry, folder, cluster_kwargs):
         labels_dict=labels_dict,
         **cluster_kwargs,
     )
-    for method, label_map in pred_labels_dict.items():
-        for label_name, pred_labels in label_map.items():
-            _save_clustering_labels(folder, ds_name, method, label_name, pred_labels)
+    for method, k_labels in pred_labels_dict.items():
+        for k, pred_labels in k_labels.items():
+            _save_cluster_assignments(folder, ds_name, method, k, pred_labels)
     return results
 
 
@@ -425,10 +425,7 @@ def main(
         log_dict = {}
         for method, metrics in ds_results.items():
             for metric_name, value in metrics.items():
-                if ds_name.startswith("_"):
-                    log_dict[f"clustering/{method}/{metric_name}"] = value
-                else:
-                    log_dict[f"clustering/{method}/{ds_name}/{metric_name}"] = value
+                log_dict[f"clustering/{method}/{ds_name}/{metric_name}"] = value
         if log_dict:
             wandb.log(log_dict, commit=True)
 
@@ -546,20 +543,32 @@ def main(
         # Compute background gap: mixed_same - mixed_rand
         if rank == 0:
             for method in methods:
-                mixed_same_ami = None
-                mixed_rand_ami = None
+                mixed_same = {}
+                mixed_rand = {}
                 for ds_name, results in all_results.items():
                     u_name = ds_name.lower().replace("-", "").replace("_", "")
                     if "mixedsame" in u_name and method in results:
-                        mixed_same_ami = results[method].get("class/ami")
+                        mixed_same = results[method]
                     elif "mixedrand" in u_name and method in results:
-                        mixed_rand_ami = results[method].get("class/ami")
-                if mixed_same_ami is not None and mixed_rand_ami is not None:
-                    gap = mixed_same_ami - mixed_rand_ami
-                    all_results.setdefault("_summary", {})[method] = {"background_gap": gap}
-                    logger.info(f"Background gap ({method}): {gap:.4f}")
-            if "_summary" in all_results:
-                log_wandb_dataset("_summary", all_results["_summary"])
+                        mixed_rand = results[method]
+                bg_log_dict = {}
+                for key, same_val in mixed_same.items():
+                    # Compute gap for extrinsic metrics against class labels
+                    # Key format: "k{k}/{metric}/class"
+                    if not key.endswith("/class"):
+                        continue
+                    rand_val = mixed_rand.get(key)
+                    if rand_val is None:
+                        continue
+                    parts = key.rsplit("/", 2)
+                    if len(parts) != 3:
+                        continue
+                    k_prefix, metric, _ = parts
+                    gap = same_val - rand_val
+                    bg_log_dict[f"clustering/{method}/background_gap/{k_prefix}/{metric}"] = gap
+                    logger.info(f"Background gap ({method}, {k_prefix}, {metric}): {gap:.4f}")
+                if use_wandb and bg_log_dict:
+                    wandb.log(bg_log_dict, commit=True)
 
     else:
         # -- Single dataset mode (e.g., ImageNet-R)
@@ -650,8 +659,6 @@ def main(
         logger.info("Clustering Results")
         logger.info("=" * 80)
         for ds_name, ds_results in all_results.items():
-            if ds_name.startswith("_"):
-                continue
             logger.info(f"\n{ds_name}:")
             for method, metrics in ds_results.items():
                 for metric_name, value in metrics.items():
