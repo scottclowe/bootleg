@@ -11,3 +11,4 @@ submitit>=1.5.4
 timm
 torch>=2.0.0
 torchvision
+umap-learn
