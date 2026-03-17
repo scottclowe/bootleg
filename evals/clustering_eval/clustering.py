@@ -66,20 +66,17 @@ def reduce_features(
 
     # UMAP
     if umap_dim > 0 and features.shape[1] > umap_dim:
-        try:
-            import umap
+        import umap
 
-            logger.info(f"Applying UMAP: {features.shape[1]} -> {umap_dim}")
-            reducer = umap.UMAP(
-                n_components=umap_dim,
-                n_neighbors=umap_n_neighbors,
-                min_dist=0.0,
-                random_state=seed,
-                verbose=False,
-            )
-            features = reducer.fit_transform(features)
-        except ImportError:
-            logger.warning("umap-learn not installed, skipping UMAP reduction")
+        logger.info(f"Applying UMAP: {features.shape[1]} -> {umap_dim}")
+        reducer = umap.UMAP(
+            n_components=umap_dim,
+            n_neighbors=umap_n_neighbors,
+            min_dist=0.0,
+            random_state=seed,
+            verbose=False,
+        )
+        features = reducer.fit_transform(features)
 
     logger.info(f"Reduced features: {features.shape}")
     return features
