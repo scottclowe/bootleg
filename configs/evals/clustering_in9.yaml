@@ -7,7 +7,7 @@ logging:
 data:
   root_path: ~/datasets/
   resolution: 224
-  batch_size: 128
+  batch_size: 512
   num_workers: 16
 
 clustering:
@@ -18,4 +18,4 @@ clustering:
   datasets: [in9original, in9mixedrand, in9mixedsame, in9onlyfg, in9nofg]
 
 optimization:
-  use_bfloat16: false
+  use_bfloat16: true

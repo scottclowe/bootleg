@@ -6,7 +6,7 @@ eval_name: clustering_eval
 data:
   root_path: ~/datasets/
   resolution: 224
-  batch_size: 128
+  batch_size: 512
   num_workers: 16
 
 clustering:
