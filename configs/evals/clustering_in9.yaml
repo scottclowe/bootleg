@@ -9,6 +9,7 @@ data:
   resolution: 224
   batch_size: 512
   num_workers: 16
+  copy_data: false
 
 clustering:
   pca_dim: 0

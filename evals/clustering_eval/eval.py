@@ -217,6 +217,7 @@ def main(
     resolution = args_data.get("resolution", 224)
     batch_size = args_data.get("batch_size", 128)
     normalization = args_data.get("normalization", None)
+    copy_data = args_data.get("copy_data", None)
 
     # -- CLUSTERING CONFIG
     args_clustering = args_eval.get("clustering", {})
@@ -474,6 +475,7 @@ def main(
                     rank=rank,
                     root_path=root_path,
                     image_folder=image_folder,
+                    copy_data=copy_data,
                     training=False,
                     drop_last=False,
                     persistent_workers=False,
@@ -587,6 +589,7 @@ def main(
                 rank=rank,
                 root_path=root_path,
                 image_folder=image_folder,
+                copy_data=copy_data,
                 training=False,
                 drop_last=False,
                 persistent_workers=False,
