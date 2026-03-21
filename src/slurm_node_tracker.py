@@ -957,6 +957,78 @@ def _is_job_requeueable(job_id: str, scontrol_output: Optional[str] = None) -> O
 
 
 _DEFAULT_EMAIL_FILE = _get_slurm_tracker_dir() / ".slurm_error_email"
+_MAX_LOG_ATTACH_BYTES = 102400  # 100 KB tail per log file
+
+
+def _resolve_log_files(job_id: str, scontrol_output: Optional[str] = None) -> List[str]:
+    """
+    Find SLURM job log files (.out and .err).
+
+    Parses ``StdOut``/``StdErr`` paths from ``scontrol show job``, then also
+    discovers sibling task-specific logs in the same directory.
+
+    Parameters
+    ----------
+    job_id : str
+        SLURM job ID.
+    scontrol_output : str, optional
+        Pre-fetched ``scontrol show job`` output. If None, queries scontrol.
+
+    Returns
+    -------
+    list of str
+        Paths to existing log files, sorted alphabetically.
+    """
+    if scontrol_output is None:
+        scontrol_output = _query_scontrol_job(job_id)
+
+    paths = set()
+    log_dir = None
+
+    if scontrol_output is not None:
+        for field in ("StdOut", "StdErr"):
+            match = re.search(rf"{field}=(\S+)", scontrol_output)
+            if match:
+                path = Path(match.group(1))
+                if path.is_file():
+                    paths.add(path)
+                    if log_dir is None:
+                        log_dir = path.parent
+
+    # Also discover sibling log files for the same job ID in the same directory
+    if log_dir is not None and log_dir.is_dir():
+        for ext in (f"*{job_id}*.out", f"*{job_id}*.err"):
+            for path in log_dir.glob(ext):
+                if path.is_file():
+                    paths.add(path)
+
+    return sorted(str(p) for p in paths)
+
+
+def _read_file_tail(filepath: str, max_bytes: int = _MAX_LOG_ATTACH_BYTES) -> str:
+    """
+    Read the tail of a file, up to ``max_bytes``.
+
+    Parameters
+    ----------
+    filepath : str
+        Path to the file.
+    max_bytes : int, default=102400
+        Maximum number of bytes to read from the end of the file.
+
+    Returns
+    -------
+    str
+        File content (possibly truncated with a header noting the truncation).
+    """
+    file_size = os.path.getsize(filepath)
+    with open(filepath, "r", errors="replace") as f:
+        if file_size > max_bytes:
+            f.seek(file_size - max_bytes)
+            f.readline()  # Skip partial first line
+            content = f.read()
+            return f"[... truncated, showing last {len(content)} bytes of {file_size} ...]\n{content}"
+        return f.read()
 
 
 def _resolve_job_name(job_id: str, scontrol_output: Optional[str] = None) -> str:
@@ -1042,11 +1114,13 @@ def _resolve_email_address(job_id: str, scontrol_output: Optional[str] = None) -
     return None
 
 
-def _send_error_email(to_address: str, subject: str, body: str, logger_instance=None) -> bool:
+def _send_error_email(to_address: str, subject: str, body: str, logger_instance=None, attachments=None) -> bool:
     """
-    Send an error notification email.
+    Send an error notification email, optionally with file attachments.
 
-    Tries ``mail`` command first, falls back to ``sendmail``.
+    When attachments are provided, constructs a MIME multipart message and
+    sends via ``sendmail``.  Falls back to plain-text (no attachments) via
+    ``mail`` or ``sendmail`` if MIME delivery fails.
 
     Parameters
     ----------
@@ -1058,6 +1132,9 @@ def _send_error_email(to_address: str, subject: str, body: str, logger_instance=
         Email body text.
     logger_instance : logging.Logger, optional
         Logger for warnings. If None, uses the module logger.
+    attachments : list of str, optional
+        Paths to files to attach. Each file is tail-truncated to
+        ``_MAX_LOG_ATTACH_BYTES``.
 
     Returns
     -------
@@ -1066,6 +1143,13 @@ def _send_error_email(to_address: str, subject: str, body: str, logger_instance=
     """
     _log = logger_instance or logging.getLogger(__name__)
 
+    # Try MIME with attachments first (via sendmail)
+    if attachments:
+        if _send_mime_email(to_address, subject, body, attachments, _log):
+            return True
+        _log.warning("MIME email with attachments failed, falling back to plain text")
+
+    # Plain-text fallback (no attachments)
     # Method 1: mail command
     try:
         result = subprocess.run(
@@ -1102,6 +1186,65 @@ def _send_error_email(to_address: str, subject: str, body: str, logger_instance=
         _log.warning(f"sendmail command failed: {exc}")
 
     _log.warning(f"Could not send error notification email to {to_address} (no mail command available)")
+    return False
+
+
+def _send_mime_email(to_address: str, subject: str, body: str, attachments: List[str], _log) -> bool:
+    """
+    Send a MIME multipart email with attachments via ``sendmail``.
+
+    Parameters
+    ----------
+    to_address : str
+        Recipient email address.
+    subject : str
+        Email subject line.
+    body : str
+        Email body text.
+    attachments : list of str
+        Paths to files to attach.
+    _log : logging.Logger
+        Logger instance.
+
+    Returns
+    -------
+    bool
+        True if email was sent successfully, False otherwise.
+    """
+    from email.mime.multipart import MIMEMultipart
+    from email.mime.text import MIMEText
+
+    msg = MIMEMultipart()
+    msg["To"] = to_address
+    msg["Subject"] = subject
+    msg.attach(MIMEText(body, "plain"))
+
+    for filepath in attachments:
+        try:
+            content = _read_file_tail(filepath, _MAX_LOG_ATTACH_BYTES)
+            part = MIMEText(content, "plain")
+            part.add_header("Content-Disposition", "attachment", filename=os.path.basename(filepath))
+            msg.attach(part)
+        except Exception as exc:
+            _log.warning(f"Could not attach {filepath}: {exc}")
+
+    try:
+        result = subprocess.run(
+            ["sendmail", "-t"],
+            input=msg.as_string(),
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        if result.returncode == 0:
+            _log.info(f"MIME email with attachments sent to {to_address}")
+            return True
+        _log.warning(f"sendmail MIME failed (rc={result.returncode}): {result.stderr.strip()}")
+    except FileNotFoundError:
+        pass
+    except Exception as exc:
+        _log.warning(f"sendmail MIME failed: {exc}")
+
     return False
 
 
@@ -1560,6 +1703,7 @@ def _handle_stale_sentinels(stale_failures, node_tracker, merge_exc_node_list="d
         subject_jobs = ", ".join(all_job_ids)
         subject_nodes = ", ".join(all_nodes)
 
+        log_files = _resolve_log_files(SLURM_JOB_ID, scontrol_output=scontrol_output)
         _send_error_email(
             email_addr,
             f"[{cluster}] Job {subject_jobs} SIGABRT/NCCL timeout on {subject_nodes}",
@@ -1576,6 +1720,7 @@ def _handle_stale_sentinels(stale_failures, node_tracker, merge_exc_node_list="d
             f"These failures have been recorded. Updated exclude list: {exclude_param}\n"
             f"Statistics: {node_tracker.get_statistics()}\n",
             logger_instance=_log,
+            attachments=log_files,
         )
 
     # Compute tracked nodes once for dynamic merge
@@ -1794,6 +1939,7 @@ def slurm_error_handler(logger=None, node_tracker=None, merge_exc_node_list="dyn
             email_addr = _resolve_email_address(SLURM_JOB_ID, scontrol_output=scontrol_output)
             if email_addr:
                 job_name = _resolve_job_name(SLURM_JOB_ID, scontrol_output=scontrol_output)
+                log_files = _resolve_log_files(SLURM_JOB_ID, scontrol_output=scontrol_output)
                 _send_error_email(
                     email_addr,
                     f"[{cluster}] Job {SLURM_JOB_ID} CRASHED: {error_type} on {node}",
@@ -1807,6 +1953,7 @@ def slurm_error_handler(logger=None, node_tracker=None, merge_exc_node_list="dyn
                     f"This error type appears to be unrecoverable and requires manual investigation.\n"
                     f"\nTraceback:\n{tb_str}",
                     logger_instance=_log,
+                    attachments=log_files,
                 )
 
             subprocess.run(["scancel", SLURM_JOB_ID], check=True)
@@ -1928,6 +2075,7 @@ def slurm_error_handler(logger=None, node_tracker=None, merge_exc_node_list="dyn
                 email_addr = _resolve_email_address(SLURM_JOB_ID, scontrol_output=scontrol_output)
                 if email_addr:
                     job_name = _resolve_job_name(SLURM_JOB_ID, scontrol_output=scontrol_output)
+                    log_files = _resolve_log_files(SLURM_JOB_ID, scontrol_output=scontrol_output)
                     _send_error_email(
                         email_addr,
                         f"[{cluster}] Job {SLURM_JOB_ID} {status}: {error_type} on {node}",
@@ -1945,6 +2093,7 @@ def slurm_error_handler(logger=None, node_tracker=None, merge_exc_node_list="dyn
                         f"Statistics: {stats}\n"
                         f"\nTraceback:\n{tb_str}",
                         logger_instance=_log,
+                        attachments=log_files,
                     )
 
                 # Wait before deleting the lock file, to block other workers on the node from reporting the error
