@@ -1662,7 +1662,7 @@ def _handle_stale_sentinels(stale_failures, node_tracker, merge_exc_node_list="d
                     capture_output=True,
                     text=True,
                 )
-                if result.returncode != 0:
+                if result.returncode != 0 and "pending" not in result.stderr.strip().lower():
                     _log.error(
                         f"[stale-sentinel] Failed to requeue job {SLURM_JOB_ID}"
                         f" (rc={result.returncode}): {result.stderr.strip()}"
@@ -1872,9 +1872,17 @@ def slurm_error_handler(logger=None, node_tracker=None, merge_exc_node_list="dyn
                         text=True,
                     )
                     if result.returncode != 0:
-                        _log.error(f"Failed to requeue job {SLURM_JOB_ID} (rc={result.returncode})")
-                        status = "FAILED (requeue failed)"
-                        requeue_str = f"but could not be requeued.\nRequeue error: {result.stderr.strip()}"
+                        stderr = result.stderr.strip().lower()
+                        if "pending" in stderr:
+                            # Another worker already requeued this job — treat as success
+                            _log.info(f"Job {SLURM_JOB_ID} is already pending (requeued by another worker)")
+                            requeue_succeeded = True
+                            status = "failed and requeued"
+                            requeue_str = "and was already requeued by another worker."
+                        else:
+                            _log.error(f"Failed to requeue job {SLURM_JOB_ID} (rc={result.returncode})")
+                            status = "FAILED (requeue failed)"
+                            requeue_str = f"but could not be requeued.\nRequeue error: {result.stderr.strip()}"
                     else:
                         requeue_succeeded = True
                         status = "failed and requeued"
