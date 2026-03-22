@@ -720,6 +720,7 @@ def is_recoverable_error(exception: Exception) -> bool:
         "transport endpoint is not connected",
         "software caused connection abort",
         "no space left on device",
+        "bus error",
     ]
 
     # Recoverable error types
