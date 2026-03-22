@@ -22,6 +22,8 @@ import time
 import traceback
 from contextlib import contextmanager
 from datetime import datetime, timedelta
+from email.mime.multipart import MIMEMultipart
+from email.mime.text import MIMEText
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
@@ -1339,8 +1341,11 @@ def _send_error_email(to_address: str, subject: str, body: str, logger_instance=
 
     # Try MIME with attachments first (via sendmail)
     if attachments:
-        if _send_mime_email(to_address, subject, body, attachments, _log):
-            return True
+        try:
+            if _send_mime_email(to_address, subject, body, attachments, _log):
+                return True
+        except Exception as exc:
+            _log.warning(f"MIME email raised exception: {exc}")
         _log.warning("MIME email with attachments failed, falling back to plain text")
 
     # Plain-text fallback (no attachments)
@@ -1405,9 +1410,6 @@ def _send_mime_email(to_address: str, subject: str, body: str, attachments: List
     bool
         True if email was sent successfully, False otherwise.
     """
-    from email.mime.multipart import MIMEMultipart
-    from email.mime.text import MIMEText
-
     msg = MIMEMultipart()
     msg["To"] = to_address
     msg["Subject"] = subject
@@ -2165,36 +2167,39 @@ def slurm_error_handler(logger=None, node_tracker=None, merge_exc_node_list="dyn
             _log.error(f"({error_type}): {e}")
             _log.info("Job will not be requeued")
 
-            # Send email notification before cancelling
-            email_addr = _resolve_email_address(SLURM_JOB_ID, scontrol_output=scontrol_output)
-            if email_addr:
-                job_name = _resolve_job_name(SLURM_JOB_ID, scontrol_output=scontrol_output)
-                log_files = _resolve_log_files(SLURM_JOB_ID, scontrol_output=scontrol_output)
-                reason_msg = reclassify_reason or (
-                    "This error type appears to be unrecoverable and requires manual investigation.\n"
-                )
-                context_str = ""
-                stdout_path = _resolve_stdout_path(SLURM_JOB_ID, scontrol_output=scontrol_output)
-                if stdout_path:
-                    context = _extract_pre_error_context(stdout_path, error_type)
-                    if context:
-                        context_str = f"\n--- stdout context (last lines before error) ---\n{context}\n---\n"
-                _send_error_email(
-                    email_addr,
-                    f"[{cluster}] Job {SLURM_JOB_ID} CRASHED: {error_type} on {node}",
-                    f"Cluster: {cluster}\n"
-                    f"Job ID: {SLURM_JOB_ID}\n"
-                    f"Job name: {job_name}\n"
-                    f"Node: {node}\n"
-                    f"Error type: {error_type}\n"
-                    f"Error message: {e}\n"
-                    f"\n"
-                    f"{reason_msg}"
-                    f"{context_str}"
-                    f"\nTraceback:\n{tb_str}",
-                    logger_instance=_log,
-                    attachments=log_files,
-                )
+            # Send email notification before cancelling (must not prevent scancel)
+            try:
+                email_addr = _resolve_email_address(SLURM_JOB_ID, scontrol_output=scontrol_output)
+                if email_addr:
+                    job_name = _resolve_job_name(SLURM_JOB_ID, scontrol_output=scontrol_output)
+                    log_files = _resolve_log_files(SLURM_JOB_ID, scontrol_output=scontrol_output)
+                    reason_msg = reclassify_reason or (
+                        "This error type appears to be unrecoverable and requires manual investigation.\n"
+                    )
+                    context_str = ""
+                    stdout_path = _resolve_stdout_path(SLURM_JOB_ID, scontrol_output=scontrol_output)
+                    if stdout_path:
+                        context = _extract_pre_error_context(stdout_path, error_type)
+                        if context:
+                            context_str = f"\n--- stdout context (last lines before error) ---\n{context}\n---\n"
+                    _send_error_email(
+                        email_addr,
+                        f"[{cluster}] Job {SLURM_JOB_ID} CRASHED: {error_type} on {node}",
+                        f"Cluster: {cluster}\n"
+                        f"Job ID: {SLURM_JOB_ID}\n"
+                        f"Job name: {job_name}\n"
+                        f"Node: {node}\n"
+                        f"Error type: {error_type}\n"
+                        f"Error message: {e}\n"
+                        f"\n"
+                        f"{reason_msg}"
+                        f"{context_str}"
+                        f"\nTraceback:\n{tb_str}",
+                        logger_instance=_log,
+                        attachments=log_files,
+                    )
+            except Exception as email_exc:
+                _log.warning(f"Failed to send error notification email: {email_exc}")
 
             subprocess.run(["scancel", SLURM_JOB_ID], check=True)
             raise
@@ -2311,37 +2316,40 @@ def slurm_error_handler(logger=None, node_tracker=None, merge_exc_node_list="dyn
                         _log.warning(pending_summary)
                     exclude_str += "\n" + pending_summary
 
-                # Send email notification
-                email_addr = _resolve_email_address(SLURM_JOB_ID, scontrol_output=scontrol_output)
-                if email_addr:
-                    job_name = _resolve_job_name(SLURM_JOB_ID, scontrol_output=scontrol_output)
-                    log_files = _resolve_log_files(SLURM_JOB_ID, scontrol_output=scontrol_output)
-                    context_str = ""
-                    stdout_path = _resolve_stdout_path(SLURM_JOB_ID, scontrol_output=scontrol_output)
-                    if stdout_path:
-                        context = _extract_pre_error_context(stdout_path, error_type)
-                        if context:
-                            context_str = f"\n--- stdout context (last lines before error) ---\n{context}\n---\n"
-                    _send_error_email(
-                        email_addr,
-                        f"[{cluster}] Job {SLURM_JOB_ID} {status}: {error_type} on {node}",
-                        f"Cluster: {cluster}\n"
-                        f"Job ID: {SLURM_JOB_ID}\n"
-                        f"Job name: {job_name}\n"
-                        f"Node: {node}\n"
-                        f"Error type: {error_type}\n"
-                        f"Error message: {e}\n"
-                        f"\n"
-                        f"The job failed on {node} {requeue_str}\n"
-                        f"{exclude_str}\n"
-                        f"\n"
-                        f"Excluded nodes: {stats.get('excluded_nodes', [])}\n"
-                        f"Statistics: {stats}\n"
-                        f"{context_str}"
-                        f"\nTraceback:\n{tb_str}",
-                        logger_instance=_log,
-                        attachments=log_files,
-                    )
+                # Send email notification (must not prevent requeue)
+                try:
+                    email_addr = _resolve_email_address(SLURM_JOB_ID, scontrol_output=scontrol_output)
+                    if email_addr:
+                        job_name = _resolve_job_name(SLURM_JOB_ID, scontrol_output=scontrol_output)
+                        log_files = _resolve_log_files(SLURM_JOB_ID, scontrol_output=scontrol_output)
+                        context_str = ""
+                        stdout_path = _resolve_stdout_path(SLURM_JOB_ID, scontrol_output=scontrol_output)
+                        if stdout_path:
+                            context = _extract_pre_error_context(stdout_path, error_type)
+                            if context:
+                                context_str = f"\n--- stdout context (last lines before error) ---\n{context}\n---\n"
+                        _send_error_email(
+                            email_addr,
+                            f"[{cluster}] Job {SLURM_JOB_ID} {status}: {error_type} on {node}",
+                            f"Cluster: {cluster}\n"
+                            f"Job ID: {SLURM_JOB_ID}\n"
+                            f"Job name: {job_name}\n"
+                            f"Node: {node}\n"
+                            f"Error type: {error_type}\n"
+                            f"Error message: {e}\n"
+                            f"\n"
+                            f"The job failed on {node} {requeue_str}\n"
+                            f"{exclude_str}\n"
+                            f"\n"
+                            f"Excluded nodes: {stats.get('excluded_nodes', [])}\n"
+                            f"Statistics: {stats}\n"
+                            f"{context_str}"
+                            f"\nTraceback:\n{tb_str}",
+                            logger_instance=_log,
+                            attachments=log_files,
+                        )
+                except Exception as email_exc:
+                    _log.warning(f"Failed to send error notification email: {email_exc}")
 
                 # Wait before deleting the lock file, to block other workers on the node from reporting the error
                 time.sleep(t_sleep_max - t_sleep + 5)
