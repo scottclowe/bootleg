@@ -48,7 +48,7 @@ meta:
   use_sdpa: true
   cls_tokens: 1
   reg_tokens: 4
-  pred_reg_tokens: 4
+  pred_reg_tokens: 0
   targets:
   - 'block0.out'
   - 'block3.out'
