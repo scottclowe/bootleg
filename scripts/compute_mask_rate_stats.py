@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
-"""Compute seen rate, target rate, and adjacency statistics for mask configs.
+"""Compute seen rate, target rate, and adjacency statistics for a mask config.
 
-Outputs values suitable for hardcoding in notebooks/tabulate_revised.ipynb.
+Reads a single YAML config file and computes mask statistics, saving results
+to a text file in mask_stats/.
 
 Usage:
-    python scripts/compute_mask_rate_stats.py [--n-batches 10000] [--batch-size 256]
+    python scripts/compute_mask_rate_stats.py configs/pretrain/path/to/config.yaml
+    python scripts/compute_mask_rate_stats.py configs/pretrain/path/to/config.yaml --n-batches 1000
+    python scripts/compute_mask_rate_stats.py configs/pretrain/path/to/config.yaml -o mask_stats/
 """
 import argparse
 import os
@@ -16,12 +19,12 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import torch
 import torch.nn.functional as F
-
-from src.masks.multiblock import MaskCollator
+import yaml
 
 STAT_KEYS = [
     "seen_rate",
     "target_rate",
+    "target_rate_unique",
     "n_cardinal",
     "frac_cardinal",
     "frac_cardinal_uniq",
@@ -32,14 +35,121 @@ STAT_KEYS = [
 ]
 
 
+def make_collator_from_config(config):
+    """Create a MaskCollator from a parsed YAML config dict.
+
+    Mirrors the mask collator construction in src/train.py.
+
+    Parameters
+    ----------
+    config : dict
+        Parsed YAML config with ``mask``, ``data``, and ``meta`` sections.
+
+    Returns
+    -------
+    collator : MaskCollator
+        The mask collator instance.
+    input_size : int
+        Crop size from the config.
+    patch_size : int
+        Patch size from the config.
+    """
+    mask_cfg = config["mask"]
+    crop_size = config["data"].get("crop_size", 224)
+    patch_size = mask_cfg["patch_size"]
+    seed = config["meta"].get("seed", 0)
+
+    strategy = mask_cfg.get("strategy", "multiblock")
+
+    if strategy == "multiblock":
+        from src.masks.multiblock import MaskCollator
+
+        collator = MaskCollator(
+            input_size=(crop_size, crop_size),
+            patch_size=patch_size,
+            pred_mask_scale=mask_cfg["pred_mask_scale"],
+            enc_mask_scale=mask_cfg.get("enc_mask_scale", (0.85, 1.0)),
+            aspect_ratio=mask_cfg["aspect_ratio"],
+            nenc=mask_cfg.get("num_enc_masks", 1),
+            npred=mask_cfg.get("num_pred_masks", 4),
+            min_keep=mask_cfg.get("min_keep", 10),
+            allow_overlap=mask_cfg.get("allow_overlap", False),
+            fix_size_bug=mask_cfg.get("fix_size_bug", True),
+            fix_place_bug=mask_cfg.get("fix_place_bug", True),
+            decorrelate_rng=mask_cfg.get("decorrelate_rng", False),
+            conditional_hw=mask_cfg.get("conditional_hw", False),
+            alternating_orientation=mask_cfg.get("alternating_orientation", False),
+            log_uniform_aspect_ratio=mask_cfg.get("log_uniform_aspect_ratio", False),
+            truncation_method=mask_cfg.get("truncation_method", "last"),
+            world_size=1,
+            rank=0,
+            seed=seed,
+        )
+    elif strategy == "random":
+        from src.masks.random import MaskCollator
+
+        collator = MaskCollator(
+            input_size=(crop_size, crop_size),
+            patch_size=patch_size,
+            ratio=mask_cfg["mask_out_ratio"],
+            world_size=1,
+            rank=0,
+            seed=seed,
+        )
+    elif strategy == "inverseblock":
+        from src.masks.inverseblock import MaskCollator
+
+        collator = MaskCollator(
+            input_size=(crop_size, crop_size),
+            patch_size=patch_size,
+            block_size=mask_cfg.get("block_size", 3),
+            mask_ratio=mask_cfg.get("mask_ratio", 0.8),
+            mask_prob_adjust=mask_cfg.get("mask_prob_adjust", 0.07),
+            num_masks=mask_cfg.get("num_masks", 1),
+            world_size=1,
+            rank=0,
+            seed=seed,
+        )
+    elif strategy == "colornoise":
+        from src.masks.colornoise import MaskCollator
+
+        collator = MaskCollator(
+            color=mask_cfg.get("noise_color", "green"),
+            ratio=mask_cfg["mask_out_ratio"],
+            input_size=(crop_size, crop_size),
+            patch_size=patch_size,
+            noise_data_path=mask_cfg.get("noise_data_path"),
+            world_size=1,
+            rank=0,
+            seed=seed,
+        )
+    elif strategy == "cyclic":
+        from src.masks.cyclic import MaskCollator
+
+        collator = MaskCollator(
+            input_size=(crop_size, crop_size),
+            patch_size=patch_size,
+            mask_ratio=mask_cfg.get("mask_ratio", (0.7, 0.8)),
+            aspect_ratio=mask_cfg.get("aspect_ratio", (0.5, 2.0)),
+            log_uniform_aspect_ratio=mask_cfg.get("log_uniform_aspect_ratio", True),
+            use_inverse_block=mask_cfg.get("use_inverse_block", True),
+            roll=mask_cfg.get("roll", True),
+            world_size=1,
+            rank=0,
+            seed=seed,
+        )
+    else:
+        raise ValueError(f"Unknown mask strategy: {strategy}")
+
+    return collator, crop_size, patch_size
+
+
 def compute_mask_rate_stats(
-    pred_mask_scale,
-    num_pred_masks,
-    aspect_ratio=(0.667, 1.5),
-    n_batches=10000,
-    batch_size=256,
+    collator,
     input_size=224,
     patch_size=16,
+    n_batches=10000,
+    batch_size=256,
 ):
     """Compute mean and std of seen rate, target rate, and adjacency stats.
 
@@ -55,7 +165,24 @@ def compute_mask_rate_stats(
     target patches (sum of per-mask lengths, matching ``target_rate``) and
     unique target patches (distinct grid positions across all pred masks).
 
+    ``target_rate`` is the non-unique sum of mask lengths divided by the
+    total number of tokens.  ``target_rate_unique`` is the fraction of
+    distinct token positions that appear in at least one pred mask.
+
     All statistics are computed per-sample and then averaged.
+
+    Parameters
+    ----------
+    collator : MaskCollator
+        A pre-built mask collator instance.
+    input_size : int
+        Spatial size of the input image.
+    patch_size : int
+        Patch size for the ViT.
+    n_batches : int
+        Number of batches to sample.
+    batch_size : int
+        Number of samples per batch.
 
     Returns
     -------
@@ -64,27 +191,6 @@ def compute_mask_rate_stats(
     """
     H = W = input_size // patch_size
     tok_len = H * W
-    collator = MaskCollator(
-        input_size=(input_size, input_size),
-        patch_size=patch_size,
-        pred_mask_scale=pred_mask_scale,
-        enc_mask_scale=(0.85, 1.0),
-        aspect_ratio=aspect_ratio,
-        nenc=1,
-        npred=num_pred_masks,
-        min_keep=10,
-        allow_overlap=False,
-        fix_size_bug=True,
-        fix_place_bug=True,
-        decorrelate_rng=True,
-        conditional_hw=True,
-        alternating_orientation=True,
-        log_uniform_aspect_ratio=True,
-        truncation_method="side-random-flip",
-        world_size=1,
-        rank=0,
-        seed=0,
-    )
     batch = [torch.zeros(3, 1, 1) for _ in range(batch_size)]
 
     # Running sum / sum-of-squares for online mean/var
@@ -94,19 +200,20 @@ def compute_mask_rate_stats(
 
     for _i in range(n_batches):
         _, masks_enc, masks_pred = collator(batch)
-        B = batch_size
+        # B may differ from batch_size when collator repeats samples (e.g.
+        # inverseblock with num_masks > 1 returns B * num_masks rows).
+        B = masks_enc[0].shape[0]
 
-        # -- Existing rates (same for all samples due to truncation) --
-        enc_len = masks_enc[0].shape[1]
+        # -- Non-unique target rate (sum of mask lengths / tok_len) --
         pred_len_total = sum(m.shape[1] for m in masks_pred)
-        seen_rate_val = enc_len / tok_len
         target_rate_val = pred_len_total / tok_len
 
-        # -- Build seen grid (B, H, W) --
+        # -- Build seen grid (B, H, W) via unique scatter --
         seen_flat = torch.zeros(B, tok_len, dtype=torch.bool)
         for enc_mask in masks_enc:
             seen_flat.scatter_(1, enc_mask.long(), True)
         seen_2d = seen_flat.view(B, H, W)
+        seen_rate = seen_flat.sum(dim=1).float() / tok_len  # (B,)
 
         # -- Build unique target grid (B, H, W) --
         target_flat = torch.zeros(B, tok_len, dtype=torch.bool)
@@ -115,6 +222,7 @@ def compute_mask_rate_stats(
         target_2d = target_flat.view(B, H, W)
 
         n_target_uniq = target_flat.sum(dim=1).float()  # (B,)
+        target_rate_unique = n_target_uniq / tok_len  # (B,)
 
         # -- Adjacency via padded seen grid --
         padded = F.pad(seen_2d.float(), (1, 1, 1, 1), value=0)  # (B, H+2, W+2)
@@ -156,8 +264,9 @@ def compute_mask_rate_stats(
 
         # -- Accumulate running sums --
         vals = {
-            "seen_rate": torch.full((B,), seen_rate_val),
+            "seen_rate": seen_rate,
             "target_rate": torch.full((B,), target_rate_val),
+            "target_rate_unique": target_rate_unique,
             "n_cardinal": n_cardinal_nu,
             "frac_cardinal": frac_cardinal_nu,
             "frac_cardinal_uniq": frac_cardinal_uniq,
@@ -180,102 +289,94 @@ def compute_mask_rate_stats(
     return results
 
 
-CONFIGS = [
-    # (name, num_pred_masks, pred_mask_scale, aspect_ratio)
-    # -- Pred scale ablation --
-    ("predscale080", 4, (0.128, 0.1464), (0.667, 1.5)),
-    ("predscale090", 4, (0.144, 0.1647), (0.667, 1.5)),
-    ("base", 4, (0.160, 0.183), (0.667, 1.5)),
-    ("predscale110", 4, (0.176, 0.2013), (0.667, 1.5)),
-    ("predscale120", 4, (0.192, 0.2196), (0.667, 1.5)),
-    # -- Num masks ablation --
-    ("1mask", 1, (0.575, 0.726), (0.667, 1.5)),
-    ("2masks", 2, (0.281, 0.432), (0.667, 1.5)),
-    ("3masks", 3, (0.196, 0.254), (0.667, 1.5)),
-    # base (already above)
-    ("5masks", 5, (0.126, 0.168), (0.667, 1.5)),
-    ("6masks", 6, (0.109, 0.138), (0.667, 1.5)),
-    ("8masks", 8, (0.083, 0.111), (0.667, 1.5)),
-    # -- Aspect ratio ablation --
-    ("asp1", 4, (0.160, 0.183), (1.0, 1.0)),
-    # base (already above)
-    ("asp2", 4, (0.160, 0.183), (0.5, 2.0)),
-    ("asp3", 4, (0.160, 0.183), (0.333, 3.0)),
-]
-
-
 def fmt_stat(mean, std):
     """Format a (mean, std) pair."""
-    return f"({mean:.4f}, {std:.4f})"
+    return f"({mean:.6f}, {std:.6f})"
+
+
+def write_results(results, output_path, config_path, n_batches, batch_size):
+    """Write results to a text file."""
+    os.makedirs(os.path.dirname(output_path), exist_ok=True)
+    with open(output_path, "w") as f:
+        f.write("# Mask rate statistics\n")
+        f.write(f"# Config: {config_path}\n")
+        f.write(f"# Settings: n_batches={n_batches}, batch_size={batch_size}\n")
+        f.write(f"# N_samples={n_batches * batch_size}\n")
+        f.write("#\n")
+        f.write("# Each line: key = (mean, std)\n")
+        f.write("\n")
+        for k in STAT_KEYS:
+            mean, std = results[k]
+            f.write(f"{k} = {fmt_stat(mean, std)}\n")
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description="Compute mask rate statistics from a YAML config file.")
+    parser.add_argument(
+        "config",
+        type=str,
+        help="Path to a YAML config file (e.g. configs/pretrain/.../foo.yaml)",
+    )
     parser.add_argument("--n-batches", type=int, default=10000)
     parser.add_argument("--batch-size", type=int, default=256)
+    parser.add_argument(
+        "-o",
+        "--output-dir",
+        type=str,
+        default="mask_stats",
+        help="Directory for output text files (default: mask_stats/)",
+    )
     args = parser.parse_args()
 
+    config_path = args.config
+    if not os.path.isfile(config_path):
+        print(f"Error: config file not found: {config_path}", file=sys.stderr)
+        sys.exit(1)
+
+    with open(config_path) as f:
+        config = yaml.safe_load(f)
+
+    config_basename = os.path.splitext(os.path.basename(config_path))[0]
+    output_path = os.path.join(args.output_dir, f"{config_basename}.txt")
+
+    strategy = config["mask"].get("strategy", "multiblock")
+    print(f"Config: {config_path}")
+    print(f"Strategy: {strategy}")
     print(f"Settings: n_batches={args.n_batches}, batch_size={args.batch_size}")
+    print(f"Output: {output_path}")
     print()
 
-    all_results = {}
+    collator, crop_size, patch_size = make_collator_from_config(config)
+
     t0 = time.time()
-    for name, K, scale, ar in CONFIGS:
-        t1 = time.time()
-        r = compute_mask_rate_stats(
-            pred_mask_scale=scale,
-            num_pred_masks=K,
-            aspect_ratio=ar,
-            n_batches=args.n_batches,
-            batch_size=args.batch_size,
-        )
-        elapsed = time.time() - t1
-        all_results[name] = r
-        print(f"{name:15s}  seen={fmt_stat(*r['seen_rate'])}  target={fmt_stat(*r['target_rate'])}  [{elapsed:.1f}s]")
-        print(
-            f"  adj_cardinal:  n={fmt_stat(*r['n_cardinal'])}"
-            f"  frac={fmt_stat(*r['frac_cardinal'])}"
-            f"  frac_uniq={fmt_stat(*r['frac_cardinal_uniq'])}"
-        )
-        print(
-            f"  adj_diag_only: n={fmt_stat(*r['n_diag_only'])}"
-            f"  frac={fmt_stat(*r['frac_diag_only'])}"
-            f"  frac_uniq={fmt_stat(*r['frac_diag_only_uniq'])}"
-        )
-        print(f"  n_target_uniq={fmt_stat(*r['n_target_uniq'])}")
-        sys.stdout.flush()
-
-    total = time.time() - t0
-    print(f"\nTotal: {total:.0f}s ({total / 60:.1f} min)")
-
-    # Print in a format ready to paste into the notebook
-    print("\n" + "=" * 70)
-    print("Values for notebooks/tabulate_revised.ipynb:")
-    print("=" * 70)
-    for name, r in all_results.items():
-        sm, ss = r["seen_rate"]
-        tm, ts = r["target_rate"]
-        print(f'    "{name}": seen_rate=({sm:.4f}, {ss:.4f}), target_rate=({tm:.4f}, {ts:.4f}),')
-
-    print("\n" + "=" * 70)
-    print("Adjacency statistics:")
-    print("=" * 70)
-    hdr = (
-        f"{'config':15s}  {'cardinal_n':>14s}  {'cardinal_frac':>14s}  {'cardinal_uniq':>14s}"
-        f"  {'diag_n':>14s}  {'diag_frac':>14s}  {'diag_uniq':>14s}"
+    results = compute_mask_rate_stats(
+        collator,
+        input_size=crop_size,
+        patch_size=patch_size,
+        n_batches=args.n_batches,
+        batch_size=args.batch_size,
     )
-    print(hdr)
-    print("-" * len(hdr))
-    for name, r in all_results.items():
-        print(
-            f"{name:15s}"
-            f"  {fmt_stat(*r['n_cardinal']):>14s}"
-            f"  {fmt_stat(*r['frac_cardinal']):>14s}"
-            f"  {fmt_stat(*r['frac_cardinal_uniq']):>14s}"
-            f"  {fmt_stat(*r['n_diag_only']):>14s}"
-            f"  {fmt_stat(*r['frac_diag_only']):>14s}"
-            f"  {fmt_stat(*r['frac_diag_only_uniq']):>14s}"
-        )
+    elapsed = time.time() - t0
+
+    # Print summary
+    print(f"  seen_rate      = {fmt_stat(*results['seen_rate'])}")
+    print(f"  target_rate    = {fmt_stat(*results['target_rate'])}")
+    print(f"  target_rate_uq = {fmt_stat(*results['target_rate_unique'])}")
+    print(f"  n_target_uniq  = {fmt_stat(*results['n_target_uniq'])}")
+    print(
+        f"  adj_cardinal:  n={fmt_stat(*results['n_cardinal'])}"
+        f"  frac={fmt_stat(*results['frac_cardinal'])}"
+        f"  frac_uniq={fmt_stat(*results['frac_cardinal_uniq'])}"
+    )
+    print(
+        f"  adj_diag_only: n={fmt_stat(*results['n_diag_only'])}"
+        f"  frac={fmt_stat(*results['frac_diag_only'])}"
+        f"  frac_uniq={fmt_stat(*results['frac_diag_only_uniq'])}"
+    )
+    print(f"  [{elapsed:.1f}s]")
+
+    write_results(results, output_path, config_path, args.n_batches, args.batch_size)
+    print(f"\nSaved to {output_path}")
 
 
 if __name__ == "__main__":
