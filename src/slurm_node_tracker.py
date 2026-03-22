@@ -439,6 +439,34 @@ class NodeFailureTracker:
                 continue
         return tracked
 
+    def count_failures(self, job_id: str, error_type: Optional[str] = None) -> int:
+        """
+        Count failure records matching a job ID and optionally an error type.
+
+        Parameters
+        ----------
+        job_id : str
+            SLURM job ID to match.
+        error_type : str, optional
+            If provided, only count failures with this error type.
+
+        Returns
+        -------
+        int
+            Number of matching failure records.
+        """
+        rows = self._load_rows()
+        count = 0
+        for row in rows:
+            if row.get("status", "failure") != "failure":
+                continue
+            if row.get("job_id") != job_id:
+                continue
+            if error_type is not None and row.get("error_type") != error_type:
+                continue
+            count += 1
+        return count
+
     def cleanup_old_data(self) -> None:
         """
         Remove failure records older than the history window.
@@ -719,6 +747,82 @@ def is_recoverable_error(exception: Exception) -> bool:
         exc = exc.__cause__ if exc.__cause__ else exc.__context__
 
     return False
+
+
+def _is_external_connection_error(exception: Exception) -> bool:
+    """
+    Check whether an exception is about external service connectivity.
+
+    Distinguishes external/internet-dependent errors (e.g. wandb API) from
+    internal/inter-node communication errors (e.g. NCCL). Walks the
+    exception chain.
+
+    Parameters
+    ----------
+    exception : Exception
+        The exception to check.
+
+    Returns
+    -------
+    bool
+        True if the error is about external connectivity, False otherwise.
+    """
+    external_patterns = [
+        "wandb",
+    ]
+    # If an inter-node pattern appears anywhere in the chain, it's not external
+    internal_patterns = [
+        "nccl",
+        "collective",
+        "processgroup",
+        "process group",
+    ]
+
+    seen = set()
+    found_external = False
+    exc = exception
+    while exc is not None and id(exc) not in seen:
+        seen.add(id(exc))
+        error_str = str(exc).lower()
+
+        if any(p in error_str for p in internal_patterns):
+            return False
+
+        if not found_external:
+            if any(p in error_str for p in external_patterns):
+                found_external = True
+            else:
+                type_module = getattr(type(exc), "__module__", "") or ""
+                if any(p in type_module.lower() for p in external_patterns):
+                    found_external = True
+
+        exc = exc.__cause__ if exc.__cause__ else exc.__context__
+
+    return found_external
+
+
+def _has_internet_access(timeout: float = 3.0) -> bool:
+    """
+    Quick check for internet connectivity.
+
+    Attempts a TCP connection to Google Public DNS (8.8.8.8:53).
+
+    Parameters
+    ----------
+    timeout : float, default=3.0
+        Connection timeout in seconds.
+
+    Returns
+    -------
+    bool
+        True if the connection succeeded, False otherwise.
+    """
+    try:
+        conn = socket.create_connection(("8.8.8.8", 53), timeout=timeout)
+        conn.close()
+        return True
+    except OSError:
+        return False
 
 
 @contextmanager
@@ -1869,7 +1973,7 @@ def _handle_stale_sentinels(stale_failures, node_tracker, merge_exc_node_list="d
 
 
 @contextmanager
-def slurm_error_handler(logger=None, node_tracker=None, merge_exc_node_list="dynamic"):
+def slurm_error_handler(logger=None, node_tracker=None, merge_exc_node_list="dynamic", max_restarts=3):
     """
     Context manager for handling SLURM job errors with automatic requeue on hardware errors.
 
@@ -1887,6 +1991,11 @@ def slurm_error_handler(logger=None, node_tracker=None, merge_exc_node_list="dyn
           while preserving manually-added nodes.
         - ``"union"`` — simple union of new and existing lists.
         - ``"overwrite"`` — replace existing list entirely.
+    max_restarts : int, default=3
+        Maximum number of restarts before treating a recoverable error as
+        unrecoverable. Prevents infinite requeue loops when the error is
+        caused by code/configuration rather than a bad node. Set to None
+        to disable.
     """
     _log = logger if logger is not None else logging.getLogger(__name__)
 
@@ -1929,17 +2038,51 @@ def slurm_error_handler(logger=None, node_tracker=None, merge_exc_node_list="dyn
             )
             raise
 
-        if not is_recoverable_error(e):
+        recoverable = is_recoverable_error(e)
+        scontrol_output = _query_scontrol_job(SLURM_JOB_ID)
+        reclassify_reason = None
+
+        if recoverable:
+            # Check if this job+error_type has already failed too many times
+            if max_restarts is not None:
+                prior_failures = node_tracker.count_failures(SLURM_JOB_ID, error_type=error_type)
+                failure_number = prior_failures + 1  # Including this attempt
+                if failure_number >= max_restarts:
+                    reclassify_reason = (
+                        f"This is failure #{failure_number} with {error_type} for this job"
+                        f" (limit: {max_restarts}).\n"
+                        f"The error is likely caused by code or configuration, not a bad node.\n"
+                    )
+                    _log.error(
+                        f"Job {SLURM_JOB_ID}: {error_type} failure #{failure_number}"
+                        f" (max_restarts={max_restarts}), treating as unrecoverable"
+                    )
+                    recoverable = False
+
+            # Check if this is an external connectivity error on a node without internet
+            if recoverable and _is_external_connection_error(e) and not _has_internet_access():
+                reclassify_reason = (
+                    "This node has no internet access. The connection error is a\n"
+                    "configuration issue, not a node-specific hardware problem.\n"
+                    "Hint: run 'wandb offline' before submitting jobs on clusters\n"
+                    "without internet on compute nodes.\n"
+                )
+                _log.error("No internet on this node; external connection error is a configuration issue")
+                recoverable = False
+
+        if not recoverable:
             _log.error(f"Unrecoverable error detected for job={SLURM_JOB_ID} node={node} error={error_type}")
             _log.error(f"({error_type}): {e}")
             _log.info("Job will not be requeued")
 
             # Send email notification before cancelling
-            scontrol_output = _query_scontrol_job(SLURM_JOB_ID)
             email_addr = _resolve_email_address(SLURM_JOB_ID, scontrol_output=scontrol_output)
             if email_addr:
                 job_name = _resolve_job_name(SLURM_JOB_ID, scontrol_output=scontrol_output)
                 log_files = _resolve_log_files(SLURM_JOB_ID, scontrol_output=scontrol_output)
+                reason_msg = reclassify_reason or (
+                    "This error type appears to be unrecoverable and requires manual investigation.\n"
+                )
                 _send_error_email(
                     email_addr,
                     f"[{cluster}] Job {SLURM_JOB_ID} CRASHED: {error_type} on {node}",
@@ -1950,7 +2093,7 @@ def slurm_error_handler(logger=None, node_tracker=None, merge_exc_node_list="dyn
                     f"Error type: {error_type}\n"
                     f"Error message: {e}\n"
                     f"\n"
-                    f"This error type appears to be unrecoverable and requires manual investigation.\n"
+                    f"{reason_msg}"
                     f"\nTraceback:\n{tb_str}",
                     logger_instance=_log,
                     attachments=log_files,
