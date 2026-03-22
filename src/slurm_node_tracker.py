@@ -1064,6 +1064,95 @@ _DEFAULT_EMAIL_FILE = _get_slurm_tracker_dir() / ".slurm_error_email"
 _MAX_LOG_ATTACH_BYTES = 102400  # 100 KB tail per log file
 
 
+def _extract_pre_error_context(
+    filepath: str, error_type: str, n_lines: int = 20, max_search_lines: int = 500
+) -> Optional[str]:
+    """
+    Extract lines from a log file just before the error occurred.
+
+    Searches the tail of the file for the first error marker (traceback or
+    error type), then returns the ``n_lines`` immediately preceding it.
+    If no marker is found, returns the last ``n_lines`` of the file.
+
+    Parameters
+    ----------
+    filepath : str
+        Path to the log file (typically the StdOut file).
+    error_type : str
+        Exception class name (e.g., ``"ValueError"``).
+    n_lines : int, default=20
+        Number of context lines to extract.
+    max_search_lines : int, default=500
+        How many lines from the end of the file to search.
+
+    Returns
+    -------
+    str or None
+        The context lines, or None if the file is empty or unreadable.
+    """
+    try:
+        with open(filepath, "r", errors="replace") as f:
+            lines = f.readlines()
+    except Exception:
+        return None
+
+    if not lines:
+        return None
+
+    # Only search the tail of the file
+    tail_offset = max(0, len(lines) - max_search_lines)
+    tail = lines[tail_offset:]
+
+    # Search forward for error markers (first match = real error, not re-prints from handler)
+    markers = [
+        "Traceback (most recent call last):",
+        f"{error_type}:",
+    ]
+    error_idx = None
+    for i, line in enumerate(tail):
+        if any(marker in line for marker in markers):
+            error_idx = i
+            break
+
+    if error_idx is not None:
+        # Lines before the error marker
+        start = max(0, error_idx - n_lines)
+        context = tail[start:error_idx]
+    else:
+        # No marker found; take the last n_lines (last normal output before crash)
+        context = tail[-n_lines:]
+
+    if not context:
+        return None
+
+    return "".join(context).rstrip("\n")
+
+
+def _resolve_stdout_path(job_id: str, scontrol_output: Optional[str] = None) -> Optional[str]:
+    """
+    Get the StdOut file path for a SLURM job.
+
+    Parameters
+    ----------
+    job_id : str
+        SLURM job ID.
+    scontrol_output : str, optional
+        Pre-fetched ``scontrol show job`` output. If None, queries scontrol.
+
+    Returns
+    -------
+    str or None
+        Path to the stdout log file, or None if not found.
+    """
+    if scontrol_output is None:
+        scontrol_output = _query_scontrol_job(job_id)
+    if scontrol_output is not None:
+        match = re.search(r"StdOut=(\S+)", scontrol_output)
+        if match and os.path.isfile(match.group(1)):
+            return match.group(1)
+    return None
+
+
 def _resolve_log_files(job_id: str, scontrol_output: Optional[str] = None) -> List[str]:
     """
     Find SLURM job log files (.out and .err).
@@ -2083,6 +2172,12 @@ def slurm_error_handler(logger=None, node_tracker=None, merge_exc_node_list="dyn
                 reason_msg = reclassify_reason or (
                     "This error type appears to be unrecoverable and requires manual investigation.\n"
                 )
+                context_str = ""
+                stdout_path = _resolve_stdout_path(SLURM_JOB_ID, scontrol_output=scontrol_output)
+                if stdout_path:
+                    context = _extract_pre_error_context(stdout_path, error_type)
+                    if context:
+                        context_str = f"\n--- stdout context (last lines before error) ---\n{context}\n---\n"
                 _send_error_email(
                     email_addr,
                     f"[{cluster}] Job {SLURM_JOB_ID} CRASHED: {error_type} on {node}",
@@ -2094,6 +2189,7 @@ def slurm_error_handler(logger=None, node_tracker=None, merge_exc_node_list="dyn
                     f"Error message: {e}\n"
                     f"\n"
                     f"{reason_msg}"
+                    f"{context_str}"
                     f"\nTraceback:\n{tb_str}",
                     logger_instance=_log,
                     attachments=log_files,
@@ -2219,6 +2315,12 @@ def slurm_error_handler(logger=None, node_tracker=None, merge_exc_node_list="dyn
                 if email_addr:
                     job_name = _resolve_job_name(SLURM_JOB_ID, scontrol_output=scontrol_output)
                     log_files = _resolve_log_files(SLURM_JOB_ID, scontrol_output=scontrol_output)
+                    context_str = ""
+                    stdout_path = _resolve_stdout_path(SLURM_JOB_ID, scontrol_output=scontrol_output)
+                    if stdout_path:
+                        context = _extract_pre_error_context(stdout_path, error_type)
+                        if context:
+                            context_str = f"\n--- stdout context (last lines before error) ---\n{context}\n---\n"
                     _send_error_email(
                         email_addr,
                         f"[{cluster}] Job {SLURM_JOB_ID} {status}: {error_type} on {node}",
@@ -2234,6 +2336,7 @@ def slurm_error_handler(logger=None, node_tracker=None, merge_exc_node_list="dyn
                         f"\n"
                         f"Excluded nodes: {stats.get('excluded_nodes', [])}\n"
                         f"Statistics: {stats}\n"
+                        f"{context_str}"
                         f"\nTraceback:\n{tb_str}",
                         logger_instance=_log,
                         attachments=log_files,
