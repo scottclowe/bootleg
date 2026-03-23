@@ -303,31 +303,60 @@ def main(
     assert len(classifiers_kwargs) == 1
 
     for ckwargs in classifiers_kwargs:
-        decoder_num_heads = ckwargs.get("decoder_num_heads", None)
-        if decoder_num_heads is None:
-            decoder_num_heads = encoder.num_heads
-        decoder_emb_dim = ckwargs.get("decoder_emb_dim", None)
-        if decoder_emb_dim is None:
-            decoder_emb_dim = encoder.embed_dim
-        classifier = segmentation.MaskTransformer(
-            n_cls=num_classes,
-            patch_size=patch_size,
-            d_encoder=encoder.embed_dim,
-            n_layers=ckwargs["decoder_depth"],
-            num_heads=decoder_num_heads,
-            d_model=decoder_emb_dim,
-            mlp_ratio=ckwargs.get("decoder_mlp_ratio", 4.0),
-            drop_path_rate=ckwargs["decoder_drop_path_rate"],
-            dropout=ckwargs["decoder_dropout"],
-            num_prefix=cls_tokens + reg_tokens,
-            remove_prefix_first=ckwargs["remove_prefix_first"],
-        )
+        ctype = ckwargs.get("classifier_type", "MaskTransformer")
+        num_prefix = cls_tokens + reg_tokens
 
-        extra = ""
-        extra += "," + ("pfx" if not ckwargs["remove_prefix_first"] else "nopfx")
-        classifier_code = f"MT({ckwargs['decoder_depth']}x{decoder_emb_dim},h{decoder_num_heads}{extra})"
-        ckwargs["classifier_type"] = "MT"
-        ckwargs["classifier_type_sh"] = "MT"
+        if ctype == "Linear":
+            classifier = segmentation.LinearSegmentationHead(
+                n_cls=num_classes,
+                patch_size=patch_size,
+                d_encoder=encoder.embed_dim,
+                num_prefix=num_prefix,
+            )
+            classifier_code = f"Lin({encoder.embed_dim})"
+            ckwargs["classifier_type"] = "Lin"
+            ckwargs["classifier_type_sh"] = "Lin"
+
+        elif ctype == "Cosine":
+            classifier = segmentation.CosineSegmentationHead(
+                n_cls=num_classes,
+                patch_size=patch_size,
+                d_encoder=encoder.embed_dim,
+                num_prefix=num_prefix,
+            )
+            classifier_code = f"Cos({encoder.embed_dim})"
+            ckwargs["classifier_type"] = "Cos"
+            ckwargs["classifier_type_sh"] = "Cos"
+
+        elif ctype == "MaskTransformer":
+            decoder_num_heads = ckwargs.get("decoder_num_heads", None)
+            if decoder_num_heads is None:
+                decoder_num_heads = encoder.num_heads
+            decoder_emb_dim = ckwargs.get("decoder_emb_dim", None)
+            if decoder_emb_dim is None:
+                decoder_emb_dim = encoder.embed_dim
+            classifier = segmentation.MaskTransformer(
+                n_cls=num_classes,
+                patch_size=patch_size,
+                d_encoder=encoder.embed_dim,
+                n_layers=ckwargs["decoder_depth"],
+                num_heads=decoder_num_heads,
+                d_model=decoder_emb_dim,
+                mlp_ratio=ckwargs.get("decoder_mlp_ratio", 4.0),
+                drop_path_rate=ckwargs["decoder_drop_path_rate"],
+                dropout=ckwargs["decoder_dropout"],
+                num_prefix=num_prefix,
+                remove_prefix_first=ckwargs["remove_prefix_first"],
+            )
+
+            extra = ""
+            extra += "," + ("pfx" if not ckwargs["remove_prefix_first"] else "nopfx")
+            classifier_code = f"MT({ckwargs['decoder_depth']}x{decoder_emb_dim},h{decoder_num_heads}{extra})"
+            ckwargs["classifier_type"] = "MT"
+            ckwargs["classifier_type_sh"] = "MT"
+
+        else:
+            raise ValueError(f"Unknown classifier_type: {ctype}")
 
         classifier = classifier.to(device)
         classifiers.append(classifier)
@@ -343,10 +372,10 @@ def main(
         if ckwargs.get("wd_final") is not None and ckwargs["wd_final"] != ckwargs["wd_ref"]:
             wd_code = f"{wd_code},{ckwargs['wd_final']}"
         classifier_code = f"{classifier_code}_lr{lr_code}_wd{wd_code}_wu{ckwargs['warmup']}"
-        dpr_code = f"{ckwargs['decoder_drop_path_rate']}"
-        dout_code = f"{ckwargs['decoder_dropout']}"
-
-        classifier_code = f"{classifier_code}_lr{lr_code}_wd{wd_code}_wu{ckwargs['warmup']}_dpr{dpr_code}_do{dout_code}"
+        if ctype == "MaskTransformer":
+            dpr_code = f"{ckwargs['decoder_drop_path_rate']}"
+            dout_code = f"{ckwargs['decoder_dropout']}"
+            classifier_code = f"{classifier_code}_dpr{dpr_code}_do{dout_code}"
 
         ckwargs["classifier_code"] = classifier_code
 
