@@ -1,15 +1,17 @@
 #!/usr/bin/env python3
 """Compute seen rate, target rate, and adjacency statistics for a mask config.
 
-Reads a single YAML config file and computes mask statistics, saving results
-to a text file in mask_stats/.
+Reads a single YAML config file and computes mask statistics, saving:
+- A summary text file with mean, std, min, max per stat
+- A CSV file with per-batch means for flexible downstream analysis
 
 Usage:
     python scripts/compute_mask_rate_stats.py configs/pretrain/path/to/config.yaml
     python scripts/compute_mask_rate_stats.py configs/pretrain/path/to/config.yaml --n-batches 1000
-    python scripts/compute_mask_rate_stats.py configs/pretrain/path/to/config.yaml -o mask_stats/
+    python scripts/compute_mask_rate_stats.py configs/pretrain/path/to/config.yaml -o mask_stats/n1000/
 """
 import argparse
+import csv
 import os
 import sys
 import time
@@ -17,6 +19,7 @@ import time
 # Ensure repo root is on sys.path so `src` is importable
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+import numpy as np
 import torch
 import torch.nn.functional as F
 import yaml
@@ -151,7 +154,7 @@ def compute_mask_rate_stats(
     n_batches=10000,
     batch_size=256,
 ):
-    """Compute mean and std of seen rate, target rate, and adjacency stats.
+    """Compute per-batch means of seen rate, target rate, and adjacency stats.
 
     Adjacency stats measure how many target (predicted) patches border a
     seen (encoder-visible) patch. Two variants are reported:
@@ -169,7 +172,8 @@ def compute_mask_rate_stats(
     total number of tokens.  ``target_rate_unique`` is the fraction of
     distinct token positions that appear in at least one pred mask.
 
-    All statistics are computed per-sample and then averaged.
+    Per-sample statistics are averaged within each batch, and the per-batch
+    means are returned for downstream aggregation.
 
     Parameters
     ----------
@@ -186,17 +190,14 @@ def compute_mask_rate_stats(
 
     Returns
     -------
-    dict
-        Mapping from stat name to ``(mean, std)`` tuple.
+    batch_stats : list of dict
+        Length-``n_batches`` list; each dict maps stat key to the batch mean.
     """
     H = W = input_size // patch_size
     tok_len = H * W
     batch = [torch.zeros(3, 1, 1) for _ in range(batch_size)]
 
-    # Running sum / sum-of-squares for online mean/var
-    N = 0
-    sums = dict.fromkeys(STAT_KEYS, 0.0)
-    sumsqs = dict.fromkeys(STAT_KEYS, 0.0)
+    batch_stats = []
 
     for _i in range(n_batches):
         _, masks_enc, masks_pred = collator(batch)
@@ -262,7 +263,7 @@ def compute_mask_rate_stats(
         frac_cardinal_nu = n_cardinal_nu / pred_len_total
         frac_diag_only_nu = n_diag_only_nu / pred_len_total
 
-        # -- Accumulate running sums --
+        # -- Per-sample values --
         vals = {
             "seen_rate": seen_rate,
             "target_rate": torch.full((B,), target_rate_val),
@@ -275,27 +276,47 @@ def compute_mask_rate_stats(
             "frac_diag_only_uniq": frac_diag_only_uniq,
             "n_target_uniq": n_target_uniq,
         }
-        for k in STAT_KEYS:
-            v = vals[k].double()
-            sums[k] += v.sum().item()
-            sumsqs[k] += (v * v).sum().item()
-        N += B
 
+        # Store per-batch means
+        batch_stats.append({k: vals[k].mean().item() for k in STAT_KEYS})
+
+    return batch_stats
+
+
+def summarize_batch_stats(batch_stats):
+    """Compute mean, std, min, max from per-batch means.
+
+    Parameters
+    ----------
+    batch_stats : list of dict
+        Per-batch means from ``compute_mask_rate_stats``.
+
+    Returns
+    -------
+    dict
+        Mapping from stat key to ``(mean, std, min, max)`` tuple.
+    """
     results = {}
     for k in STAT_KEYS:
-        mean = sums[k] / N
-        var = sumsqs[k] / N - mean * mean
-        results[k] = (mean, max(var, 0.0) ** 0.5)
+        values = np.array([b[k] for b in batch_stats])
+        results[k] = (
+            float(values.mean()),
+            float(values.std(ddof=0)),
+            float(values.min()),
+            float(values.max()),
+        )
     return results
 
 
-def fmt_stat(mean, std):
-    """Format a (mean, std) pair."""
+def fmt_stat(mean, std, vmin=None, vmax=None):
+    """Format a stat tuple."""
+    if vmin is not None:
+        return f"({mean:.6f}, {std:.6f}, {vmin:.6f}, {vmax:.6f})"
     return f"({mean:.6f}, {std:.6f})"
 
 
 def write_results(results, output_path, config_path, n_batches, batch_size):
-    """Write results to a text file."""
+    """Write summary results to a text file."""
     os.makedirs(os.path.dirname(output_path), exist_ok=True)
     with open(output_path, "w") as f:
         f.write("# Mask rate statistics\n")
@@ -303,11 +324,21 @@ def write_results(results, output_path, config_path, n_batches, batch_size):
         f.write(f"# Settings: n_batches={n_batches}, batch_size={batch_size}\n")
         f.write(f"# N_samples={n_batches * batch_size}\n")
         f.write("#\n")
-        f.write("# Each line: key = (mean, std)\n")
+        f.write("# Each line: key = (mean, std, min, max)\n")
         f.write("\n")
         for k in STAT_KEYS:
-            mean, std = results[k]
-            f.write(f"{k} = {fmt_stat(mean, std)}\n")
+            mean, std, vmin, vmax = results[k]
+            f.write(f"{k} = {fmt_stat(mean, std, vmin, vmax)}\n")
+
+
+def write_csv(batch_stats, csv_path, config_path, n_batches, batch_size):
+    """Write per-batch means to a CSV file."""
+    os.makedirs(os.path.dirname(csv_path), exist_ok=True)
+    with open(csv_path, "w", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=["batch"] + STAT_KEYS)
+        writer.writeheader()
+        for i, row in enumerate(batch_stats):
+            writer.writerow({"batch": i, **row})
 
 
 def main():
@@ -323,10 +354,13 @@ def main():
         "-o",
         "--output-dir",
         type=str,
-        default="mask_stats",
-        help="Directory for output text files (default: mask_stats/)",
+        default=None,
+        help="Directory for output text files (default: mask_stats/n{n_batches}/)",
     )
     args = parser.parse_args()
+
+    if args.output_dir is None:
+        args.output_dir = os.path.join("mask_stats", f"n{args.n_batches}")
 
     config_path = args.config
     if not os.path.isfile(config_path):
@@ -338,6 +372,7 @@ def main():
 
     config_basename = os.path.splitext(os.path.basename(config_path))[0]
     output_path = os.path.join(args.output_dir, f"{config_basename}.txt")
+    csv_path = os.path.join(args.output_dir, f"{config_basename}.csv")
 
     strategy = config["mask"].get("strategy", "multiblock")
     print(f"Config: {config_path}")
@@ -349,7 +384,7 @@ def main():
     collator, crop_size, patch_size = make_collator_from_config(config)
 
     t0 = time.time()
-    results = compute_mask_rate_stats(
+    batch_stats = compute_mask_rate_stats(
         collator,
         input_size=crop_size,
         patch_size=patch_size,
@@ -357,6 +392,8 @@ def main():
         batch_size=args.batch_size,
     )
     elapsed = time.time() - t0
+
+    results = summarize_batch_stats(batch_stats)
 
     # Print summary
     print(f"  seen_rate      = {fmt_stat(*results['seen_rate'])}")
@@ -376,7 +413,9 @@ def main():
     print(f"  [{elapsed:.1f}s]")
 
     write_results(results, output_path, config_path, args.n_batches, args.batch_size)
+    write_csv(batch_stats, csv_path, config_path, args.n_batches, args.batch_size)
     print(f"\nSaved to {output_path}")
+    print(f"Saved to {csv_path}")
 
 
 if __name__ == "__main__":
