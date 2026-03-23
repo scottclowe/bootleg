@@ -804,6 +804,49 @@ def _is_external_connection_error(exception: Exception) -> bool:
     return found_external
 
 
+def _is_inter_node_error(exception: Exception) -> bool:
+    """
+    Check whether an exception is related to inter-node communication.
+
+    These errors indicate that the problem could be on ANY node in the job,
+    not just the reporting one. For example, if node B fails to initialize
+    DDP because node A never booted, node B reports the error but node A
+    is the actual culprit.
+
+    Parameters
+    ----------
+    exception : Exception
+        The exception to check.
+
+    Returns
+    -------
+    bool
+        True if the error could be caused by a different node in the job.
+    """
+    inter_node_patterns = [
+        "nccl",
+        "process group",
+        "init_process_group",
+        "c10d",
+        "collective",
+        "rendezvous",
+        "processgroup",
+    ]
+
+    seen = set()
+    exc = exception
+    while exc is not None and id(exc) not in seen:
+        seen.add(id(exc))
+        error_str = str(exc).lower()
+
+        if any(p in error_str for p in inter_node_patterns):
+            return True
+
+        exc = exc.__cause__ if exc.__cause__ else exc.__context__
+
+    return False
+
+
 def _has_internet_access(timeout: float = 3.0) -> bool:
     """
     Quick check for internet connectivity.
@@ -2133,6 +2176,13 @@ def slurm_error_handler(logger=None, node_tracker=None, merge_exc_node_list="dyn
         recoverable = is_recoverable_error(e)
         scontrol_output = _query_scontrol_job(SLURM_JOB_ID)
         reclassify_reason = None
+        inter_node = _is_inter_node_error(e)
+        if inter_node:
+            all_job_nodes = node_tracker.get_current_nodes() or [node]
+            node_display = ",".join(all_job_nodes)
+        else:
+            all_job_nodes = [node]
+            node_display = node
 
         if recoverable:
             # Check if this job+error_type has already failed too many times
@@ -2184,11 +2234,12 @@ def slurm_error_handler(logger=None, node_tracker=None, merge_exc_node_list="dyn
                             context_str = f"\n--- stdout context (last lines before error) ---\n{context}\n---\n"
                     _send_error_email(
                         email_addr,
-                        f"[{cluster}] Job {SLURM_JOB_ID} CRASHED: {error_type} on {node}",
+                        f"[{cluster}] Job {SLURM_JOB_ID} CRASHED: {error_type} on {node_display}",
                         f"Cluster: {cluster}\n"
                         f"Job ID: {SLURM_JOB_ID}\n"
                         f"Job name: {job_name}\n"
-                        f"Node: {node}\n"
+                        f"Reporting node: {node}\n"
+                        f"Job nodes: {node_display}\n"
                         f"Error type: {error_type}\n"
                         f"Error message: {e}\n"
                         f"\n"
@@ -2222,8 +2273,14 @@ def slurm_error_handler(logger=None, node_tracker=None, merge_exc_node_list="dyn
             if not created_lock:
                 _log.info(f"Another worker is reporting the failure on {node}")
             else:
-                _log.info(f"Recording failure on node {node}")
-                node_tracker.record_failure([node], job_id=SLURM_JOB_ID, error_type=error_type)
+                # For inter-node errors, record failure for all nodes in the job
+                # since the problem could be on any node (e.g., node A didn't boot,
+                # node B reports the DDP init failure).
+                if inter_node:
+                    _log.info(f"Inter-node error: recording failure for all job nodes {all_job_nodes}")
+                else:
+                    _log.info(f"Recording failure on node {node}")
+                node_tracker.record_failure(all_job_nodes, job_id=SLURM_JOB_ID, error_type=error_type)
                 stats = node_tracker.get_statistics()
                 _log.info(f"Updated failure statistics: {stats}")
 
@@ -2328,15 +2385,23 @@ def slurm_error_handler(logger=None, node_tracker=None, merge_exc_node_list="dyn
                             context = _extract_pre_error_context(stdout_path, error_type)
                             if context:
                                 context_str = f"\n--- stdout context (last lines before error) ---\n{context}\n---\n"
+                        inter_node_str = ""
+                        if inter_node:
+                            inter_node_str = (
+                                f"\nInter-node communication error:"
+                                f" all job nodes {all_job_nodes} recorded as failed.\n"
+                            )
                         _send_error_email(
                             email_addr,
-                            f"[{cluster}] Job {SLURM_JOB_ID} {status}: {error_type} on {node}",
+                            f"[{cluster}] Job {SLURM_JOB_ID} {status}: {error_type} on {node_display}",
                             f"Cluster: {cluster}\n"
                             f"Job ID: {SLURM_JOB_ID}\n"
                             f"Job name: {job_name}\n"
-                            f"Node: {node}\n"
+                            f"Reporting node: {node}\n"
+                            f"Job nodes: {node_display}\n"
                             f"Error type: {error_type}\n"
                             f"Error message: {e}\n"
+                            f"{inter_node_str}"
                             f"\n"
                             f"The job failed on {node} {requeue_str}\n"
                             f"{exclude_str}\n"
