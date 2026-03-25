@@ -305,6 +305,7 @@ def main(
     for ckwargs in classifiers_kwargs:
         ctype = ckwargs.get("classifier_type", "MaskTransformer")
         num_prefix = cls_tokens + reg_tokens
+        scale_factor = ckwargs.get("scale_factor", 1)
 
         if ctype == "Linear":
             classifier = segmentation.LinearSegmentationHead(
@@ -312,6 +313,7 @@ def main(
                 patch_size=patch_size,
                 d_encoder=encoder.embed_dim,
                 num_prefix=num_prefix,
+                scale_factor=scale_factor,
             )
             classifier_code = f"Lin({encoder.embed_dim})"
             ckwargs["classifier_type"] = "Lin"
@@ -323,6 +325,7 @@ def main(
                 patch_size=patch_size,
                 d_encoder=encoder.embed_dim,
                 num_prefix=num_prefix,
+                scale_factor=scale_factor,
             )
             classifier_code = f"Cos({encoder.embed_dim})"
             ckwargs["classifier_type"] = "Cos"
@@ -347,6 +350,7 @@ def main(
                 dropout=ckwargs["decoder_dropout"],
                 num_prefix=num_prefix,
                 remove_prefix_first=ckwargs["remove_prefix_first"],
+                scale_factor=scale_factor,
             )
 
             extra = ""
@@ -357,6 +361,9 @@ def main(
 
         else:
             raise ValueError(f"Unknown classifier_type: {ctype}")
+
+        if scale_factor > 1:
+            classifier_code = f"{classifier_code}_s{scale_factor}"
 
         classifier = classifier.to(device)
         classifiers.append(classifier)

@@ -18,15 +18,16 @@ def init_weights(m):
 
 
 class LinearSegmentationHead(nn.Module):
-    """Simple per-patch linear segmentation head (~58k params for ViT-S/ADE20K)."""
+    """Simple per-patch linear segmentation head (~58k params for ViT-S/ADE20K at scale_factor=1)."""
 
-    def __init__(self, n_cls, patch_size, d_encoder, num_prefix=1):
+    def __init__(self, n_cls, patch_size, d_encoder, num_prefix=1, scale_factor=1):
         super().__init__()
         self.patch_size = patch_size
         self.n_cls = n_cls
         self.num_prefix = num_prefix
+        self.scale_factor = scale_factor
         self.norm = nn.LayerNorm(d_encoder)
-        self.head = nn.Linear(d_encoder, n_cls)
+        self.head = nn.Linear(d_encoder, n_cls * scale_factor**2)
         self.apply(init_weights)
 
     @torch.jit.ignore
@@ -39,23 +40,31 @@ class LinearSegmentationHead(nn.Module):
         if self.num_prefix > 0:
             x = x[:, self.num_prefix :]
         x = self.norm(x)
-        masks = self.head(x)
-        masks = rearrange(masks, "b (h w) n -> b n h w", h=int(GS))
-        return masks
+        x = self.head(x)
+        s = self.scale_factor
+        if s > 1:
+            x = rearrange(x, "b (h w) (sh sw n) -> b n (h sh) (w sw)", h=GS, sh=s, sw=s)
+        else:
+            x = rearrange(x, "b (h w) n -> b n h w", h=GS)
+        return x
 
 
 class CosineSegmentationHead(nn.Module):
-    """Cosine-similarity segmentation head with learnable class prototypes (~205k params for ViT-S/ADE20K)."""
+    """Cosine-similarity segmentation head with learnable class prototypes.
 
-    def __init__(self, n_cls, patch_size, d_encoder, num_prefix=1):
+    ~205k params for ViT-S/ADE20K at scale_factor=1.
+    """
+
+    def __init__(self, n_cls, patch_size, d_encoder, num_prefix=1, scale_factor=1):
         super().__init__()
         self.patch_size = patch_size
         self.n_cls = n_cls
         self.num_prefix = num_prefix
+        self.scale_factor = scale_factor
         self.scale = d_encoder**-0.5
 
         self.norm = nn.LayerNorm(d_encoder)
-        self.proj = nn.Linear(d_encoder, d_encoder)
+        self.proj = nn.Linear(d_encoder, d_encoder * scale_factor**2)
         self.cls_tokens = nn.Parameter(self.scale * torch.randn(1, n_cls, d_encoder))
         self.mask_norm = nn.LayerNorm(n_cls)
 
@@ -69,18 +78,21 @@ class CosineSegmentationHead(nn.Module):
     def forward(self, x, im_size):
         H, W = im_size
         GS = H // self.patch_size
+        s = self.scale_factor
         if self.num_prefix > 0:
             x = x[:, self.num_prefix :]
 
         x = self.norm(x)
         x = self.proj(x)
+        if s > 1:
+            x = rearrange(x, "b (h w) (sh sw d) -> b (h sh w sw) d", h=GS, sh=s, sw=s)
         x = x / x.norm(dim=-1, keepdim=True)
 
         cls_seg_feat = self.cls_tokens / self.cls_tokens.norm(dim=-1, keepdim=True)
 
         masks = x @ cls_seg_feat.squeeze(0).t()
         masks = self.mask_norm(masks)
-        masks = rearrange(masks, "b (h w) n -> b n h w", h=int(GS))
+        masks = rearrange(masks, "b (h w) n -> b n h w", h=GS * s)
         return masks
 
 
@@ -98,6 +110,7 @@ class MaskTransformer(nn.Module):
         dropout=0.0,
         num_prefix=1,
         remove_prefix_first=True,
+        scale_factor=1,
     ):
         super().__init__()
         self.d_encoder = d_encoder
@@ -109,6 +122,7 @@ class MaskTransformer(nn.Module):
         self.scale = d_model**-0.5
         self.num_prefix = num_prefix
         self.remove_prefix_first = remove_prefix_first
+        self.scale_factor = scale_factor
 
         dpr = [x.item() for x in torch.linspace(0, drop_path_rate, n_layers)]
         self.blocks = nn.ModuleList(
@@ -121,7 +135,7 @@ class MaskTransformer(nn.Module):
         self.cls_tokens = nn.Parameter(torch.randn(1, n_cls, d_model))
         self.proj_dec = nn.Linear(d_encoder, d_model)
 
-        self.proj_patch = nn.Parameter(self.scale * torch.randn(d_model, d_model))
+        self.proj_patch = nn.Parameter(self.scale * torch.randn(d_model, d_model * scale_factor**2))
         self.proj_classes = nn.Parameter(self.scale * torch.randn(d_model, d_model))
 
         self.decoder_norm = nn.LayerNorm(d_model)
@@ -140,6 +154,7 @@ class MaskTransformer(nn.Module):
     def forward(self, x, im_size):
         H, W = im_size
         GS = H // self.patch_size
+        s = self.scale_factor
 
         if self.num_prefix > 0 and self.remove_prefix_first:
             x = x[:, self.num_prefix :]
@@ -151,6 +166,8 @@ class MaskTransformer(nn.Module):
             # so process them independently (avoids unnecessary concat/split).
             x = self.decoder_norm(x)
             patches = x @ self.proj_patch
+            if s > 1:
+                patches = rearrange(patches, "b (h w) (sh sw d) -> b (h sh w sw) d", h=GS, sh=s, sw=s)
             patches = patches / patches.norm(dim=-1, keepdim=True)
 
             cls_seg_feat = self.decoder_norm(self.cls_tokens) @ self.proj_classes
@@ -158,7 +175,7 @@ class MaskTransformer(nn.Module):
 
             masks = patches @ cls_seg_feat.squeeze(0).t()
             masks = self.mask_norm(masks)
-            masks = rearrange(masks, "b (h w) n -> b n h w", h=int(GS))
+            masks = rearrange(masks, "b (h w) n -> b n h w", h=GS * s)
             return masks
 
         cls_tokens = self.cls_tokens.expand(x.size(0), -1, -1)
@@ -173,6 +190,8 @@ class MaskTransformer(nn.Module):
 
         patches, cls_seg_feat = x[:, : -self.n_cls], x[:, -self.n_cls :]
         patches = patches @ self.proj_patch
+        if s > 1:
+            patches = rearrange(patches, "b (h w) (sh sw d) -> b (h sh w sw) d", h=GS, sh=s, sw=s)
         cls_seg_feat = cls_seg_feat @ self.proj_classes
 
         patches = patches / patches.norm(dim=-1, keepdim=True)
@@ -180,7 +199,7 @@ class MaskTransformer(nn.Module):
 
         masks = patches @ cls_seg_feat.transpose(1, 2)
         masks = self.mask_norm(masks)
-        masks = rearrange(masks, "b (h w) n -> b n h w", h=int(GS))
+        masks = rearrange(masks, "b (h w) n -> b n h w", h=GS * s)
 
         return masks
 
