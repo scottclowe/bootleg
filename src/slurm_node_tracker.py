@@ -2297,12 +2297,19 @@ def slurm_error_handler(logger=None, node_tracker=None, merge_exc_node_list="dyn
         t_sleep = t_sleep_max * local_rank / local_size
         time.sleep(t_sleep)
 
-        lock_fname = f".{SLURM_JOB_ID}.{node}.lock"
+        # For inter-node errors, use a job-level lock so only one node handles
+        # recording/requeuing (avoids N nodes each recording all N nodes).
+        # For single-node errors, use a per-node lock as before.
+        if inter_node:
+            nodes_key = "_".join(sorted(all_job_nodes))
+            lock_fname = f".{SLURM_JOB_ID}.{nodes_key}.lock"
+        else:
+            lock_fname = f".{SLURM_JOB_ID}.{node}.lock"
         requeue_succeeded = False
 
         with once_lock(lock_fname) as created_lock:
             if not created_lock:
-                _log.info(f"Another worker is reporting the failure on {node}")
+                _log.info("Another worker is already handling the failure report")
             else:
                 # For inter-node errors, record failure for all nodes in the job
                 # since the problem could be on any node (e.g., node A didn't boot,
