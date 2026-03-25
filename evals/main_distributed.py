@@ -21,7 +21,11 @@ import yaml
 DIRNAME = os.path.dirname(os.path.dirname(os.path.abspath(getsourcefile(lambda: 0))))
 sys.path.insert(0, DIRNAME)
 from evals.scaffold import main as eval_main
-from src.slurm_node_tracker import NodeFailureTracker, slurm_error_handler
+from src.slurm_node_tracker import (
+    NodeFailureTracker,
+    check_instant_job_failures,
+    slurm_error_handler,
+)
 
 os.environ["NCCL_MIN_NCHANNELS"] = "8"  # Force 8 channels (auto-detects 2 on L40S; 8 rescues slow allocations)
 
@@ -229,6 +233,7 @@ def launch_evals_with_parsed_args(
 def launch_evals():
     # Check for nodes to exclude from previous failures
     node_tracker = NodeFailureTracker()
+    check_instant_job_failures(node_tracker=node_tracker, _log=logger)
     exclude_param = node_tracker.get_exclude_param()
     logger.info(f"Excluding nodes from previous failures: {exclude_param}")
     if args.exclude and exclude_param:

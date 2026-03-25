@@ -2138,6 +2138,232 @@ def _handle_stale_sentinels(stale_failures, node_tracker, merge_exc_node_list="d
         raise SystemExit("[stale-sentinel] Exiting: job was requeued to avoid excluded node(s).")
 
 
+def _run_sacct_query(cmd, _log):
+    """
+    Run a sacct command and return stdout, or empty string on failure.
+
+    Parameters
+    ----------
+    cmd : list of str
+        The sacct command and arguments.
+    _log : logging.Logger
+        Logger instance.
+
+    Returns
+    -------
+    str
+        The stdout output, or empty string on failure.
+    """
+    try:
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+        if result.returncode != 0:
+            _log.warning(f"sacct query failed (rc={result.returncode}): {result.stderr.strip()}")
+            return ""
+        return result.stdout
+    except FileNotFoundError:
+        _log.debug("sacct not available")
+        return ""
+    except Exception as exc:
+        _log.warning(f"sacct query failed: {exc}")
+        return ""
+
+
+def check_instant_job_failures(
+    node_tracker=None,
+    lookback_minutes=60,
+    user_lookback_minutes=1440,
+    max_duration_seconds=1,
+    error_type="SLURM_INSTANT_FAIL",
+    _log=None,
+):
+    """
+    Detect recent SLURM jobs that failed instantly (before Python code could run).
+
+    Queries ``sacct`` for jobs that FAILED/NODE_FAIL with very short duration,
+    indicating broken nodes that kill jobs before any error handler runs.
+    Records failures for the nodes involved so they get excluded from future jobs.
+
+    Runs two queries:
+
+    1. **All users, recent** (last ``lookback_minutes``): catches broken nodes
+       regardless of who hit them first.
+    2. **Current user, longer window** (last ``user_lookback_minutes``): catches
+       our own instant failures even if they happened hours ago.
+
+    Should be called from the submission script (e.g. ``main_distributed.py``)
+    before computing the exclude list, since these failures happen before
+    ``slurm_error_handler`` has a chance to run.
+
+    Parameters
+    ----------
+    node_tracker : NodeFailureTracker, optional
+        Tracker instance. If None, creates a default one.
+    lookback_minutes : int, default=60
+        How far back to search for all-user failures.
+    user_lookback_minutes : int, default=1440
+        How far back to search for current user's failures (default: 24h).
+    max_duration_seconds : int, default=1
+        Maximum job duration (in seconds) to consider as an "instant" failure.
+    error_type : str, default="SLURM_INSTANT_FAIL"
+        Error type string to record in the TSV.
+    _log : logging.Logger, optional
+        Logger instance. If None, uses the module logger.
+
+    Returns
+    -------
+    list of tuple
+        ``(job_id, nodes, state, exit_code)`` for each instant failure detected.
+    """
+    if _log is None:
+        _log = logging.getLogger(__name__)
+    if node_tracker is None:
+        node_tracker = NodeFailureTracker()
+
+    sacct_format = "--format=JobIDRaw,State,ExitCode,NodeList,Elapsed"
+    # Don't use --state filter; some SLURM versions silently return nothing.
+    # Filter by state in Python instead.
+    sacct_common = ["sacct", sacct_format, "--noheader", "--parsable2"]
+
+    # Query 1: All users, recent window
+    all_users_output = _run_sacct_query(
+        sacct_common + ["--allusers", f"--starttime=now-{lookback_minutes}minutes"],
+        _log,
+    )
+
+    # Query 2: Current user, longer window
+    user = os.environ.get("USER", os.environ.get("SLURM_JOB_USER", ""))
+    user_output = ""
+    if user:
+        user_output = _run_sacct_query(
+            sacct_common + ["--user", user, f"--starttime=now-{user_lookback_minutes}minutes"],
+            _log,
+        )
+
+    # Merge and deduplicate lines
+    all_lines = set()
+    for output in (all_users_output, user_output):
+        for line in output.strip().splitlines():
+            if line:
+                all_lines.add(line)
+
+    instant_failures = []
+    seen_job_ids = set()
+
+    for line in sorted(all_lines):
+        parts = line.split("|")
+        if len(parts) < 5:
+            continue
+
+        job_id_raw, state, exit_code, nodelist, elapsed = parts[:5]
+
+        # Skip sub-steps (batch, extern, etc.)
+        if "." in job_id_raw:
+            continue
+
+        # Filter by state in Python (sacct --state is unreliable on some clusters)
+        state_upper = state.split()[0].upper()  # Handle "CANCELLED by 12345"
+        if state_upper not in ("FAILED", "NODE_FAIL"):
+            continue
+
+        if job_id_raw in seen_job_ids:
+            continue
+        seen_job_ids.add(job_id_raw)
+
+        # Parse elapsed time (format: [D-]HH:MM:SS)
+        try:
+            time_parts = elapsed.split("-")
+            if len(time_parts) == 2:
+                days = int(time_parts[0])
+                hms = time_parts[1]
+            else:
+                days = 0
+                hms = time_parts[0]
+            h, m, s = hms.split(":")
+            total_seconds = days * 86400 + int(h) * 3600 + int(m) * 60 + int(s)
+        except (ValueError, IndexError):
+            continue
+
+        if total_seconds > max_duration_seconds:
+            continue
+
+        # Skip if no node info
+        if not nodelist or nodelist == "None":
+            continue
+
+        # Expand compressed nodelist (e.g., "kn[107,164]" -> "kn107,kn164")
+        expanded = _expand_hostlist(nodelist)
+        nodes = [n.strip() for n in expanded.split(",") if n.strip()]
+
+        if not nodes:
+            continue
+
+        # Skip if already recorded (any error type — avoids double-recording
+        # jobs already handled by slurm_error_handler with a different error_type)
+        existing_count = node_tracker.count_failures(job_id_raw)
+        if existing_count > 0:
+            continue
+
+        _log.warning(
+            f"Detected instant job failure: job={job_id_raw} state={state}"
+            f" exit={exit_code} nodes={nodes} elapsed={elapsed}"
+        )
+        node_tracker.record_failure(nodes, job_id=job_id_raw, error_type=error_type)
+
+        # Fetch detailed sacct output for the email
+        sacct_detail = _run_sacct_query(
+            [
+                "sacct",
+                "-j",
+                job_id_raw,
+                "--format=JobID,JobName,State,ExitCode,Reason,NodeList,Start,End",
+            ],
+            _log,
+        )
+        instant_failures.append((job_id_raw, nodes, state, exit_code, sacct_detail.strip()))
+
+    if instant_failures:
+        _log.warning(f"Recorded {len(instant_failures)} instant job failure(s) from sacct")
+
+        # Send a single summary email for all detected instant failures
+        cluster = os.environ.get("SLURM_CLUSTER_NAME", "unknown")
+        current_job_id = os.environ.get("SLURM_JOB_ID")
+        # Resolve email: use current job's scontrol if available, otherwise
+        # skip scontrol (no job to query on the login node) and rely on
+        # env var / config file fallbacks.
+        email_addr = _resolve_email_address(current_job_id or "0", scontrol_output="" if not current_job_id else None)
+        if email_addr:
+            all_nodes = sorted({n for _, nodes, _, _, _ in instant_failures for n in nodes})
+
+            detail_sections = []
+            for jid, nodes, st, ec, sacct_out in instant_failures:
+                section = f"  Job {jid}: nodes {nodes} (state={st}, exit={ec})"
+                if sacct_out:
+                    section += f"\n\n{sacct_out}"
+                detail_sections.append(section)
+            detail = "\n\n".join(detail_sections)
+
+            exclude_param = node_tracker.get_exclude_param()
+
+            _send_error_email(
+                email_addr,
+                f"[{cluster}] Instant job failure(s) detected on {','.join(all_nodes)}",
+                f"Cluster: {cluster}\n"
+                f"Detected by: Job {current_job_id or 'submission script'}\n"
+                f"Error type: {error_type}\n"
+                f"\n"
+                f"The following job(s) failed instantly (Elapsed <= {max_duration_seconds}s),\n"
+                f"indicating broken nodes that killed the job before Python could run:\n"
+                f"\n"
+                f"{detail}\n"
+                f"\n"
+                f"These failures have been recorded. Updated exclude list: {exclude_param}\n"
+                f"Statistics: {node_tracker.get_statistics()}\n",
+                logger_instance=_log,
+            )
+
+    return instant_failures
+
+
 @contextmanager
 def slurm_error_handler(logger=None, node_tracker=None, merge_exc_node_list="dynamic", max_restarts=3):
     """
@@ -2183,6 +2409,14 @@ def slurm_error_handler(logger=None, node_tracker=None, merge_exc_node_list="dyn
             )
     except Exception as exc:
         _log.warning(f"Failed to check stale DDP sentinels: {exc}")
+
+    # Check sacct for recent jobs that died instantly (broken nodes that kill
+    # jobs before Python runs). Also runs at submission time in main_distributed.py,
+    # but running here too covers jobs launched directly via sbatch.
+    try:
+        check_instant_job_failures(node_tracker=node_tracker, _log=_log)
+    except Exception as exc:
+        _log.warning(f"Failed to check instant job failures: {exc}")
 
     try:
         yield

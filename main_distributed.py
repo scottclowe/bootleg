@@ -16,7 +16,11 @@ import time
 import submitit
 import yaml
 
-from src.slurm_node_tracker import NodeFailureTracker, slurm_error_handler
+from src.slurm_node_tracker import (
+    NodeFailureTracker,
+    check_instant_job_failures,
+    slurm_error_handler,
+)
 from src.train import main as app_main
 
 _stdout_handler = logging.StreamHandler(sys.stdout)
@@ -157,6 +161,7 @@ class Trainer:
 def launch():
     # Check for nodes to exclude from previous failures
     node_tracker = NodeFailureTracker()
+    check_instant_job_failures(node_tracker=node_tracker, _log=logger)
     exclude_param = node_tracker.get_exclude_param()
     logger.info(f"Excluding nodes from previous failures: {exclude_param}")
     if args.exclude and exclude_param:
