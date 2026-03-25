@@ -907,6 +907,37 @@ def once_lock(lock_fname):
                 logger.warning(f"Could not delete lock file {lock_fname}: {e}")
 
 
+def _resolve_cluster_name() -> str:
+    """
+    Resolve the SLURM cluster name.
+
+    Tries ``SLURM_CLUSTER_NAME`` env var first, then parses
+    ``scontrol show config`` for the ``ClusterName`` field.
+
+    Returns
+    -------
+    str
+        Cluster name, or empty string if unable to determine.
+    """
+    cluster = os.environ.get("SLURM_CLUSTER_NAME", "")
+    if cluster:
+        return cluster
+    try:
+        result = subprocess.run(
+            ["scontrol", "show", "config"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        if result.returncode == 0:
+            match = re.search(r"ClusterName\s*=\s*(\S+)", result.stdout)
+            if match:
+                return match.group(1)
+    except Exception:
+        pass
+    return ""
+
+
 def _query_scontrol_job(job_id: str) -> Optional[str]:
     """
     Query scontrol for job information.
@@ -1948,7 +1979,8 @@ def _handle_stale_sentinels(stale_failures, node_tracker, merge_exc_node_list="d
     excluded_set = set(exclude_param.split(","))
 
     # (0) Send email about the detected SIGABRT failure(s) from the previous job
-    cluster = os.environ.get("SLURM_CLUSTER_NAME", "unknown")
+    cluster = _resolve_cluster_name()
+    cluster_prefix = f"[{cluster}] " if cluster else ""
     scontrol_output = _query_scontrol_job(SLURM_JOB_ID)
     email_addr = _resolve_email_address(SLURM_JOB_ID, scontrol_output=scontrol_output)
     job_name = _resolve_job_name(SLURM_JOB_ID, scontrol_output=scontrol_output)
@@ -1976,7 +2008,7 @@ def _handle_stale_sentinels(stale_failures, node_tracker, merge_exc_node_list="d
         log_files = _resolve_log_files(SLURM_JOB_ID, scontrol_output=scontrol_output)
         _send_error_email(
             email_addr,
-            f"[{cluster}] Job {subject_jobs} SIGABRT/NCCL timeout on {subject_nodes}",
+            f"{cluster_prefix}Job {subject_jobs} SIGABRT/NCCL timeout on {subject_nodes}",
             f"Cluster: {cluster}\n"
             f"Detected by: Job {SLURM_JOB_ID}\n"
             f"Job name: {job_name}\n"
@@ -2053,7 +2085,7 @@ def _handle_stale_sentinels(stale_failures, node_tracker, merge_exc_node_list="d
                 if email_addr:
                     _send_error_email(
                         email_addr,
-                        f"[{cluster}] Job {SLURM_JOB_ID} on excluded node(s): {sorted(bad_nodes)}",
+                        f"{cluster_prefix}Job {SLURM_JOB_ID} on excluded node(s): {sorted(bad_nodes)}",
                         f"Cluster: {cluster}\n"
                         f"Job ID: {SLURM_JOB_ID}\n"
                         f"Job name: {job_name}\n"
@@ -2107,7 +2139,7 @@ def _handle_stale_sentinels(stale_failures, node_tracker, merge_exc_node_list="d
                     if email_addr:
                         _send_error_email(
                             email_addr,
-                            f"[{cluster}] Job {SLURM_JOB_ID} self-requeued:"
+                            f"{cluster_prefix}Job {SLURM_JOB_ID} self-requeued:"
                             f" landed on excluded node(s) {sorted(bad_nodes)}",
                             f"Cluster: {cluster}\n"
                             f"Job ID: {SLURM_JOB_ID}\n"
@@ -2318,14 +2350,15 @@ def check_instant_job_failures(
                 "--format=JobID,JobName,State,ExitCode,Reason,NodeList,Start,End",
             ],
             _log,
-        )
-        instant_failures.append((job_id_raw, nodes, state, exit_code, sacct_detail.strip()))
+        ).strip()
+        instant_failures.append((job_id_raw, nodes, state, exit_code, sacct_detail))
 
     if instant_failures:
         _log.warning(f"Recorded {len(instant_failures)} instant job failure(s) from sacct")
 
         # Send a single summary email for all detected instant failures
-        cluster = os.environ.get("SLURM_CLUSTER_NAME", "unknown")
+        cluster = _resolve_cluster_name()
+        cluster_prefix = f"[{cluster}] " if cluster else ""
         current_job_id = os.environ.get("SLURM_JOB_ID")
         # Resolve email: use current job's scontrol if available, otherwise
         # skip scontrol (no job to query on the login node) and rely on
@@ -2346,7 +2379,7 @@ def check_instant_job_failures(
 
             _send_error_email(
                 email_addr,
-                f"[{cluster}] Instant job failure(s) detected on {','.join(all_nodes)}",
+                f"{cluster_prefix}Instant job failure(s) detected on {','.join(all_nodes)}",
                 f"Cluster: {cluster}\n"
                 f"Detected by: Job {current_job_id or 'submission script'}\n"
                 f"Error type: {error_type}\n"
@@ -2429,7 +2462,8 @@ def slurm_error_handler(logger=None, node_tracker=None, merge_exc_node_list="dyn
 
         SLURM_JOB_ID = os.environ.get("SLURM_JOB_ID", "unknown")
         node = os.environ.get("SLURMD_NODENAME", "unknown")
-        cluster = os.environ.get("SLURM_CLUSTER_NAME", "unknown")
+        cluster = _resolve_cluster_name()
+        cluster_prefix = f"[{cluster}] " if cluster else ""
 
         if SLURM_JOB_ID == "unknown" or node == "unknown":
             _log.warning(
@@ -2499,7 +2533,7 @@ def slurm_error_handler(logger=None, node_tracker=None, merge_exc_node_list="dyn
                             context_str = f"\n--- stdout context (last lines before error) ---\n{context}\n---\n"
                     _send_error_email(
                         email_addr,
-                        f"[{cluster}] Job {SLURM_JOB_ID} CRASHED: {error_type} on {node_display}",
+                        f"{cluster_prefix}Job {SLURM_JOB_ID} CRASHED: {error_type} on {node_display}",
                         f"Cluster: {cluster}\n"
                         f"Job ID: {SLURM_JOB_ID}\n"
                         f"Job name: {job_name}\n"
@@ -2665,7 +2699,7 @@ def slurm_error_handler(logger=None, node_tracker=None, merge_exc_node_list="dyn
                             )
                         _send_error_email(
                             email_addr,
-                            f"[{cluster}] Job {SLURM_JOB_ID} {status}: {error_type} on {node_display}",
+                            f"{cluster_prefix}Job {SLURM_JOB_ID} {status}: {error_type} on {node_display}",
                             f"Cluster: {cluster}\n"
                             f"Job ID: {SLURM_JOB_ID}\n"
                             f"Job name: {job_name}\n"
