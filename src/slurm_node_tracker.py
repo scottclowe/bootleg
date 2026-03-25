@@ -1153,7 +1153,22 @@ def _extract_pre_error_context(
     markers = [
         "Traceback (most recent call last):",
         f"{error_type}:",
+        f"({error_type}):",
     ]
+    # Prefixes to skip — these are from the error handler or subprocess output,
+    # not from the application. Application log lines (INFO:root:, WARNING:root:)
+    # are kept since they show what the job was doing.
+    _handler_module = "src.slurm_node_tracker"
+    noise_prefixes = (
+        f"INFO:{_handler_module}:",
+        f"WARNING:{_handler_module}:",
+        f"ERROR:{_handler_module}:",
+        f"DEBUG:{_handler_module}:",
+        f"CRITICAL:{_handler_module}:",
+        "sendmail:",
+        "srun:",
+        "submitit ",
+    )
     error_idx = None
     for i, line in enumerate(tail):
         if any(marker in line for marker in markers):
@@ -1161,12 +1176,28 @@ def _extract_pre_error_context(
             break
 
     if error_idx is not None:
-        # Lines before the error marker
-        start = max(0, error_idx - n_lines)
-        context = tail[start:error_idx]
+        # Walk backwards from the error marker, collecting non-log lines, then append marker
+        context = []
+        for i in range(error_idx - 1, -1, -1):
+            stripped = tail[i].lstrip()
+            if any(stripped.startswith(p) for p in noise_prefixes):
+                continue
+            context.append(tail[i])
+            if len(context) >= n_lines:
+                break
+        context.reverse()
+        context.append(tail[error_idx])  # Include the marker line at the end
     else:
-        # No marker found; take the last n_lines (last normal output before crash)
-        context = tail[-n_lines:]
+        # No marker found; take the last n_lines of non-log output
+        context = []
+        for line in reversed(tail):
+            stripped = line.lstrip()
+            if any(stripped.startswith(p) for p in noise_prefixes):
+                continue
+            context.append(line)
+            if len(context) >= n_lines:
+                break
+        context.reverse()
 
     if not context:
         return None
