@@ -2271,6 +2271,13 @@ def check_instant_job_failures(
             _log,
         )
 
+    # Track which job IDs are from our own user (trusted) vs other users (need validation)
+    own_job_ids = set()
+    for line in user_output.strip().splitlines():
+        parts = line.split("|")
+        if parts and "." not in parts[0]:
+            own_job_ids.add(parts[0])
+
     # Merge and deduplicate lines
     all_lines = set()
     for output in (all_users_output, user_output):
@@ -2334,6 +2341,37 @@ def check_instant_job_failures(
         existing_count = node_tracker.count_failures(job_id_raw)
         if existing_count > 0:
             continue
+
+        if job_id_raw in own_job_ids:
+            # For our own jobs, check if the log file exists. If it does,
+            # Python ran and slurm_error_handler should have caught the error.
+            # Only report as instant failure if no log file was created.
+            stdout_path = _resolve_stdout_path(job_id_raw)
+            if stdout_path:
+                _log.debug(f"Skipping own job {job_id_raw}: log file exists ({stdout_path})")
+                continue
+        else:
+            # Check each node for recent successful jobs via sacct
+            still_bad = []
+            for n in nodes:
+                check_output = _run_sacct_query(
+                    sacct_common + ["--allusers", f"--starttime=now-{lookback_minutes}minutes", f"--nodelist={n}"],
+                    _log,
+                )
+                node_had_success = False
+                for check_line in check_output.strip().splitlines():
+                    check_parts = check_line.split("|")
+                    if len(check_parts) < 5 or "." in check_parts[0]:
+                        continue
+                    if check_parts[1].split()[0].upper() == "COMPLETED":
+                        node_had_success = True
+                        break
+                if not node_had_success:
+                    still_bad.append(n)
+            if not still_bad:
+                _log.debug(f"Skipping other-user job {job_id_raw}: all nodes have had successful jobs since")
+                continue
+            nodes = still_bad
 
         _log.warning(
             f"Detected instant job failure: job={job_id_raw} state={state}"
