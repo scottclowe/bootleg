@@ -187,6 +187,7 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
     image_folder = args["data"]["image_folder"]
     crop_size = args["data"]["crop_size"]
     crop_scale = args["data"]["crop_scale"]
+    subset_file = args["data"].get("subset_file", None)
     persistent_workers = args["data"]["persistent_workers"] = args["data"].get("persistent_workers", True)
     dataloader_timeout = args["data"]["dataloader_timeout"] = args["data"].get("dataloader_timeout", 300)
     use_multi_epochs_loader = args["data"]["use_multi_epochs_loader"] = args["data"].get(
@@ -616,6 +617,7 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
         root_path=root_path,
         image_folder=image_folder,
         copy_data=copy_data,
+        subset_file=subset_file,
         drop_last=True,
         use_multi_epochs_loader=use_multi_epochs_loader,
         epoch=start_epoch,
