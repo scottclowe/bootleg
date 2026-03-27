@@ -2333,8 +2333,8 @@ def check_instant_job_failures(
         if total_seconds > max_duration_seconds:
             continue
 
-        # Skip if no node info
-        if not nodelist or nodelist == "None":
+        # Skip if no node info or unassigned
+        if not nodelist or nodelist in ("None", "None assigned"):
             continue
 
         # Expand compressed nodelist (e.g., "kn[107,164]" -> "kn107,kn164")
@@ -2473,29 +2473,34 @@ def slurm_error_handler(logger=None, node_tracker=None, merge_exc_node_list="dyn
     if node_tracker is None:
         node_tracker = NodeFailureTracker()
 
-    # Check for stale DDP sentinels from a previous NCCL abort (SIGABRT).
-    # These are left behind when the NCCL watchdog kills the process during
-    # DDP init, bypassing Python's try/except.
-    try:
-        stale = check_stale_ddp_sentinels(node_tracker=node_tracker)
-        if stale:
-            _log.warning(f"Recorded {len(stale)} stale DDP sentinel(s) from prior NCCL abort")
-            _handle_stale_sentinels(
-                stale_failures=stale,
-                node_tracker=node_tracker,
-                merge_exc_node_list=merge_exc_node_list,
-                logger=_log,
-            )
-    except Exception as exc:
-        _log.warning(f"Failed to check stale DDP sentinels: {exc}")
+    # Only rank 0 runs pre-flight checks (sentinel detection, sacct queries,
+    # TSV writes, email notifications). Other ranks skip to avoid races and
+    # duplicate recordings.
+    global_rank = int(os.environ.get("SLURM_PROCID", "0"))
+    if global_rank == 0:
+        # Check for stale DDP sentinels from a previous NCCL abort (SIGABRT).
+        # These are left behind when the NCCL watchdog kills the process during
+        # DDP init, bypassing Python's try/except.
+        try:
+            stale = check_stale_ddp_sentinels(node_tracker=node_tracker)
+            if stale:
+                _log.warning(f"Recorded {len(stale)} stale DDP sentinel(s) from prior NCCL abort")
+                _handle_stale_sentinels(
+                    stale_failures=stale,
+                    node_tracker=node_tracker,
+                    merge_exc_node_list=merge_exc_node_list,
+                    logger=_log,
+                )
+        except Exception as exc:
+            _log.warning(f"Failed to check stale DDP sentinels: {exc}")
 
-    # Check sacct for recent jobs that died instantly (broken nodes that kill
-    # jobs before Python runs). Also runs at submission time in main_distributed.py,
-    # but running here too covers jobs launched directly via sbatch.
-    try:
-        check_instant_job_failures(node_tracker=node_tracker, _log=_log)
-    except Exception as exc:
-        _log.warning(f"Failed to check instant job failures: {exc}")
+        # Check sacct for recent jobs that died instantly (broken nodes that kill
+        # jobs before Python runs). Also runs at submission time in main_distributed.py,
+        # but running here too covers jobs launched directly via sbatch.
+        try:
+            check_instant_job_failures(node_tracker=node_tracker, _log=_log)
+        except Exception as exc:
+            _log.warning(f"Failed to check instant job failures: {exc}")
 
     try:
         yield
