@@ -1471,25 +1471,33 @@ def _send_error_email(to_address: str, subject: str, body: str, logger_instance=
     except Exception as exc:
         _log.warning(f"mail command failed: {exc}")
 
-    # Method 2: sendmail fallback
-    try:
-        full_message = f"To: {to_address}\nSubject: {subject}\n\n{body}"
-        result = subprocess.run(
-            ["sendmail", to_address],
-            input=full_message,
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
-        if result.returncode == 0:
-            _log.info(f"Error notification email sent via sendmail to {to_address}")
-            return True
-    except FileNotFoundError:
-        pass
-    except Exception as exc:
-        _log.warning(f"sendmail command failed: {exc}")
+    # Method 2: sendmail fallback (try both recipient-as-arg and -t flag)
+    full_message = f"To: {to_address}\nSubject: {subject}\n\n{body}"
+    for sendmail_cmd in (["sendmail", to_address], ["sendmail", "-t"]):
+        try:
+            result = subprocess.run(
+                sendmail_cmd,
+                input=full_message,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            if result.returncode == 0:
+                _log.info(f"Error notification email sent via sendmail to {to_address}")
+                return True
+            _log.warning(
+                f"sendmail {' '.join(sendmail_cmd[1:])} failed (rc={result.returncode}): {result.stderr.strip()}"
+            )
+        except FileNotFoundError:
+            break  # sendmail not installed, no point trying the other variant
+        except Exception as exc:
+            _log.warning(f"sendmail command failed: {exc}")
 
-    _log.warning(f"Could not send error notification email to {to_address} (no mail command available)")
+    _log.warning(
+        f"Could not send error notification email to {to_address}."
+        " Neither 'mail' nor 'sendmail' are available or working on this cluster."
+        " Error details have been logged to stderr and the node failure TSV."
+    )
     return False
 
 
