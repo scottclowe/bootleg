@@ -117,6 +117,11 @@ def main(
         default_num_classes = 171
     num_classes = args_data["num_classes"] = args_data.get("num_classes", default_num_classes)
     resolution = args_data["resolution"] = args_data.get("resolution", args_data.get("crop_size", 512))
+    encoder_resolution = args_data.get("encoder_resolution", None)
+    if encoder_resolution is not None:
+        assert (
+            encoder_resolution % patch_size == 0
+        ), f"encoder_resolution ({encoder_resolution}) must be divisible by patch_size ({patch_size})"
     persistent_workers = args_data["persistent_workers"] = args_data.get("persistent_workers", True)
     use_multi_epochs_loader = args_data["use_multi_epochs_loader"] = args_data.get("use_multi_epochs_loader", False)
     copy_data = args_data.get("copy_data", None)
@@ -647,6 +652,7 @@ def main(
             use_wandb=use_wandb,
             wandb_prefix=wandb_prefix,
             classifiers_kwargs=classifiers_kwargs,
+            encoder_resolution=encoder_resolution,
         )
 
         val_acc, val_iou_score, _ = run_one_epoch(
@@ -669,6 +675,7 @@ def main(
             total_batches=total_batches,
             wandb_prefix=wandb_prefix,
             classifiers_kwargs=classifiers_kwargs,
+            encoder_resolution=encoder_resolution,
         )
 
         logger.info(
@@ -738,6 +745,7 @@ def main(
             total_batches=total_batches,
             wandb_prefix=wandb_prefix,
             classifiers_kwargs=classifiers_kwargs,
+            encoder_resolution=encoder_resolution,
         )
         logger.info("[final] test: %.3f%% test IoU: %.3f%%" % (val_acc, val_iou_score))
 
@@ -767,6 +775,7 @@ def run_one_epoch(
     total_batches=None,
     wandb_prefix="SemSeg",
     classifiers_kwargs=None,
+    encoder_resolution=None,
 ):
     if use_wandb:
         if epoch is None:
@@ -853,6 +862,8 @@ def run_one_epoch(
             imgs, labels = imgs_cpu.to(device, non_blocking=True), labels_cpu.to(device, non_blocking=True)
 
             H_ori, W_ori = imgs.size(2), imgs.size(3)
+            if encoder_resolution is not None and encoder_resolution != H_ori:
+                imgs = F.interpolate(imgs, size=(encoder_resolution, encoder_resolution), mode="bilinear")
             imgs = segmentation.padding(imgs, patch_size)
             H, W = imgs.size(2), imgs.size(3)
 
@@ -869,8 +880,14 @@ def run_one_epoch(
 
             with nullcontext() if training else torch.no_grad():
                 masks = [c(features, (H, W)) for c in classifiers]
-                masks = [F.interpolate(m.contiguous(), size=(H, W), mode="bilinear") for m in masks]
-                logits = [segmentation.unpadding(m, (H_ori, W_ori)) for m in masks]
+                if encoder_resolution is not None and encoder_resolution != H_ori:
+                    # Upsample directly to eval resolution (encoder_resolution is
+                    # divisible by patch_size, so no padding was added)
+                    logits = [F.interpolate(m.contiguous(), size=(H_ori, W_ori), mode="bilinear") for m in masks]
+                else:
+                    # Standard: upsample to padded encoder size, then crop padding
+                    masks = [F.interpolate(m.contiguous(), size=(H, W), mode="bilinear") for m in masks]
+                    logits = [segmentation.unpadding(m, (H_ori, W_ori)) for m in masks]
                 if itr == 0:
                     logger.info(f"classifiers[0] output shape.: {logits[0].shape}")
 

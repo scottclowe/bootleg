@@ -38,6 +38,7 @@ import numpy as np
 import sklearn.metrics
 import torch
 import torch.multiprocessing as mp
+import torch.nn.functional as F
 from torch import Tensor, nn
 
 from evals._common.helper import init_model
@@ -494,6 +495,7 @@ def extract_features(
     patch_size: int,
     amp_dtype=None,
     gather_on_cpu: bool = True,
+    encoder_resolution: int | None = None,
 ) -> tuple[Tensor, Tensor]:
     """Extract patch-level features from the model.
 
@@ -513,6 +515,16 @@ def extract_features(
         MetricLogger().log_every(data_loader, 10, header="Extracting features")
     ):
         samples = samples.to(device, non_blocking=True)
+
+        # Downsample images to encoder resolution if different from data pipeline resolution.
+        # Labels are kept at the data pipeline resolution — each encoder patch covers an
+        # effective_ps × effective_ps region in the label map.
+        if encoder_resolution is not None and samples.shape[2] != encoder_resolution:
+            encoder_grid = encoder_resolution // patch_size
+            effective_ps = samples.shape[2] // encoder_grid
+            samples = F.interpolate(samples, size=(encoder_resolution, encoder_resolution), mode="bilinear")
+        else:
+            effective_ps = patch_size
 
         with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
             # Get features from encoder
@@ -551,17 +563,18 @@ def extract_features(
         features_rank = featmap.reshape(bs * ih * iw, dim).float()
 
         # Process labels: reshape to match patch grid
-        # labels_batch shape: [B, H, W] where H, W are image dimensions
+        # labels_batch shape: [B, H, W] where H, W are label dimensions
+        # effective_ps accounts for stride when encoder_resolution < data resolution
         labels_rank = (
             labels_batch.reshape(
                 bs,
                 ih,
-                patch_size,
+                effective_ps,
                 iw,
-                patch_size,
+                effective_ps,
             )
             .permute(0, 1, 3, 2, 4)
-            .reshape(bs * ih * iw, patch_size * patch_size)
+            .reshape(bs * ih * iw, effective_ps * effective_ps)
         )
         labels_rank = labels_rank.to(device, non_blocking=True)
 
@@ -599,7 +612,7 @@ def extract_features(
 
     assert features is not None and all_labels is not None
     dataset_len = len(data_loader.dataset)
-    return features.reshape(dataset_len, ih, iw, dim), all_labels.reshape(dataset_len, ih, iw, patch_size**2)
+    return features.reshape(dataset_len, ih, iw, dim), all_labels.reshape(dataset_len, ih, iw, -1)
 
 
 def save_features(
@@ -648,6 +661,7 @@ def eval_model(
     train_indices: list[int] | None = None,
     val_indices: list[int] | None = None,
     hparam_checkpoint_folder: str | None = None,
+    encoder_resolution: int | None = None,
 ) -> dict[str, float]:
     """Evaluate model on semantic segmentation using CAPI methodology.
 
@@ -686,21 +700,39 @@ def eval_model(
 
         logger.info("Extracting features from train set...")
         features_train, labels_train = extract_features(
-            model, train_loader, device, patch_size=patch_size, amp_dtype=autocast_dtype, gather_on_cpu=True
+            model,
+            train_loader,
+            device,
+            patch_size=patch_size,
+            amp_dtype=autocast_dtype,
+            gather_on_cpu=True,
+            encoder_resolution=encoder_resolution,
         )
         features_train = features_train.flatten(0, -2)
         labels_train = labels_train.flatten(0, -2)
 
         logger.info("Extracting features from validation set...")
         features_val, labels_val = extract_features(
-            model, val_loader, device, patch_size=patch_size, amp_dtype=autocast_dtype, gather_on_cpu=True
+            model,
+            val_loader,
+            device,
+            patch_size=patch_size,
+            amp_dtype=autocast_dtype,
+            gather_on_cpu=True,
+            encoder_resolution=encoder_resolution,
         )
         features_val = features_val.flatten(0, -2)
         labels_val = labels_val.flatten(0, -2)
 
         logger.info("Extracting features from test set...")
         features_test, labels_test = extract_features(
-            model, test_loader, device, patch_size=patch_size, amp_dtype=autocast_dtype, gather_on_cpu=True
+            model,
+            test_loader,
+            device,
+            patch_size=patch_size,
+            amp_dtype=autocast_dtype,
+            gather_on_cpu=True,
+            encoder_resolution=encoder_resolution,
         )
         features_test = features_test.flatten(0, -2)
         labels_test = labels_test.flatten(0, -2)
@@ -829,6 +861,8 @@ def main(
     num_workers = args_data.get("num_workers", 4)
     dataset_name = args_data["dataset_name"] = args_data.get("dataset_name", "ADE20k")
     resolution = args_data["resolution"] = args_data.get("resolution", args_data.get("crop_size", 224))
+    encoder_resolution = args_data.get("encoder_resolution", None)
+    model_resolution = encoder_resolution if encoder_resolution is not None else resolution
     batch_size = args_data.get("batch_size", 128)
     persistent_workers = args_data.get("persistent_workers", True)
     copy_data = args_data.get("copy_data", None)
@@ -932,7 +966,7 @@ def main(
         encoder, pretraining_info = load_third_party_model(
             model_type=third_party_checkpoint,
             model_name=pretrained_checkpoint,
-            img_size=resolution,
+            img_size=model_resolution,
             device=device,
             checkpoint_key=checkpoint_key,
         )
@@ -952,7 +986,7 @@ def main(
         patch_size = encoder.patch_size
     else:
         encoder, pretraining_info = init_model(
-            crop_size=resolution,
+            crop_size=model_resolution,
             device=device,
             pretrained=pretrained_path,
             model_name=model_name,
@@ -966,7 +1000,7 @@ def main(
         )
         # Interpolate pos embeddings
         patch_size = args_eval["pretrain"]["patch_size"] = encoder.patch_size
-        grid_size = (resolution // patch_size, resolution // patch_size)
+        grid_size = (model_resolution // patch_size, model_resolution // patch_size)
         encoder.pos_embed = resample_abs_pos_embed(
             posemb=encoder.pos_embed, old_size=encoder.grid_size, new_size=grid_size
         )
@@ -976,6 +1010,16 @@ def main(
         encoder.eval()
         for p in encoder.parameters():
             p.requires_grad = False
+
+    if encoder_resolution is not None:
+        assert (
+            encoder_resolution % patch_size == 0
+        ), f"encoder_resolution ({encoder_resolution}) must be divisible by patch_size ({patch_size})"
+        encoder_grid_size = encoder_resolution // patch_size
+        assert resolution % encoder_grid_size == 0, (
+            f"resolution ({resolution}) must be divisible by encoder grid size"
+            f" ({encoder_grid_size} = encoder_resolution {encoder_resolution} / patch_size {patch_size})"
+        )
 
     if model_name is None and pretraining_info["config"]["meta"].get("model_name"):
         model_name = pretraining_info["config"]["meta"]["model_name"]
@@ -1133,6 +1177,7 @@ def main(
         train_indices=train_indices,
         val_indices=val_indices,
         hparam_checkpoint_folder=folder,
+        encoder_resolution=encoder_resolution,
     )
     elapsed = time.time() - start_time
     logger.info(f"Total evaluation time: {elapsed:.2f}s")
