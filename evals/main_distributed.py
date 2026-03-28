@@ -231,6 +231,10 @@ def launch_evals_with_parsed_args(
 
 
 def launch_evals():
+    # Check that the config file exists
+    if not os.path.isfile(args.fname):
+        raise FileNotFoundError(f"Config file not found: {args.fname}")
+
     # Check for nodes to exclude from previous failures
     node_tracker = NodeFailureTracker()
     check_instant_job_failures(node_tracker=node_tracker, _log=logger)
@@ -252,6 +256,10 @@ def launch_evals():
     if args.batch_launch:
         with open(args.fname, "r") as y_file:
             config_fnames = yaml.load(y_file, Loader=yaml.FullLoader)
+        # Check that all config files listed in the batch file exist
+        missing = [f for f in config_fnames if not os.path.isfile(f)]
+        if missing:
+            raise FileNotFoundError(f"Config file(s) not found: {missing}")
     # ---------------------------------------------------------------------- #
 
     # ---------------------------------------------------------------------- #

@@ -159,6 +159,10 @@ class Trainer:
 
 
 def launch():
+    # Check that the config file exists
+    if not os.path.isfile(args.fname):
+        raise FileNotFoundError(f"Config file not found: {args.fname}")
+
     # Check for nodes to exclude from previous failures
     node_tracker = NodeFailureTracker()
     check_instant_job_failures(node_tracker=node_tracker, _log=logger)
