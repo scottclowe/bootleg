@@ -723,6 +723,8 @@ def is_recoverable_error(exception: Exception) -> bool:
         "software caused connection abort",
         "no space left on device",
         "bus error",
+        # GPU hardware availability errors
+        "cuda-capable device(s) is/are busy or unavailable",
     ]
 
     # Recoverable error types
