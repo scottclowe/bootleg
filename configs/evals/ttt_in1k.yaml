@@ -23,14 +23,27 @@ ttt:
     - imagenet-v2
     - imagenet-r
     - imagenet-sketch
+    - imagenet-a
     - imagenet-c
   imagenet_c_severities: [5]
-  # Evaluate a representative subset of corruptions to save time
+  # Evaluate all 15 original IN-C corruptions (excludes the 4 extras:
+  # speckle_noise, gaussian_blur, spatter, saturate) for mean/mCE comparability
+  # with TTT-MAE (Gandelsman et al., NeurIPS 2022).
   imagenet_c_corruptions:
     - gaussian_noise
+    - shot_noise
+    - impulse_noise
     - defocus_blur
+    - glass_blur
+    - motion_blur
+    - zoom_blur
     - snow
+    - frost
+    - fog
+    - brightness
     - contrast
+    - elastic_transform
+    - pixelate
     - jpeg_compression
 
 optimization:
