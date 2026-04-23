@@ -1,0 +1,30 @@
+eval_name: ttt
+resume_checkpoint: true
+
+logging:
+  use_wandb: true
+
+data:
+  root_path: ~/datasets/
+  image_folder: imagenet/
+  dataset_name: ImageNet-1k
+  num_classes: 1000
+  resolution: 224
+  num_workers: 4
+
+ttt:
+  num_steps: 20            # SGD steps per test image
+  ttt_batch_size: 128      # masked copies per image (inner batch)
+  lr: 0.005                # SGD learning rate (TTT-MAE default)
+  momentum: 0.9
+  weight_decay: 0.2
+  adapt_params: all        # "all" or "layernorm"
+  eval_datasets:
+    - imagenet-c
+  imagenet_c_severities: [5]
+  imagenet_c_corruptions:
+    - impulse_noise
+
+optimization:
+  batch_size: 256          # outer batch for baseline eval
+  use_bfloat16: bfloat16
