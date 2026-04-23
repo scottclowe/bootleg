@@ -465,7 +465,7 @@ def ttt_adapt_one_image(
     """
     device = img.device
     num_steps = ttt_config.get("num_steps", 20)
-    ttt_batch_size = ttt_config.get("ttt_batch_size", 128)
+    ttt_batch_size = ttt_config.get("ttt_batch_size", 16)
     lr = ttt_config.get("lr", 0.005)
     momentum = ttt_config.get("momentum", 0.9)
     weight_decay = ttt_config.get("weight_decay", 0.2)
@@ -1044,7 +1044,7 @@ def main(
     # -- TTT CONFIG
     args_ttt = args_eval.setdefault("ttt", {})
     ttt_num_steps = args_ttt["num_steps"] = args_ttt.get("num_steps", 20)
-    ttt_batch_size = args_ttt["ttt_batch_size"] = args_ttt.get("ttt_batch_size", 128)
+    ttt_batch_size = args_ttt["ttt_batch_size"] = args_ttt.get("ttt_batch_size", 16)
     ttt_lr = args_ttt["lr"] = args_ttt.get("lr", 0.005)
     ttt_momentum = args_ttt["momentum"] = args_ttt.get("momentum", 0.9)
     ttt_weight_decay = args_ttt["weight_decay"] = args_ttt.get("weight_decay", 0.2)

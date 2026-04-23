@@ -14,7 +14,7 @@ data:
 
 ttt:
   num_steps: 20            # SGD steps per test image
-  ttt_batch_size: 128      # masked copies per image (inner batch)
+  ttt_batch_size: 16       # masked copies per image (inner batch)
   lr: 0.005                # SGD learning rate (TTT-MAE default)
   momentum: 0.9
   weight_decay: 0.2
