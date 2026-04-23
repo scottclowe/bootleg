@@ -22,6 +22,7 @@ Reference: TTT-MAE (Gandelsman et al., NeurIPS 2022)
 
 import copy
 import logging
+import math
 import os
 import time
 
@@ -723,6 +724,9 @@ def evaluate_ttt_dataset(
     original_norm,
     normalization=None,
     class_indices=None,
+    partial_state=None,
+    progress_callback=None,
+    progress_interval=50,
 ):
     """
     Run TTT adaptation over an entire dataset.
@@ -758,13 +762,28 @@ def evaluate_ttt_dataset(
     original_norm : nn.Module
     normalization : str or None
     class_indices : list of int, optional
+    partial_state : dict, optional
+        Resume state from a prior preempted run. When provided, the loop
+        skips up to and including ``partial_state["batch_idx"]`` and restores
+        accumulated counters.
+    progress_callback : callable, optional
+        Called every ``progress_interval`` images with a state dict. May return
+        True to signal that the caller has requested a requeue (in which case
+        this function returns early with partial results and ``preempted=True``).
+    progress_interval : int
+        Image-count interval between ``progress_callback`` invocations.
 
     Returns
     -------
     results : dict
-        Keyed by classifier_code with {"ttt": float accuracy}.
+        Keyed by classifier_code with {"ttt": float accuracy}. Partial if
+        preempted.
     mean_ttt_loss : float
-        Mean TTT loss across all images.
+        Mean TTT loss across all images processed so far.
+    preempted : bool
+        True if ``progress_callback`` signalled a requeue; caller should
+        propagate this upward and exit ``main`` without marking the dataset
+        complete.
     """
     transform = make_eval_transform(resolution, normalization)
 
@@ -786,15 +805,39 @@ def evaluate_ttt_dataset(
         c.eval()
 
     n_classifiers = len(classifiers)
-    ttt_correct = [0] * n_classifiers
-    total_seen = 0
-    all_mean_losses = []
     dataset_length = len(data_loader.dataset)
-    running_total_samples = 0
+
+    if partial_state is not None:
+        ttt_correct = list(partial_state["ttt_correct"])
+        total_seen = int(partial_state["total_seen"])
+        all_mean_losses = list(partial_state.get("all_mean_losses", []))
+        running_total_samples = int(partial_state["running_total_samples"])
+        start_batch_idx = int(partial_state["batch_idx"]) + 1
+        logger.info(
+            f"  Resuming TTT at image {running_total_samples}/{dataset_length} " f"(batch_idx={start_batch_idx})"
+        )
+    else:
+        ttt_correct = [0] * n_classifiers
+        total_seen = 0
+        all_mean_losses = []
+        running_total_samples = 0
+        start_batch_idx = 0
 
     log_interval = max(1, dataset_length // (world_size * 20))  # Log ~20 times
+    t_loop_start = time.time()
+    loop_batches_processed = 0
+
+    def _current_results():
+        mean_loss = float(np.mean(all_mean_losses)) if all_mean_losses else 0.0
+        out = {}
+        for ci in range(n_classifiers):
+            code = classifiers_kwargs[ci].get("classifier_code", f"classifier_{ci}")
+            out[code] = {"ttt": 100.0 * ttt_correct[ci] / max(total_seen, 1)}
+        return out, mean_loss
 
     for batch_idx, (imgs, labels) in enumerate(data_loader):
+        if batch_idx < start_batch_idx:
+            continue
         imgs = imgs.to(device, non_blocking=True)
         labels = labels.to(device, non_blocking=True)
 
@@ -860,13 +903,26 @@ def evaluate_ttt_dataset(
                 f"acc={acc_so_far:.2f}%, elapsed={elapsed:.0f}s"
             )
 
-    mean_ttt_loss = float(np.mean(all_mean_losses)) if all_mean_losses else 0.0
+        loop_batches_processed += 1
+        if progress_callback is not None and loop_batches_processed % progress_interval == 0:
+            time_per_batch = (time.time() - t_loop_start) / loop_batches_processed
+            remaining_samples = max(dataset_length - running_total_samples, 0)
+            state = {
+                "batch_idx": batch_idx,
+                "ttt_correct": list(ttt_correct),
+                "total_seen": total_seen,
+                "all_mean_losses": list(all_mean_losses),
+                "running_total_samples": running_total_samples,
+                "time_per_batch": time_per_batch,
+                "remaining_samples": remaining_samples,
+                "dataset_length": dataset_length,
+            }
+            if progress_callback(state):
+                results, mean_loss = _current_results()
+                return results, mean_loss, True
 
-    results = {}
-    for ci in range(n_classifiers):
-        code = classifiers_kwargs[ci].get("classifier_code", f"classifier_{ci}")
-        results[code] = {"ttt": 100.0 * ttt_correct[ci] / max(total_seen, 1)}
-    return results, mean_ttt_loss
+    results, mean_ttt_loss = _current_results()
+    return results, mean_ttt_loss, False
 
 
 # =========================================================================== #
@@ -1485,6 +1541,9 @@ def main(
         saved_state = torch.load(progress_checkpoint_path, map_location="cpu")
         logger.info(f"  Completed datasets: {saved_state.get('completed_datasets', [])}")
         logger.info(f"  Completed corruptions: {len(saved_state.get('completed_corruptions', []))}")
+        _pp = saved_state.get("partial_progress", {})
+        if _pp:
+            logger.info(f"  Partial progress for: {sorted(_pp.keys())}")
 
         saved_signature = saved_state.get("ttt_config_signature", None)
         if saved_signature is not None and saved_signature != ttt_config_signature:
@@ -1508,6 +1567,19 @@ def main(
     completed_corruptions = set()
     if saved_state:
         completed_corruptions = {tuple(x) for x in saved_state.get("completed_corruptions", [])}
+    # Per-dataset partial progress (baseline results + mid-run TTT state) for
+    # intra-dataset preemption recovery. Keyed by result_key.
+    partial_progress = dict(saved_state.get("partial_progress", {})) if saved_state else {}
+
+    def snapshot_state():
+        return {
+            "clean_accs": clean_accs,
+            "ttt_results": ttt_results,
+            "completed_datasets": sorted(completed_datasets),
+            "completed_corruptions": sorted(completed_corruptions),
+            "partial_progress": partial_progress,
+            "ttt_config_signature": ttt_config_signature,
+        }
 
     # Synchronize all ranks before wandb.init
     if dist.is_initialized():
@@ -1576,15 +1648,7 @@ def main(
         for ckwargs, acc in zip(classifiers_kwargs, clean_accs):
             logger.info(f"  {ckwargs['classifier_code']}: {acc:.2f}%")
 
-        save_progress_checkpoint(
-            {
-                "clean_accs": clean_accs,
-                "ttt_results": ttt_results,
-                "completed_datasets": sorted(completed_datasets),
-                "completed_corruptions": sorted(completed_corruptions),
-                "ttt_config_signature": ttt_config_signature,
-            }
-        )
+        save_progress_checkpoint(snapshot_state())
 
     # ===================================================================== #
     # Step 2: TTT evaluation on shifted test sets
@@ -1595,36 +1659,83 @@ def main(
     logger.info("=" * 60)
 
     def run_ttt_on_dataset(eval_ds_name, ds_dataset_name, ds_image_folder, ds_class_indices, result_key):
-        """Run baseline + TTT adaptation on one dataset."""
+        """Run baseline + TTT adaptation on one dataset.
+
+        Returns (ds_results, preempted). If preempted=True, caller must exit
+        main() after persisting progress (partial state is already saved in
+        ``partial_progress[result_key]``).
+        """
+        prior = partial_progress.get(result_key, {}) or {}
+        cached_baseline = prior.get("baseline_results")
+        cached_ttt_state = prior.get("ttt_state")
+
         ds_results = {}
 
         # Baseline pass (all classifiers at once, frozen encoder)
-        logger.info(f"  Running baseline eval on {eval_ds_name}...")
-        baseline_results = evaluate_baseline(
-            encoder=encoder,
-            classifiers=classifiers,
-            classifiers_kwargs=classifiers_kwargs,
-            device=device,
-            dataset_name=ds_dataset_name,
-            root_path=root_path,
-            image_folder=ds_image_folder,
-            resolution=resolution,
-            batch_size=baseline_bs_per_gpu,
-            world_size=world_size,
-            rank=rank,
-            num_workers=num_workers,
-            amp_dtype=amp_dtype,
-            normalization=normalization,
-            class_indices=ds_class_indices,
-        )
+        if cached_baseline is not None:
+            logger.info(f"  Reusing cached baseline for {eval_ds_name} from partial state")
+            baseline_results = cached_baseline
+        else:
+            logger.info(f"  Running baseline eval on {eval_ds_name}...")
+            baseline_results = evaluate_baseline(
+                encoder=encoder,
+                classifiers=classifiers,
+                classifiers_kwargs=classifiers_kwargs,
+                device=device,
+                dataset_name=ds_dataset_name,
+                root_path=root_path,
+                image_folder=ds_image_folder,
+                resolution=resolution,
+                batch_size=baseline_bs_per_gpu,
+                world_size=world_size,
+                rank=rank,
+                num_workers=num_workers,
+                amp_dtype=amp_dtype,
+                normalization=normalization,
+                class_indices=ds_class_indices,
+            )
+            # Persist baseline so a mid-TTT preemption doesn't re-run it.
+            partial_progress[result_key] = {
+                "baseline_results": baseline_results,
+                "ttt_state": cached_ttt_state,
+            }
+            save_progress_checkpoint(snapshot_state())
 
         for code, metrics in baseline_results.items():
             ds_results[code] = {"baseline": metrics["baseline"]}
 
         # TTT pass (per-image adaptation)
+        preempted = False
         if has_predictor:
             logger.info(f"  Running TTT adaptation on {eval_ds_name}...")
-            ttt_accs, mean_loss = evaluate_ttt_dataset(
+
+            def on_progress(ttt_state):
+                # Persist mid-run TTT counters, then decide whether to requeue.
+                partial_progress[result_key] = {
+                    "baseline_results": baseline_results,
+                    "ttt_state": {
+                        "batch_idx": ttt_state["batch_idx"],
+                        "ttt_correct": ttt_state["ttt_correct"],
+                        "total_seen": ttt_state["total_seen"],
+                        "all_mean_losses": ttt_state["all_mean_losses"],
+                        "running_total_samples": ttt_state["running_total_samples"],
+                    },
+                }
+                save_progress_checkpoint(snapshot_state())
+                if timeout is None:
+                    return False
+                time_per_batch = ttt_state.get("time_per_batch", 0.0)
+                remaining_batches = max(1, math.ceil(ttt_state.get("remaining_samples", 0) / max(world_size, 1)))
+                return check_time_and_requeue(
+                    timeout,
+                    time_per_batch,
+                    use_wandb,
+                    rank,
+                    logger,
+                    steps_remaining=remaining_batches,
+                )
+
+            ttt_accs, mean_loss, preempted = evaluate_ttt_dataset(
                 student_encoder=student_encoder,
                 predictor=predictor,
                 teacher_encoder=teacher_encoder,
@@ -1654,7 +1765,12 @@ def main(
                 original_norm=original_norm,
                 normalization=normalization,
                 class_indices=ds_class_indices,
+                partial_state=cached_ttt_state,
+                progress_callback=on_progress,
             )
+
+            if preempted:
+                return ds_results, True
 
             ds_results["_mean_ttt_loss"] = mean_loss
 
@@ -1677,7 +1793,7 @@ def main(
             else:
                 logger.info(f"    {code}: baseline={baseline:.2f}%")
 
-        return ds_results
+        return ds_results, False
 
     def log_wandb_results(ds_name, ds_results):
         """Log results for a single dataset to wandb incrementally."""
@@ -1715,27 +1831,22 @@ def main(
                     logger.info(f"Evaluating TTT on ImageNet-C {corruption_type} sev={severity}...")
                     t_start_step = time.time()
                     try:
-                        c_results = run_ttt_on_dataset(
+                        result_key = f"imagenet_c_{corruption_type}_{severity}"
+                        c_results, c_preempted = run_ttt_on_dataset(
                             eval_ds_name=f"imagenet_c_{corruption_type}_{severity}",
                             ds_dataset_name=c_ds_key,
                             ds_image_folder=None,
                             ds_class_indices=None,
-                            result_key=f"imagenet_c_{corruption_type}_{severity}",
+                            result_key=result_key,
                         )
-                        result_key = f"imagenet_c_{corruption_type}_{severity}"
+                        if c_preempted:
+                            return
                         ttt_results[result_key] = c_results
 
                         log_wandb_results(result_key, c_results)
                         completed_corruptions.add((corruption_type, severity))
-                        save_progress_checkpoint(
-                            {
-                                "clean_accs": clean_accs,
-                                "ttt_results": ttt_results,
-                                "completed_datasets": sorted(completed_datasets),
-                                "completed_corruptions": sorted(completed_corruptions),
-                                "ttt_config_signature": ttt_config_signature,
-                            }
-                        )
+                        partial_progress.pop(result_key, None)
+                        save_progress_checkpoint(snapshot_state())
                         t_step = time.time() - t_start_step
                         if check_time_and_requeue(timeout, t_step, use_wandb, rank, logger):
                             return
@@ -1758,26 +1869,21 @@ def main(
         logger.info(f"Evaluating TTT on {eval_ds}...")
         t_start_step = time.time()
         try:
-            ds_results = run_ttt_on_dataset(
+            ds_results, preempted = run_ttt_on_dataset(
                 eval_ds_name=eval_ds,
                 ds_dataset_name=eval_ds,
                 ds_image_folder=None,
                 ds_class_indices=class_indices,
                 result_key=eval_ds,
             )
+            if preempted:
+                return
             ttt_results[eval_ds] = ds_results
 
             log_wandb_results(eval_ds, ds_results)
             completed_datasets.add(eval_ds)
-            save_progress_checkpoint(
-                {
-                    "clean_accs": clean_accs,
-                    "ttt_results": ttt_results,
-                    "completed_datasets": sorted(completed_datasets),
-                    "completed_corruptions": sorted(completed_corruptions),
-                    "ttt_config_signature": ttt_config_signature,
-                }
-            )
+            partial_progress.pop(eval_ds, None)
+            save_progress_checkpoint(snapshot_state())
             t_step = time.time() - t_start_step
             if check_time_and_requeue(timeout, t_step, use_wandb, rank, logger):
                 return
