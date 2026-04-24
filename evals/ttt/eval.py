@@ -2064,6 +2064,25 @@ def main(
         )
         log_gpu_diagnostics()
 
+    def log_wandb_results(ds_name, ds_results):
+        """Log results for a single dataset to wandb incrementally."""
+        if not use_wandb:
+            return
+        log_dict = {}
+        for code, metrics in ds_results.items():
+            if code.startswith("_"):
+                if code == "_mean_ttt_loss":
+                    log_dict[f"TTT/{ds_name}/mean_loss"] = metrics
+                continue
+            if not isinstance(metrics, dict) or "baseline" not in metrics:
+                continue
+            log_dict[f"TTT/{ds_name}/{code}/baseline"] = metrics["baseline"]
+            if "ttt" in metrics:
+                log_dict[f"TTT/{ds_name}/{code}/ttt"] = metrics["ttt"]
+                log_dict[f"TTT/{ds_name}/{code}/improvement"] = metrics["improvement"]
+        if log_dict:
+            wandb.log(log_dict, commit=True)
+
     # ===================================================================== #
     # Step 1: Evaluate on clean IN-1k val (baseline)
     # ===================================================================== #
@@ -2095,6 +2114,7 @@ def main(
         for ckwargs, acc in zip(classifiers_kwargs, clean_accs):
             logger.info(f"  {ckwargs['classifier_code']}: {acc:.2f}%")
 
+        log_wandb_results("imagenet_clean", clean_results)
         save_progress_checkpoint(snapshot_state())
 
     # ===================================================================== #
@@ -2242,25 +2262,6 @@ def main(
                 logger.info(f"    {code}: baseline={baseline:.2f}%")
 
         return ds_results, False
-
-    def log_wandb_results(ds_name, ds_results):
-        """Log results for a single dataset to wandb incrementally."""
-        if not use_wandb:
-            return
-        log_dict = {}
-        for code, metrics in ds_results.items():
-            if code.startswith("_"):
-                if code == "_mean_ttt_loss":
-                    log_dict[f"TTT/{ds_name}/mean_loss"] = metrics
-                continue
-            if not isinstance(metrics, dict) or "baseline" not in metrics:
-                continue
-            log_dict[f"TTT/{ds_name}/{code}/baseline"] = metrics["baseline"]
-            if "ttt" in metrics:
-                log_dict[f"TTT/{ds_name}/{code}/ttt"] = metrics["ttt"]
-                log_dict[f"TTT/{ds_name}/{code}/improvement"] = metrics["improvement"]
-        if log_dict:
-            wandb.log(log_dict, commit=True)
 
     # Evaluate on shifted test sets
     for eval_ds in eval_datasets:
