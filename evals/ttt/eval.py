@@ -56,6 +56,13 @@ from evals.robustness_eval.eval import (
     make_eval_transform,
 )
 from evals.scaffold import check_time_and_requeue, verify_checkpoint_complete
+from evals.ttt.lora import (
+    collect_lora_params,
+    freeze_non_lora,
+    inject_lora,
+    reset_all_lora,
+)
+from evals.ttt.lora import set_active_samples as set_lora_active_samples
 from src.datasets.api import IMAGENET_C_CORRUPTION_TYPES
 from src.datasets.image_dataset import make_image_dataloader
 from src.masks.multiblock import MaskCollator
@@ -265,12 +272,10 @@ def generate_ttt_masks(mask_collator, batch_size, device):
     dummy_batch = [torch.zeros(3, 1, 1) for _ in range(batch_size)]
     _, masks_enc, masks_pred = mask_collator(dummy_batch)
 
-    # masks_enc: tensor of shape (B, nenc, num_keep_enc)
-    # masks_pred: tensor of shape (B, npred, num_keep_pred)
-    # We need to convert to list-of-tensors format expected by the model
-    # Each element in the list corresponds to one mask variant
-    masks_enc_list = [masks_enc[:, i].to(device) for i in range(masks_enc.shape[1])]
-    masks_pred_list = [masks_pred[:, i].to(device) for i in range(masks_pred.shape[1])]
+    # MaskCollator returns list-of-tensors: outer list over mask variants
+    # (nenc/npred), each tensor shape (B, num_keep).
+    masks_enc_list = [m.to(device) for m in masks_enc]
+    masks_pred_list = [m.to(device) for m in masks_pred]
 
     return masks_enc_list, masks_pred_list
 
@@ -383,10 +388,11 @@ def prepare_ttt_targets(
 
     hs_groups = apply_standardization(hs_groups, target_combine_standardization, eps)
 
-    # Stack or concatenate target groups
-    # In training: stack_pred_masks is True when using mse_loss_no_forward
-    # For TTT we always stack (used by most Bootleg configs)
-    h = torch.stack(hs_groups, dim=0)
+    # Concatenate target groups to match the predictor's output layout
+    # (B * num_pred_masks, Ny, D). The predictor produces this layout via
+    # ``x.repeat(num_pred_masks, 1, 1)`` regardless of whether we're running
+    # a single predictor mask (standard TTT-MAE) or multiple (Bootleg).
+    h = torch.cat(hs_groups, dim=0)
 
     # Repeat targets for each encoder mask
     h = repeat_interleave_batch(h, len(h), repeat=len(masks_enc))
@@ -579,6 +585,155 @@ def ttt_adapt_one_image(
         per_classifier_correct.append(correct)
 
     # Restore original norm for next image's TTT
+    if remove_final_norm:
+        student_encoder.norm = original_norm
+
+    return per_classifier_correct, ttt_losses
+
+
+def ttt_adapt_batch(
+    imgs,
+    labels,
+    student_encoder,
+    predictor,
+    teacher_encoder,
+    classifiers,
+    mask_collator,
+    target_names,
+    target_standardization,
+    multitarget_standardization,
+    target_combine_method,
+    target_combine_standardization,
+    num_global_targets,
+    target_reg_tokens,
+    ttt_config,
+    amp_dtype,
+    remove_final_norm,
+    original_norm,
+    class_indices=None,
+):
+    """Adapt ``S`` images simultaneously via per-sample LoRA adapters.
+
+    The encoder + predictor must have been wrapped with
+    :class:`evals.ttt.lora.BatchedLoRALinear` (via ``inject_lora``) beforehand;
+    this routine only updates LoRA parameters. The main weights stay frozen
+    and are shared across the batch of S samples.
+
+    Parameters mirror :func:`ttt_adapt_one_image` except ``imgs``/``labels`` are
+    batches of ``S`` samples.
+
+    Returns
+    -------
+    per_classifier_correct : list of list of int
+        ``per_classifier_correct[ci][si]`` is 1 if classifier ``ci`` predicted
+        sample ``si`` correctly, else 0.
+    ttt_losses : list of float
+        Per-step aggregated loss (averaged over the S*B inner batch).
+    """
+    device = imgs.device
+    num_steps = ttt_config.get("num_steps", 20)
+    ttt_batch_size = ttt_config.get("ttt_batch_size", 16)
+    lr = ttt_config.get("lr", 0.005)
+    momentum = ttt_config.get("momentum", 0.9)
+    weight_decay = ttt_config.get("weight_decay", 0.2)
+
+    S = imgs.shape[0]
+    B = ttt_batch_size
+
+    if amp_dtype is None:
+        amp_dtype_use = torch.float32
+        use_amp = False
+    else:
+        amp_dtype_use = amp_dtype
+        use_amp = True
+
+    u_target_names = sorted({name for sublist in target_names for name in sublist})
+
+    # Reset LoRA adapters to fresh init, broadcast active-sample count.
+    reset_all_lora(student_encoder)
+    reset_all_lora(predictor)
+    set_lora_active_samples(student_encoder, S)
+    set_lora_active_samples(predictor, S)
+
+    # --- Teacher forward (frozen, no masks): S images in, features cached. ---
+    teacher_encoder.eval()
+    with torch.no_grad():
+        with torch.amp.autocast("cuda", dtype=amp_dtype_use, enabled=use_amp):
+            teacher_feats = teacher_encoder(imgs, target_names=u_target_names, remove_reg_tokens=not target_reg_tokens)
+
+    # --- TTT optimization on LoRA parameters only. ---
+    student_encoder.train()
+    predictor.train()
+
+    lora_params = collect_lora_params(student_encoder, predictor)
+    if not lora_params:
+        raise RuntimeError("adapt_params='lora' but no BatchedLoRALinear modules found in student/predictor")
+
+    optimizer = torch.optim.SGD(lora_params, lr=lr, momentum=momentum, weight_decay=weight_decay)
+
+    ttt_losses = []
+    for _step in range(num_steps):
+        # Sample S*B masks independently — each sample gets B fresh masks.
+        masks_enc, masks_pred = generate_ttt_masks(mask_collator, S * B, device)
+
+        # Build image batch in sample-major order (S*B, C, H, W):
+        #   [s0_mask0, s0_mask1, ..., s0_mask{B-1}, s1_mask0, ...]
+        imgs_batch = imgs.repeat_interleave(B, dim=0)
+
+        # Expand teacher features to match (S*B, N, D) with the same layout.
+        teacher_feats_batch = {k: v.repeat_interleave(B, dim=0) for k, v in teacher_feats.items()}
+
+        with torch.amp.autocast("cuda", dtype=amp_dtype_use, enabled=use_amp):
+            context = student_encoder(imgs_batch, masks_enc, target_names=None, remove_cls_tokens=False)
+            pred = predictor(context, masks_enc, masks_pred)
+            with torch.no_grad():
+                targets = prepare_ttt_targets(
+                    teacher_feats_batch,
+                    masks_enc,
+                    masks_pred,
+                    target_names,
+                    target_standardization,
+                    multitarget_standardization,
+                    target_combine_method,
+                    target_combine_standardization,
+                    num_global_targets,
+                )
+            # Scale by S so the per-sample LoRA gradient magnitude matches what
+            # sample i would see in standalone single-sample TTT (where loss is
+            # mean over its own B*N*D elements). Without this scaling the
+            # effective per-sample LR is 1/S of the paper's default.
+            loss = F.mse_loss(pred, targets) * S
+
+        ttt_losses.append(loss.item() / S)
+
+        optimizer.zero_grad()
+        loss.backward()
+        optimizer.step()
+
+    # --- Classify each adapted sample. ---
+    student_encoder.eval()
+
+    if remove_final_norm:
+        student_encoder.norm = nn.Identity()
+
+    encoder_kwargs = {}
+    if hasattr(student_encoder, "reg_tokens") and student_encoder.reg_tokens is not None:
+        encoder_kwargs["remove_reg_tokens"] = False
+
+    # One forward of the original S images through the adapted encoder.
+    with torch.no_grad():
+        with torch.amp.autocast("cuda", dtype=amp_dtype_use, enabled=use_amp):
+            features = student_encoder(imgs, **encoder_kwargs)
+            outputs = [c(features) for c in classifiers]
+
+    per_classifier_correct = []
+    for out in outputs:
+        if class_indices is not None:
+            out = out[:, class_indices]
+        pred_label = out.max(dim=1).indices  # (S,)
+        correct_vec = pred_label.eq(labels).to(torch.int64).tolist()
+        per_classifier_correct.append(correct_vec)
+
     if remove_final_norm:
         student_encoder.norm = original_norm
 
@@ -787,10 +942,15 @@ def evaluate_ttt_dataset(
     """
     transform = make_eval_transform(resolution, normalization)
 
+    use_lora = ttt_config.get("adapt_params") == "lora"
+    samples_per_batch = int(ttt_config.get("samples_per_batch", 1)) if use_lora else 1
+    if samples_per_batch < 1:
+        raise ValueError(f"samples_per_batch must be >=1, got {samples_per_batch}")
+
     _, data_loader, _ = make_image_dataloader(
         dataset_name=dataset_name,
         transform=transform,
-        batch_size=1,  # One image at a time for TTT
+        batch_size=samples_per_batch,  # >1 only for LoRA; each "batch" of S images adapts in parallel
         num_workers=num_workers,
         world_size=world_size,
         rank=rank,
@@ -841,54 +1001,86 @@ def evaluate_ttt_dataset(
         imgs = imgs.to(device, non_blocking=True)
         labels = labels.to(device, non_blocking=True)
 
-        # Reset encoder + predictor to initial weights
-        student_encoder.load_state_dict(initial_encoder_state, strict=True)
-        predictor.load_state_dict(initial_predictor_state, strict=True)
+        if use_lora:
+            # LoRA path: adapt S samples simultaneously. The encoder+predictor main
+            # weights never change — ttt_adapt_batch resets LoRA adapters internally.
+            S_actual = imgs.shape[0]
+            per_classifier_correct, ttt_losses = ttt_adapt_batch(
+                imgs=imgs,
+                labels=labels,
+                student_encoder=student_encoder,
+                predictor=predictor,
+                teacher_encoder=teacher_encoder,
+                classifiers=classifiers,
+                mask_collator=mask_collator,
+                target_names=target_names,
+                target_standardization=target_standardization,
+                multitarget_standardization=multitarget_standardization,
+                target_combine_method=target_combine_method,
+                target_combine_standardization=target_combine_standardization,
+                num_global_targets=num_global_targets,
+                target_reg_tokens=target_reg_tokens,
+                ttt_config=ttt_config,
+                amp_dtype=amp_dtype,
+                remove_final_norm=remove_final_norm,
+                original_norm=original_norm,
+                class_indices=class_indices,
+            )
+            # per_classifier_correct[ci] is a list of length S_actual in LoRA mode.
+        else:
+            # Reset encoder + predictor to initial weights
+            student_encoder.load_state_dict(initial_encoder_state, strict=True)
+            predictor.load_state_dict(initial_predictor_state, strict=True)
 
-        # Re-enable gradients (load_state_dict doesn't change requires_grad)
-        student_encoder.requires_grad_(True)
-        predictor.requires_grad_(True)
+            # Re-enable gradients (load_state_dict doesn't change requires_grad)
+            student_encoder.requires_grad_(True)
+            predictor.requires_grad_(True)
 
-        # Adapt and classify
-        per_classifier_correct, ttt_losses = ttt_adapt_one_image(
-            img=imgs,
-            label=labels,
-            student_encoder=student_encoder,
-            predictor=predictor,
-            teacher_encoder=teacher_encoder,
-            classifiers=classifiers,
-            mask_collator=mask_collator,
-            target_names=target_names,
-            target_standardization=target_standardization,
-            multitarget_standardization=multitarget_standardization,
-            target_combine_method=target_combine_method,
-            target_combine_standardization=target_combine_standardization,
-            num_global_targets=num_global_targets,
-            target_reg_tokens=target_reg_tokens,
-            ttt_config=ttt_config,
-            amp_dtype=amp_dtype,
-            remove_final_norm=remove_final_norm,
-            original_norm=original_norm,
-            class_indices=class_indices,
-        )
+            # Adapt and classify
+            S_actual = 1
+            per_classifier_correct, ttt_losses = ttt_adapt_one_image(
+                img=imgs,
+                label=labels,
+                student_encoder=student_encoder,
+                predictor=predictor,
+                teacher_encoder=teacher_encoder,
+                classifiers=classifiers,
+                mask_collator=mask_collator,
+                target_names=target_names,
+                target_standardization=target_standardization,
+                multitarget_standardization=multitarget_standardization,
+                target_combine_method=target_combine_method,
+                target_combine_standardization=target_combine_standardization,
+                num_global_targets=num_global_targets,
+                target_reg_tokens=target_reg_tokens,
+                ttt_config=ttt_config,
+                amp_dtype=amp_dtype,
+                remove_final_norm=remove_final_norm,
+                original_norm=original_norm,
+                class_indices=class_indices,
+            )
 
         if ttt_losses:
             all_mean_losses.append(np.mean(ttt_losses))
 
         # Gather results across ranks
         for ci in range(n_classifiers):
-            correct_tensor = torch.tensor([per_classifier_correct[ci]], device=device)
+            if use_lora:
+                # per-sample list of length S_actual
+                correct_tensor = torch.tensor(per_classifier_correct[ci], device=device, dtype=torch.int64)
+            else:
+                correct_tensor = torch.tensor([per_classifier_correct[ci]], device=device)
             if world_size > 1:
                 all_correct = concat_all_gather(correct_tensor)
                 real_samples = min(len(all_correct), dataset_length - running_total_samples)
                 ttt_correct[ci] += int(all_correct[:real_samples].sum())
             else:
-                ttt_correct[ci] += per_classifier_correct[ci]
+                ttt_correct[ci] += int(correct_tensor.sum())
 
         if world_size > 1:
-            real_samples = min(world_size, dataset_length - running_total_samples)
+            real_samples = min(world_size * S_actual, dataset_length - running_total_samples)
         else:
-            real_samples = 1
+            real_samples = S_actual
         running_total_samples += real_samples
         total_seen += real_samples
 
@@ -1056,6 +1248,16 @@ def main(
     imagenet_c_severities = args_ttt["imagenet_c_severities"] = args_ttt.get("imagenet_c_severities", [3, 5])
     imagenet_c_corruptions = args_ttt["imagenet_c_corruptions"] = args_ttt.get("imagenet_c_corruptions", None)
 
+    # LoRA-specific knobs (only used when adapt_params == "lora").
+    args_lora = args_ttt.setdefault("lora", {})
+    lora_rank = args_lora["rank"] = args_lora.get("rank", 16)
+    lora_alpha = args_lora["alpha"] = args_lora.get("alpha", None)
+    lora_targets = args_lora["targets"] = args_lora.get("targets", ["qkv", "proj", "fc1", "fc2"])
+    samples_per_batch = args_ttt["samples_per_batch"] = args_ttt.get("samples_per_batch", 8)
+    if ttt_adapt_params != "lora":
+        samples_per_batch = 1  # Non-LoRA paths always adapt one image at a time.
+        args_ttt["samples_per_batch"] = 1
+
     ttt_config = {
         "num_steps": ttt_num_steps,
         "ttt_batch_size": ttt_batch_size,
@@ -1063,6 +1265,12 @@ def main(
         "momentum": ttt_momentum,
         "weight_decay": ttt_weight_decay,
         "adapt_params": ttt_adapt_params,
+        "samples_per_batch": samples_per_batch,
+        "lora": {
+            "rank": lora_rank,
+            "alpha": lora_alpha,
+            "targets": list(lora_targets),
+        },
     }
 
     # -- OPTIMIZATION (only for AMP dtype and baseline batch size)
@@ -1490,8 +1698,37 @@ def main(
             student_encoder = copy.deepcopy(encoder)
             original_norm = student_encoder.norm
 
-        initial_encoder_state = copy.deepcopy(student_encoder.state_dict())
-        initial_predictor_state = copy.deepcopy(predictor.state_dict())
+        if ttt_adapt_params == "lora":
+            # Inject per-sample LoRA adapters; main weights stay frozen (no state-dict reload per image).
+            n_enc = inject_lora(
+                student_encoder,
+                num_samples=samples_per_batch,
+                rank=lora_rank,
+                alpha=lora_alpha,
+                targets=lora_targets,
+            )
+            n_pred = inject_lora(
+                predictor,
+                num_samples=samples_per_batch,
+                rank=lora_rank,
+                alpha=lora_alpha,
+                targets=lora_targets,
+            )
+            freeze_non_lora(student_encoder)
+            freeze_non_lora(predictor)
+            logger.info(
+                f"Injected LoRA: encoder={n_enc} layers, predictor={n_pred} layers, "
+                f"rank={lora_rank}, alpha={lora_alpha}, samples_per_batch={samples_per_batch}"
+            )
+            n_lora_params = sum(p.numel() for p in collect_lora_params(student_encoder, predictor))
+            logger.info(f"  Trainable LoRA parameters: {n_lora_params:,}")
+            student_encoder.to(device)
+            predictor.to(device)
+            initial_encoder_state = None
+            initial_predictor_state = None
+        else:
+            initial_encoder_state = copy.deepcopy(student_encoder.state_dict())
+            initial_predictor_state = copy.deepcopy(predictor.state_dict())
 
         # Create mask collator for TTT
         ttt_pretrain_config = pretrain_config if pretrain_config is not None else pt_config
@@ -1500,6 +1737,8 @@ def main(
         logger.info(f"TTT config: num_steps={ttt_num_steps}, ttt_batch_size={ttt_batch_size}")
         logger.info(f"  lr={ttt_lr}, momentum={ttt_momentum}, weight_decay={ttt_weight_decay}")
         logger.info(f"  adapt_params={ttt_adapt_params}")
+        if ttt_adapt_params == "lora":
+            logger.info(f"  lora_rank={lora_rank}, samples_per_batch={samples_per_batch}")
         logger.info(f"  target_names={target_names}")
         logger.info(f"  target_standardization={target_standardization}")
         logger.info(f"  target_combine_method={target_combine_method}")
@@ -1528,6 +1767,10 @@ def main(
         "momentum": ttt_momentum,
         "weight_decay": ttt_weight_decay,
         "adapt_params": ttt_adapt_params,
+        "samples_per_batch": samples_per_batch,
+        "lora_rank": lora_rank if ttt_adapt_params == "lora" else None,
+        "lora_alpha": lora_alpha if ttt_adapt_params == "lora" else None,
+        "lora_targets": sorted(lora_targets) if ttt_adapt_params == "lora" else None,
         "eval_datasets": sorted(eval_datasets),
         "imagenet_c_severities": sorted(imagenet_c_severities),
         "imagenet_c_corruptions": sorted(imagenet_c_corruptions) if imagenet_c_corruptions else None,

@@ -1,0 +1,32 @@
+eval_name: ttt
+resume_checkpoint: true
+
+logging:
+  use_wandb: true
+
+data:
+  root_path: ~/datasets/
+  image_folder: imagenet/
+  dataset_name: ImageNet-1k
+  num_classes: 1000
+  resolution: 224
+  num_workers: 4
+
+ttt:
+  num_steps: 20            # SGD steps per (batch of) test image(s)
+  ttt_batch_size: 16       # masked copies per image (inner batch)
+  lr: 0.005                # SGD learning rate — will likely need retuning for LoRA
+  momentum: 0.9
+  weight_decay: 0.2
+  adapt_params: lora       # per-sample LoRA residuals; main weights stay frozen
+  samples_per_batch: 8     # S: adapt this many images simultaneously via batched LoRA
+  lora:
+    rank: 16               # LoRA rank r — tradeoff between expressivity and speed
+    alpha: null            # null => alpha = rank (initial scaling 1.0)
+    targets: [qkv, proj, fc1, fc2]
+  eval_datasets:
+    - imagenet-v2
+
+optimization:
+  batch_size: 256          # outer batch for baseline eval (not TTT)
+  use_bfloat16: bfloat16
