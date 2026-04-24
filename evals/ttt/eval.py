@@ -1624,11 +1624,15 @@ def main(
     predictor = None
     pretrain_config = None
 
-    # Load pretrain checkpoint to get predictor (and later, the TTT teacher).
-    # This also runs for FT checkpoints, since the pretrain checkpoint still
-    # holds the predictor + EMA teacher needed for TTT; only the encoder comes
-    # from the FT checkpoint (already loaded above).
-    if not is_direct_model and third_party_checkpoint is None:
+    # The predictor lives in the pretrain checkpoint (never in a probe or FT
+    # checkpoint — those only store the encoder and classifier head). So load
+    # it from pretrained_path regardless of whether the outer checkpoint is a
+    # probe or a fine-tune. For third-party pretrains (MAE/DINO/timm/etc.)
+    # pretrained_path is not a native I-JEPA pretrain file, so this will hit
+    # the "not found" branch and fail at the RuntimeError below — which is
+    # the correct behaviour, since TTT here requires an I-JEPA-compatible
+    # predictor.
+    if not is_direct_model:
         if os.path.isfile(pretrained_path):
             logger.info(f"Loading pretrain checkpoint for predictor: {pretrained_path}")
             pretrain_ckpt = torch.load(pretrained_path, map_location="cpu")
