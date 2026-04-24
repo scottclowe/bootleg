@@ -65,7 +65,11 @@ from evals.ttt.lora import (
 from evals.ttt.lora import set_active_samples as set_lora_active_samples
 from src.datasets.api import IMAGENET_C_CORRUPTION_TYPES
 from src.datasets.image_dataset import make_image_dataloader
-from src.masks.multiblock import MaskCollator
+from src.masks.colornoise import MaskCollator as ColorNoiseMaskCollator
+from src.masks.cyclic import MaskCollator as CyclicMaskCollator
+from src.masks.inverseblock import MaskCollator as InverseBlockMaskCollator
+from src.masks.multiblock import MaskCollator as MBMaskCollator
+from src.masks.random import MaskCollator as RandomMaskCollator
 from src.masks.utils import apply_masks
 from src.models import vision_transformer as vit
 from src.models.classifiers import make_classifier_head
@@ -208,7 +212,11 @@ def load_predictor(pretrain_ckpt, encoder, device):
 
 def make_ttt_mask_collator(pretrain_config, crop_size, patch_size):
     """
-    Create a MaskCollator using pretrain config's mask parameters.
+    Create a mask collator mirroring the pretrain config's masking strategy.
+
+    Supports every strategy used by ``src/train.py`` (multiblock, random,
+    inverseblock, cyclic, colornoise) so TTT matches the pretraining loss
+    exactly for MAE-style, I-JEPA-style, and Bootleg-style checkpoints.
 
     Parameters
     ----------
@@ -221,30 +229,121 @@ def make_ttt_mask_collator(pretrain_config, crop_size, patch_size):
 
     Returns
     -------
-    mask_collator : MaskCollator
+    mask_collator : object
+        A collator whose ``__call__(batch)`` returns
+        ``(batch, masks_enc_list, masks_pred_list)``.
     """
     mask_cfg = pretrain_config["mask"]
-    return MaskCollator(
-        input_size=(crop_size, crop_size),
-        patch_size=patch_size,
-        pred_mask_scale=mask_cfg.get("pred_mask_scale", (0.2, 0.8)),
-        enc_mask_scale=mask_cfg.get("enc_mask_scale", (0.85, 1.0)),
-        aspect_ratio=mask_cfg.get("aspect_ratio", (0.3, 3.0)),
-        nenc=mask_cfg.get("num_enc_masks", 1),
-        npred=mask_cfg.get("num_pred_masks", 4),
-        min_keep=mask_cfg.get("min_keep", 10),
-        allow_overlap=mask_cfg.get("allow_overlap", False),
-        alternating_orientation=mask_cfg.get("alternating_orientation", False),
-        log_uniform_aspect_ratio=mask_cfg.get("log_uniform_aspect_ratio", False),
-        truncation_method=mask_cfg.get("truncation_method", "last"),
-        fix_size_bug=mask_cfg.get("fix_size_bug", True),
-        fix_place_bug=mask_cfg.get("fix_place_bug", True),
-        decorrelate_rng=mask_cfg.get("decorrelate_rng", False),
-        conditional_hw=mask_cfg.get("conditional_hw", False),
-        world_size=1,
-        rank=0,
-        seed=0,
-    )
+    strategy = mask_cfg.get("strategy", "multiblock")
+    input_size = (crop_size, crop_size)
+
+    if strategy == "multiblock":
+        return MBMaskCollator(
+            input_size=input_size,
+            patch_size=patch_size,
+            pred_mask_scale=mask_cfg.get("pred_mask_scale", (0.2, 0.8)),
+            enc_mask_scale=mask_cfg.get("enc_mask_scale", (0.85, 1.0)),
+            aspect_ratio=mask_cfg.get("aspect_ratio", (0.3, 3.0)),
+            nenc=mask_cfg.get("num_enc_masks", 1),
+            npred=mask_cfg.get("num_pred_masks", 4),
+            min_keep=mask_cfg.get("min_keep", 10),
+            allow_overlap=mask_cfg.get("allow_overlap", False),
+            alternating_orientation=mask_cfg.get("alternating_orientation", False),
+            log_uniform_aspect_ratio=mask_cfg.get("log_uniform_aspect_ratio", False),
+            truncation_method=mask_cfg.get("truncation_method", "last"),
+            fix_size_bug=mask_cfg.get("fix_size_bug", True),
+            fix_place_bug=mask_cfg.get("fix_place_bug", True),
+            decorrelate_rng=mask_cfg.get("decorrelate_rng", False),
+            conditional_hw=mask_cfg.get("conditional_hw", False),
+            world_size=1,
+            rank=0,
+            seed=0,
+        )
+    if strategy == "random":
+        return RandomMaskCollator(
+            input_size=input_size,
+            patch_size=patch_size,
+            ratio=mask_cfg["mask_out_ratio"],
+            world_size=1,
+            rank=0,
+            seed=0,
+        )
+    if strategy == "inverseblock":
+        return InverseBlockMaskCollator(
+            input_size=input_size,
+            patch_size=patch_size,
+            block_size=mask_cfg.get("block_size", 3),
+            mask_ratio=mask_cfg.get("mask_ratio", 0.8),
+            mask_prob_adjust=mask_cfg.get("mask_prob_adjust", 0.07),
+            num_masks=mask_cfg.get("num_masks", 1),
+            world_size=1,
+            rank=0,
+            seed=0,
+        )
+    if strategy == "cyclic":
+        return CyclicMaskCollator(
+            input_size=input_size,
+            patch_size=patch_size,
+            mask_ratio=mask_cfg.get("mask_ratio", (0.7, 0.8)),
+            aspect_ratio=mask_cfg.get("aspect_ratio", (0.5, 2.0)),
+            log_uniform_aspect_ratio=mask_cfg.get("log_uniform_aspect_ratio", True),
+            use_inverse_block=mask_cfg.get("use_inverse_block", True),
+            roll=mask_cfg.get("roll", True),
+            world_size=1,
+            rank=0,
+            seed=0,
+        )
+    if strategy == "colornoise":
+        return ColorNoiseMaskCollator(
+            color=mask_cfg.get("noise_color", "green"),
+            ratio=mask_cfg["mask_out_ratio"],
+            input_size=input_size,
+            patch_size=patch_size,
+            noise_data_path=mask_cfg.get("noise_data_path", None),
+            world_size=1,
+            rank=0,
+            seed=0,
+        )
+    raise ValueError(f"Unknown mask strategy: {strategy!r}")
+
+
+def resolve_ttt_loss_fn(pretrain_config):
+    """
+    Resolve the loss function to use for TTT from the pretrain config.
+
+    Mirrors ``src/train.py``'s ``compute_per_target_losses`` dispatch so
+    TTT-MAE (mse/l1), TTT-JEPA (smooth_l1), Bootleg (mse/smooth_l1), and any
+    other pretraining loss all keep the same loss at adaptation time.
+
+    Parameters
+    ----------
+    pretrain_config : dict
+        Full pretrain config dict (with ``optimization.loss`` key).
+
+    Returns
+    -------
+    loss_fn : callable
+        ``loss_fn(pred, target)`` returning a scalar tensor.
+    loss_name : str
+        Canonical name (for logging).
+    """
+    opt_cfg = pretrain_config.get("optimization", {}) if pretrain_config else {}
+    loss_name = opt_cfg.get("loss", "smooth_l1_loss")
+    canonical = loss_name.replace("_no_forward", "")
+
+    def l1_plus_l2_loss(x, y):
+        return 0.5 * (F.l1_loss(x, y) + F.mse_loss(x, y))
+
+    if canonical == "mse_loss":
+        return F.mse_loss, "mse_loss"
+    if canonical == "l1_loss":
+        return F.l1_loss, "l1_loss"
+    if canonical == "l1+l2":
+        return l1_plus_l2_loss, "l1+l2"
+    if hasattr(F, canonical):
+        return getattr(F, canonical), canonical
+    logger.warning(f"Unknown pretrain loss {loss_name!r}; falling back to mse_loss for TTT.")
+    return F.mse_loss, "mse_loss"
 
 
 def generate_ttt_masks(mask_collator, batch_size, device):
@@ -424,6 +523,7 @@ def ttt_adapt_one_image(
     amp_dtype,
     remove_final_norm,
     original_norm,
+    loss_fn=F.mse_loss,
     class_indices=None,
 ):
     """
@@ -551,8 +651,8 @@ def ttt_adapt_one_image(
                     num_global_targets,
                 )
 
-            # MSE loss
-            loss = F.mse_loss(pred, targets)
+            # Pretrain-configured reconstruction loss (MSE / L1 / smooth_l1 / etc.)
+            loss = loss_fn(pred, targets)
 
         ttt_losses.append(loss.item())
 
@@ -610,6 +710,7 @@ def ttt_adapt_batch(
     amp_dtype,
     remove_final_norm,
     original_norm,
+    loss_fn=F.mse_loss,
     class_indices=None,
 ):
     """Adapt ``S`` images simultaneously via per-sample LoRA adapters.
@@ -702,7 +803,7 @@ def ttt_adapt_batch(
             # sample i would see in standalone single-sample TTT (where loss is
             # mean over its own B*N*D elements). Without this scaling the
             # effective per-sample LR is 1/S of the paper's default.
-            loss = F.mse_loss(pred, targets) * S
+            loss = loss_fn(pred, targets) * S
 
         ttt_losses.append(loss.item() / S)
 
@@ -877,6 +978,7 @@ def evaluate_ttt_dataset(
     amp_dtype,
     remove_final_norm,
     original_norm,
+    loss_fn=F.mse_loss,
     normalization=None,
     class_indices=None,
     partial_state=None,
@@ -1024,6 +1126,7 @@ def evaluate_ttt_dataset(
                 amp_dtype=amp_dtype,
                 remove_final_norm=remove_final_norm,
                 original_norm=original_norm,
+                loss_fn=loss_fn,
                 class_indices=class_indices,
             )
             # per_classifier_correct[ci] is a list of length S_actual in LoRA mode.
@@ -1057,6 +1160,7 @@ def evaluate_ttt_dataset(
                 amp_dtype=amp_dtype,
                 remove_final_norm=remove_final_norm,
                 original_norm=original_norm,
+                loss_fn=loss_fn,
                 class_indices=class_indices,
             )
 
@@ -1799,9 +1903,10 @@ def main(
             initial_encoder_state = copy.deepcopy(student_encoder.state_dict())
             initial_predictor_state = copy.deepcopy(predictor.state_dict())
 
-        # Create mask collator for TTT
+        # Create mask collator for TTT and resolve the pretrain-configured loss
         ttt_pretrain_config = pretrain_config if pretrain_config is not None else pt_config
         mask_collator_ttt = make_ttt_mask_collator(ttt_pretrain_config, resolution, patch_size)
+        ttt_loss_fn, ttt_loss_name = resolve_ttt_loss_fn(ttt_pretrain_config)
 
         logger.info(f"TTT config: num_steps={ttt_num_steps}, ttt_batch_size={ttt_batch_size}")
         logger.info(f"  lr={ttt_lr}, momentum={ttt_momentum}, weight_decay={ttt_weight_decay}")
@@ -1811,6 +1916,8 @@ def main(
         logger.info(f"  target_names={target_names}")
         logger.info(f"  target_standardization={target_standardization}")
         logger.info(f"  target_combine_method={target_combine_method}")
+        logger.info(f"  mask_strategy={ttt_pretrain_config['mask'].get('strategy', 'multiblock')}")
+        logger.info(f"  loss={ttt_loss_name}")
     else:
         student_encoder = None
 
@@ -2075,6 +2182,7 @@ def main(
                 amp_dtype=amp_dtype,
                 remove_final_norm=remove_final_norm,
                 original_norm=original_norm,
+                loss_fn=ttt_loss_fn,
                 normalization=normalization,
                 class_indices=ds_class_indices,
                 partial_state=cached_ttt_state,
