@@ -923,11 +923,16 @@ def ttt_adapt_one_image_mae(
     mae_config,
     amp_dtype,
     class_indices=None,
+    original_norm=None,
 ):
     """TTT-MAE: adapt encoder (+ decoder) on a single image via pixel reconstruction.
 
     Mirrors :func:`ttt_adapt_one_image` but uses MAE-style random 75% masking and
     the pretrained MAE pixel decoder instead of hidden self-distillation.
+
+    If ``original_norm`` is provided, ``student_encoder.norm`` is temporarily
+    swapped to it for the classification pass (so the probe/FT classifier sees
+    the feature space it was trained on) and restored for the next TTT step.
     """
     device = img.device
     num_steps = ttt_config.get("num_steps", 20)
@@ -980,9 +985,16 @@ def ttt_adapt_one_image_mae(
         optimizer.step()
 
     student_encoder.eval()
-    per_classifier_correct = _mae_classify(
-        student_encoder, img, classifiers, class_indices, label, use_amp, amp_dtype_use
-    )
+    ttt_norm = student_encoder.norm
+    if original_norm is not None:
+        student_encoder.norm = original_norm
+    try:
+        per_classifier_correct = _mae_classify(
+            student_encoder, img, classifiers, class_indices, label, use_amp, amp_dtype_use
+        )
+    finally:
+        if original_norm is not None:
+            student_encoder.norm = ttt_norm
     return per_classifier_correct, ttt_losses
 
 
@@ -996,11 +1008,14 @@ def ttt_adapt_batch_mae(
     mae_config,
     amp_dtype,
     class_indices=None,
+    original_norm=None,
 ):
     """TTT-MAE with per-sample LoRA adapters over ``S`` images in parallel.
 
     Analogue of :func:`ttt_adapt_batch` for the MAE path. The encoder and decoder
     must already have :class:`~evals.ttt.lora.BatchedLoRALinear` modules injected.
+
+    ``original_norm`` has the same meaning as in :func:`ttt_adapt_one_image_mae`.
     """
     device = imgs.device
     num_steps = ttt_config.get("num_steps", 20)
@@ -1063,9 +1078,16 @@ def ttt_adapt_batch_mae(
         optimizer.step()
 
     student_encoder.eval()
-    per_classifier_correct = _mae_classify(
-        student_encoder, imgs, classifiers, class_indices, labels, use_amp, amp_dtype_use
-    )
+    ttt_norm = student_encoder.norm
+    if original_norm is not None:
+        student_encoder.norm = original_norm
+    try:
+        per_classifier_correct = _mae_classify(
+            student_encoder, imgs, classifiers, class_indices, labels, use_amp, amp_dtype_use
+        )
+    finally:
+        if original_norm is not None:
+            student_encoder.norm = ttt_norm
     return per_classifier_correct, ttt_losses
 
 
@@ -1350,6 +1372,7 @@ def evaluate_ttt_dataset(
                     mae_config=mae_ctx,
                     amp_dtype=amp_dtype,
                     class_indices=class_indices,
+                    original_norm=original_norm,
                 )
             else:
                 per_classifier_correct, ttt_losses = ttt_adapt_batch(
@@ -1397,6 +1420,7 @@ def evaluate_ttt_dataset(
                     mae_config=mae_ctx,
                     amp_dtype=amp_dtype,
                     class_indices=class_indices,
+                    original_norm=original_norm,
                 )
             else:
                 per_classifier_correct, ttt_losses = ttt_adapt_one_image(
@@ -1880,15 +1904,17 @@ def main(
     pretrain_config = None
     mae_ctx = None  # If set, TTT runs TTT-MAE (pixel decoder + random mask) instead of hidden self-distillation.
 
-    # TTT-MAE on an MAE fine-tuned checkpoint: the FT checkpoint has only the
-    # encoder, and Meta's standard pretrain URL ships without the decoder.
-    # Download the ``_full`` variant's decoder instead. All three encoder sizes
-    # we care about (ViT-S is ours, ViT-B and ViT-L come from Meta) are
-    # handled here by mapping on ``encoder_model_name``.
-    if is_finetuned and third_party_checkpoint is not None and third_party_checkpoint.lower() == "mae":
-        ft_pretrain = ckpt_config.get("pretrain", {})
-        encoder_model_name = model_name or ft_pretrain.get("model_name") or ""
-        logger.info(f"MAE FT detected — loading MAE pixel decoder for encoder '{encoder_model_name}'")
+    # TTT-MAE on an MAE checkpoint (fine-tuned OR frozen probe): Meta's standard
+    # pretrain URL ships without the decoder, so download the ``_full`` variant's
+    # decoder instead. The ViT-B/L/H encoder sizes we care about are all resolved
+    # by :func:`load_pretrained_decoder` via name normalization.
+    if third_party_checkpoint is not None and third_party_checkpoint.lower() == "mae":
+        ft_pretrain = ckpt_config.get("pretrain", {}) if ckpt_config else {}
+        # For FT checkpoints the pretrain.model_name is reliable; for probes the
+        # encoder name lives in pretrain.checkpoint (e.g. "mae_pretrain_vit_base").
+        encoder_model_name = model_name or ft_pretrain.get("model_name") or ckp_fname or ""
+        mode_tag = "FT" if is_finetuned else "probe"
+        logger.info(f"MAE {mode_tag} detected — loading MAE pixel decoder for encoder '{encoder_model_name}'")
         mae_decoder, mae_dec_cfg = load_mae_decoder(encoder_name=encoder_model_name, img_size=resolution, device=device)
         predictor = mae_decoder
         has_predictor = True
@@ -1897,6 +1923,7 @@ def main(
             "norm_pix_loss": args_eval.get("ttt", {}).get("mae", {}).get("norm_pix_loss", True),
             "patch_size": mae_dec_cfg["patch_size"],
             "num_patches": mae_dec_cfg["num_patches"],
+            "pretrain_norm": mae_dec_cfg.get("pretrain_norm"),
         }
         args_eval.setdefault("ttt", {}).setdefault("mae", {})
         args_eval["ttt"]["mae"]["mask_ratio"] = mae_ctx["mask_ratio"]
@@ -2050,13 +2077,25 @@ def main(
 
     if has_predictor and mae_ctx is not None:
         # TTT-MAE: no teacher encoder, no masking collator, no hidden-target
-        # loss. The FT encoder becomes the student; the MAE pixel decoder
+        # loss. The FT/probe encoder becomes the student; the MAE pixel decoder
         # (loaded earlier as ``predictor``) is the reconstruction head.
-        logger.info("TTT-MAE init: student <- FT encoder, decoder <- MAE _full pretrain")
+        logger.info("TTT-MAE init: student <- encoder, decoder <- MAE _full pretrain")
         student_encoder = copy.deepcopy(encoder)
         student_encoder.to(device)
-        # Baseline classification still goes through the FT encoder's own norm.
+        # Classification-time norm: whatever the probe/FT classifier was trained
+        # against (may be Identity if remove_final_norm=True, or fc_norm for
+        # MAE FT's global_pool='avg' recipe).
         original_norm = getattr(student_encoder, "norm", nn.Identity())
+        # The MAE decoder expects features normed by the pretrain encoder's final
+        # LayerNorm. If the student's norm is Identity (remove_final_norm or the
+        # avg-pool FT recipe that swaps norm for fc_norm), install the pretrain
+        # norm so mae_encoder_masked_forward produces decoder-compatible features.
+        # ttt_adapt_*_mae swaps back to ``original_norm`` at classification time.
+        mae_pretrain_norm = mae_ctx.get("pretrain_norm")
+        if isinstance(original_norm, nn.Identity) and mae_pretrain_norm is not None:
+            logger.info("TTT-MAE: student.norm=Identity — installing pretrain LayerNorm for TTT loss path")
+            student_encoder.norm = copy.deepcopy(mae_pretrain_norm).to(device)
+        mae_ctx["pretrain_norm"] = None  # drop the reference; we have it on the student now
     elif has_predictor:
         if is_finetuned:
             # TTT on a fine-tuned checkpoint: adapt the FT encoder. The

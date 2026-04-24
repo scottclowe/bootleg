@@ -276,12 +276,25 @@ def load_pretrained_decoder(
     else:
         decoder.load_state_dict(decoder_sd, strict=True)
 
+    # The pretrain encoder's final LayerNorm lives in the same checkpoint; the decoder
+    # was trained against its output. Return it so callers can restore it on probes/FTs
+    # whose own norm was removed or retrained (remove_final_norm, global_pool='avg').
+    pretrain_norm = None
+    if "norm.weight" in state_dict and "norm.bias" in state_dict:
+        pretrain_norm = torch.nn.LayerNorm(encoder_embed_dim, eps=1e-6)
+        pretrain_norm.weight.data.copy_(state_dict["norm.weight"])
+        pretrain_norm.bias.data.copy_(state_dict["norm.bias"])
+
     config = {
         "model_name": full_key,
         "encoder_embed_dim": encoder_embed_dim,
         "patch_size": patch_size,
         "num_patches": num_patches,
+        "pretrain_norm": pretrain_norm,
     }
     if device is not None:
         decoder = decoder.to(device)
+        if pretrain_norm is not None:
+            pretrain_norm.to(device)
+            config["pretrain_norm"] = pretrain_norm
     return decoder, config
