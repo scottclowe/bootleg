@@ -6,11 +6,16 @@ import torch
 
 from ..utils import resample_abs_pos_embed
 from . import models_vit
+from .models_mae import MAEDecoder
 
 model_name_to_url = {
     "mae_pretrain_vit_base": "https://dl.fbaipublicfiles.com/mae/pretrain/mae_pretrain_vit_base.pth",
     "mae_pretrain_vit_large": "https://dl.fbaipublicfiles.com/mae/pretrain/mae_pretrain_vit_large.pth",
     "mae_pretrain_vit_huge": "https://dl.fbaipublicfiles.com/mae/pretrain/mae_pretrain_vit_huge.pth",
+    # _full variants additionally ship the decoder + mask_token (needed for TTT-MAE).
+    "mae_pretrain_vit_base_full": "https://dl.fbaipublicfiles.com/mae/pretrain/mae_pretrain_vit_base_full.pth",
+    "mae_pretrain_vit_large_full": "https://dl.fbaipublicfiles.com/mae/pretrain/mae_pretrain_vit_large_full.pth",
+    "mae_pretrain_vit_huge_full": "https://dl.fbaipublicfiles.com/mae/pretrain/mae_pretrain_vit_huge_full.pth",
     "mae_finetuned_vit_base": "https://dl.fbaipublicfiles.com/mae/finetune/mae_finetuned_vit_base.pth",
     "mae_finetuned_vit_large": "https://dl.fbaipublicfiles.com/mae/finetune/mae_finetuned_vit_large.pth",
     "mae_finetuned_vit_huge": "https://dl.fbaipublicfiles.com/mae/finetune/mae_finetuned_vit_huge.pth",
@@ -162,3 +167,121 @@ def load_pretrained_model(
     if device is not None:
         model = model.to(device)
     return model, config
+
+
+# Mapping from encoder size to (encoder_embed_dim, patch_size) for the _full variants.
+# Both values come from Meta MAE's standard recipe.
+_MAE_ENCODER_SPECS = {
+    "vit_base": {"encoder_embed_dim": 768, "patch_size": 16},
+    "vit_large": {"encoder_embed_dim": 1024, "patch_size": 16},
+    "vit_huge": {"encoder_embed_dim": 1280, "patch_size": 14},
+}
+
+
+def load_pretrained_decoder(
+    encoder_name: str,
+    img_size: int = 224,
+    pretrained_dir: str = DEFAULT_CACHE,
+    download: bool = True,
+    device=None,
+):
+    """Load Meta MAE's pretrained pixel decoder for a given encoder size.
+
+    Parameters
+    ----------
+    encoder_name : str
+        One of ``"vit_base"``, ``"vit_large"``, ``"vit_huge"`` (optionally prefixed with
+        ``"mae_pretrain_"`` or similar — only the size tag is used).
+    img_size : int
+        Input resolution (affects ``num_patches`` = ``(img_size/patch_size)**2``).
+    pretrained_dir, download, device :
+        Same meaning as :func:`load_pretrained_model`.
+
+    Returns
+    -------
+    (MAEDecoder, dict)
+        The decoder with weights loaded from the ``_full`` pretrain checkpoint, and a
+        small config dict.
+    """
+    # Normalize encoder_name to vit_base / vit_large / vit_huge.
+    name = encoder_name
+    for prefix in ("mae_pretrain_", "mae_finetuned_"):
+        if name.startswith(prefix):
+            name = name[len(prefix) :]
+            break
+    name = name.replace("_patch16", "").replace("_patch14", "")
+    if name.endswith("_full"):
+        name = name[: -len("_full")]
+    if name not in _MAE_ENCODER_SPECS:
+        raise ValueError(
+            f"Unrecognized MAE encoder '{encoder_name}' (normalized to '{name}'). "
+            f"Supported: {sorted(_MAE_ENCODER_SPECS)}."
+        )
+
+    full_key = f"mae_pretrain_{name}_full"
+    if full_key not in model_name_to_url:
+        raise ValueError(f"No _full checkpoint URL registered for {full_key}")
+
+    spec = _MAE_ENCODER_SPECS[name]
+    patch_size = spec["patch_size"]
+    encoder_embed_dim = spec["encoder_embed_dim"]
+    if img_size % patch_size != 0:
+        raise ValueError(f"img_size={img_size} not divisible by patch_size={patch_size}")
+    num_patches = (img_size // patch_size) ** 2
+
+    is_distributed = torch.distributed.is_initialized()
+    rank = torch.distributed.get_rank() if is_distributed else 0
+    weight_path = os.path.join(pretrained_dir, model_name_to_weights[full_key])
+
+    if not os.path.isfile(weight_path) and download:
+        if rank == 0:
+            print(f"Downloading MAE decoder weights from\n\t{model_name_to_url[full_key]}\n\tto {weight_path}")
+            os.makedirs(pretrained_dir, exist_ok=True)
+            urllib.request.urlretrieve(model_name_to_url[full_key], weight_path)
+        if is_distributed:
+            torch.distributed.barrier()
+
+    if not os.path.isfile(weight_path):
+        raise FileNotFoundError(f"MAE _full weight file not found: {weight_path}")
+
+    print(f"=> loading MAE decoder from '{weight_path}'")
+    checkpoint = torch.load(weight_path, weights_only=False, map_location="cpu")
+    state_dict = checkpoint["model"]
+    decoder_sd = {k: v for k, v in state_dict.items() if k.startswith("decoder_") or k == "mask_token"}
+    if not decoder_sd:
+        raise RuntimeError(
+            f"Checkpoint at {weight_path} has no decoder/mask_token keys — this is not a _full checkpoint."
+        )
+
+    # If img_size differs from pretraining (224), the stored decoder_pos_embed has the
+    # wrong length. We rebuild sincos inside MAEDecoder.__init__, then overwrite only if
+    # the shapes match.
+    decoder = MAEDecoder(
+        encoder_embed_dim=encoder_embed_dim,
+        patch_size=patch_size,
+        num_patches=num_patches,
+    )
+    if decoder_sd["decoder_pos_embed"].shape != decoder.decoder_pos_embed.shape:
+        print(
+            f"  decoder_pos_embed shape mismatch "
+            f"{tuple(decoder_sd['decoder_pos_embed'].shape)} vs "
+            f"{tuple(decoder.decoder_pos_embed.shape)} — keeping rebuilt sincos"
+        )
+        decoder_sd.pop("decoder_pos_embed")
+        missing, unexpected = decoder.load_state_dict(decoder_sd, strict=False)
+        unexpected = list(unexpected)
+        missing = [k for k in missing if k != "decoder_pos_embed"]
+        if missing or unexpected:
+            raise RuntimeError(f"Unexpected decoder load mismatch: missing={missing}, unexpected={unexpected}")
+    else:
+        decoder.load_state_dict(decoder_sd, strict=True)
+
+    config = {
+        "model_name": full_key,
+        "encoder_embed_dim": encoder_embed_dim,
+        "patch_size": patch_size,
+        "num_patches": num_patches,
+    }
+    if device is not None:
+        decoder = decoder.to(device)
+    return decoder, config
