@@ -1761,11 +1761,6 @@ def main(
             # loss), while the student starts from the FT encoder (the outer
             # ``encoder``). This mirrors TTT-MAE, which adapts the fine-tuned
             # model against a frozen pretrain-derived self-supervised target.
-            if remove_final_norm:
-                raise NotImplementedError(
-                    "TTT on a fine-tuned checkpoint with remove_final_norm=True is "
-                    "not supported. Re-run FT with the default (real) final norm."
-                )
             logger.info(f"TTT init (FT): teacher <- pretrain['{checkpoint_key}'], " "student <- FT encoder")
             teacher_encoder, _ = init_model(
                 crop_size=resolution,
@@ -1791,6 +1786,21 @@ def main(
             # state rather than the pretrain state.
             student_encoder = copy.deepcopy(encoder)
             student_encoder.to(device)
+
+            if remove_final_norm:
+                # The FT encoder has ``norm=Identity`` (MAE FT recipe). The
+                # predictor and teacher features live in real-LayerNorm
+                # space, so we attach a real LayerNorm to the student for
+                # the TTT loss, initialized from the pretrain teacher
+                # (whose norm is the one the predictor was trained against).
+                # During classification the adapt loop swaps
+                # ``student.norm -> Identity`` so the FT classifier sees
+                # the feature space it was trained on; after classification
+                # it restores ``original_norm`` (the real LayerNorm) so the
+                # next image's TTT step again produces normed features.
+                logger.info("FT has remove_final_norm=True; attaching pretrain LayerNorm for TTT loss.")
+                student_encoder.norm = copy.deepcopy(teacher_encoder.norm)
+                student_encoder.norm.to(device)
             original_norm = student_encoder.norm
         else:
             # TTT protocol mirrors TTT-MAE, which adapts the network that
