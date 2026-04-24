@@ -1974,7 +1974,12 @@ def main(
     saved_state = None
     if resume_checkpoint and os.path.exists(progress_checkpoint_path):
         logger.info(f"Loading progress checkpoint from {progress_checkpoint_path}")
-        saved_state = torch.load(progress_checkpoint_path, map_location="cpu")
+        # weights_only=False: the progress checkpoint contains numpy scalars
+        # (e.g. ``all_mean_losses`` from ``np.mean``) which PyTorch 2.6's
+        # default weights-only unpickler rejects. We produced the file
+        # ourselves via safe_torch_save, so arbitrary-code risk is not a
+        # concern here.
+        saved_state = torch.load(progress_checkpoint_path, map_location="cpu", weights_only=False)
         logger.info(f"  Completed datasets: {saved_state.get('completed_datasets', [])}")
         logger.info(f"  Completed corruptions: {len(saved_state.get('completed_corruptions', []))}")
         _pp = saved_state.get("partial_progress", {})
