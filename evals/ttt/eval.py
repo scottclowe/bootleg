@@ -48,6 +48,12 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from evals._common.helper import init_model
+from evals._common.mae.api import load_pretrained_decoder as load_mae_decoder
+from evals._common.mae.models_mae import (
+    encoder_masked_forward as mae_encoder_masked_forward,
+)
+from evals._common.mae.models_mae import patchify as mae_patchify
+from evals._common.mae.models_mae import random_masking as mae_random_masking
 from evals._common.third_party import load_pretrained_model as load_third_party_model
 from evals.robustness_eval.eval import (
     IMAGENET_A_CLASS_INDICES,
@@ -842,6 +848,228 @@ def ttt_adapt_batch(
 
 
 # =========================================================================== #
+# MAE-mode TTT (TTT-MAE: pixel reconstruction loss, single decoder)
+# =========================================================================== #
+
+
+def _mae_adapt_parameters(encoder, decoder, adapt_params):
+    """Collect parameters to optimize for MAE-mode TTT.
+
+    TTT-MAE adapts the encoder (and by default the decoder) via SGD on pixel
+    reconstruction loss. We use the same ``adapt_params`` switch as the
+    I-JEPA path: ``all`` adapts everything, ``layernorm`` restricts encoder
+    grads to LayerNorm params but leaves the decoder fully trainable.
+    """
+    if adapt_params == "all":
+        return list(encoder.parameters()) + list(decoder.parameters())
+    if adapt_params == "layernorm":
+        params = []
+        for name, p in encoder.named_parameters():
+            if "norm" in name and ("weight" in name or "bias" in name):
+                params.append(p)
+            else:
+                p.requires_grad_(False)
+        params += list(decoder.parameters())
+        return params
+    raise ValueError(f"Unknown adapt_params for MAE-mode TTT: {adapt_params}")
+
+
+def _mae_pixel_loss(pred, target, mask, norm_pix_loss):
+    """MAE's reconstruction loss: per-patch MSE averaged over masked patches only.
+
+    Parameters
+    ----------
+    pred, target : (N, L, patch_size**2 * C)
+    mask : (N, L), 1 for masked, 0 for kept.
+    norm_pix_loss : bool
+        Normalize each target patch to zero mean / unit variance before the MSE.
+        MAE's recommended setting for better FT accuracy.
+    """
+    if norm_pix_loss:
+        mean = target.mean(dim=-1, keepdim=True)
+        var = target.var(dim=-1, keepdim=True)
+        target = (target - mean) / (var + 1.0e-6) ** 0.5
+    per_patch = (pred - target).pow(2).mean(dim=-1)  # (N, L)
+    return (per_patch * mask).sum() / mask.sum().clamp(min=1.0)
+
+
+def _mae_classify(encoder, img, classifiers, class_indices, labels, use_amp, amp_dtype):
+    """Standard (unmasked) classification pass for one or more images."""
+    with torch.no_grad():
+        with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
+            features = encoder(img)
+            outputs = [c(features) for c in classifiers]
+    per_classifier_correct = []
+    per_sample = img.shape[0] > 1
+    for out in outputs:
+        if class_indices is not None:
+            out = out[:, class_indices]
+        pred_label = out.max(dim=1).indices
+        if per_sample:
+            correct_vec = pred_label.eq(labels).to(torch.int64).tolist()
+            per_classifier_correct.append(correct_vec)
+        else:
+            per_classifier_correct.append(int(pred_label.eq(labels).sum()))
+    return per_classifier_correct
+
+
+def ttt_adapt_one_image_mae(
+    img,
+    label,
+    student_encoder,
+    decoder,
+    classifiers,
+    ttt_config,
+    mae_config,
+    amp_dtype,
+    class_indices=None,
+):
+    """TTT-MAE: adapt encoder (+ decoder) on a single image via pixel reconstruction.
+
+    Mirrors :func:`ttt_adapt_one_image` but uses MAE-style random 75% masking and
+    the pretrained MAE pixel decoder instead of hidden self-distillation.
+    """
+    device = img.device
+    num_steps = ttt_config.get("num_steps", 20)
+    ttt_batch_size = ttt_config.get("ttt_batch_size", 16)
+    lr = ttt_config.get("lr", 0.005)
+    momentum = ttt_config.get("momentum", 0.9)
+    weight_decay = ttt_config.get("weight_decay", 0.2)
+    adapt_params = ttt_config.get("adapt_params", "all")
+
+    mask_ratio = mae_config["mask_ratio"]
+    norm_pix_loss = mae_config["norm_pix_loss"]
+    patch_size = mae_config["patch_size"]
+    num_patches = mae_config["num_patches"]
+
+    if amp_dtype is None:
+        amp_dtype_use = torch.float32
+        use_amp = False
+    else:
+        amp_dtype_use = amp_dtype
+        use_amp = True
+
+    student_encoder.train()
+    decoder.train()
+
+    params = _mae_adapt_parameters(student_encoder, decoder, adapt_params)
+    optimizer = torch.optim.SGD(
+        [p for p in params if p.requires_grad], lr=lr, momentum=momentum, weight_decay=weight_decay
+    )
+
+    # Patchify target image once (no grad).
+    with torch.no_grad():
+        target_all = mae_patchify(img, patch_size)  # (1, L, p*p*C)
+    target_all = target_all.expand(ttt_batch_size, -1, -1)
+
+    imgs_batch = img.expand(ttt_batch_size, -1, -1, -1)
+
+    ttt_losses = []
+    for _step in range(num_steps):
+        ids_keep, ids_restore, mask = mae_random_masking(ttt_batch_size, num_patches, mask_ratio, device)
+
+        with torch.amp.autocast("cuda", dtype=amp_dtype_use, enabled=use_amp):
+            x = mae_encoder_masked_forward(student_encoder, imgs_batch, ids_keep)
+            pred = decoder(x, ids_restore)
+            loss = _mae_pixel_loss(pred, target_all, mask, norm_pix_loss)
+
+        ttt_losses.append(loss.item())
+
+        optimizer.zero_grad()
+        loss.backward()
+        optimizer.step()
+
+    student_encoder.eval()
+    per_classifier_correct = _mae_classify(
+        student_encoder, img, classifiers, class_indices, label, use_amp, amp_dtype_use
+    )
+    return per_classifier_correct, ttt_losses
+
+
+def ttt_adapt_batch_mae(
+    imgs,
+    labels,
+    student_encoder,
+    decoder,
+    classifiers,
+    ttt_config,
+    mae_config,
+    amp_dtype,
+    class_indices=None,
+):
+    """TTT-MAE with per-sample LoRA adapters over ``S`` images in parallel.
+
+    Analogue of :func:`ttt_adapt_batch` for the MAE path. The encoder and decoder
+    must already have :class:`~evals.ttt.lora.BatchedLoRALinear` modules injected.
+    """
+    device = imgs.device
+    num_steps = ttt_config.get("num_steps", 20)
+    ttt_batch_size = ttt_config.get("ttt_batch_size", 16)
+    lr = ttt_config.get("lr", 0.005)
+    momentum = ttt_config.get("momentum", 0.9)
+    weight_decay = ttt_config.get("weight_decay", 0.2)
+
+    mask_ratio = mae_config["mask_ratio"]
+    norm_pix_loss = mae_config["norm_pix_loss"]
+    patch_size = mae_config["patch_size"]
+    num_patches = mae_config["num_patches"]
+
+    S = imgs.shape[0]
+    B = ttt_batch_size
+
+    if amp_dtype is None:
+        amp_dtype_use = torch.float32
+        use_amp = False
+    else:
+        amp_dtype_use = amp_dtype
+        use_amp = True
+
+    reset_all_lora(student_encoder)
+    reset_all_lora(decoder)
+    set_lora_active_samples(student_encoder, S)
+    set_lora_active_samples(decoder, S)
+
+    student_encoder.train()
+    decoder.train()
+
+    lora_params = collect_lora_params(student_encoder, decoder)
+    if not lora_params:
+        raise RuntimeError("adapt_params='lora' but no BatchedLoRALinear modules found in student/decoder")
+    optimizer = torch.optim.SGD(lora_params, lr=lr, momentum=momentum, weight_decay=weight_decay)
+
+    # Patchify target images once.
+    with torch.no_grad():
+        target_all = mae_patchify(imgs, patch_size)  # (S, L, p*p*C)
+    # Sample-major layout (S*B, ...): [s0_b0, s0_b1, ..., s1_b0, ...].
+    target_sb = target_all.repeat_interleave(B, dim=0)
+    imgs_sb = imgs.repeat_interleave(B, dim=0)
+
+    ttt_losses = []
+    for _step in range(num_steps):
+        ids_keep, ids_restore, mask = mae_random_masking(S * B, num_patches, mask_ratio, device)
+
+        with torch.amp.autocast("cuda", dtype=amp_dtype_use, enabled=use_amp):
+            x = mae_encoder_masked_forward(student_encoder, imgs_sb, ids_keep)
+            pred = decoder(x, ids_restore)
+            # Scale by S so the per-sample LoRA gradient magnitude matches what a
+            # standalone single-sample run would see. Without this scaling the
+            # effective per-sample LR is 1/S (see ttt_adapt_batch for details).
+            loss = _mae_pixel_loss(pred, target_sb, mask, norm_pix_loss) * S
+
+        ttt_losses.append(loss.item() / S)
+
+        optimizer.zero_grad()
+        loss.backward()
+        optimizer.step()
+
+    student_encoder.eval()
+    per_classifier_correct = _mae_classify(
+        student_encoder, imgs, classifiers, class_indices, labels, use_amp, amp_dtype_use
+    )
+    return per_classifier_correct, ttt_losses
+
+
+# =========================================================================== #
 # Baseline Evaluation
 # =========================================================================== #
 
@@ -984,6 +1212,7 @@ def evaluate_ttt_dataset(
     partial_state=None,
     progress_callback=None,
     progress_interval=50,
+    mae_ctx=None,
 ):
     """
     Run TTT adaptation over an entire dataset.
@@ -1110,28 +1339,41 @@ def evaluate_ttt_dataset(
             # LoRA path: adapt S samples simultaneously. The encoder+predictor main
             # weights never change — ttt_adapt_batch resets LoRA adapters internally.
             S_actual = imgs.shape[0]
-            per_classifier_correct, ttt_losses = ttt_adapt_batch(
-                imgs=imgs,
-                labels=labels,
-                student_encoder=student_encoder,
-                predictor=predictor,
-                teacher_encoder=teacher_encoder,
-                classifiers=classifiers,
-                mask_collator=mask_collator,
-                target_names=target_names,
-                target_standardization=target_standardization,
-                multitarget_standardization=multitarget_standardization,
-                target_combine_method=target_combine_method,
-                target_combine_standardization=target_combine_standardization,
-                num_global_targets=num_global_targets,
-                target_reg_tokens=target_reg_tokens,
-                ttt_config=ttt_config,
-                amp_dtype=amp_dtype,
-                remove_final_norm=remove_final_norm,
-                original_norm=original_norm,
-                loss_fn=loss_fn,
-                class_indices=class_indices,
-            )
+            if mae_ctx is not None:
+                per_classifier_correct, ttt_losses = ttt_adapt_batch_mae(
+                    imgs=imgs,
+                    labels=labels,
+                    student_encoder=student_encoder,
+                    decoder=predictor,
+                    classifiers=classifiers,
+                    ttt_config=ttt_config,
+                    mae_config=mae_ctx,
+                    amp_dtype=amp_dtype,
+                    class_indices=class_indices,
+                )
+            else:
+                per_classifier_correct, ttt_losses = ttt_adapt_batch(
+                    imgs=imgs,
+                    labels=labels,
+                    student_encoder=student_encoder,
+                    predictor=predictor,
+                    teacher_encoder=teacher_encoder,
+                    classifiers=classifiers,
+                    mask_collator=mask_collator,
+                    target_names=target_names,
+                    target_standardization=target_standardization,
+                    multitarget_standardization=multitarget_standardization,
+                    target_combine_method=target_combine_method,
+                    target_combine_standardization=target_combine_standardization,
+                    num_global_targets=num_global_targets,
+                    target_reg_tokens=target_reg_tokens,
+                    ttt_config=ttt_config,
+                    amp_dtype=amp_dtype,
+                    remove_final_norm=remove_final_norm,
+                    original_norm=original_norm,
+                    loss_fn=loss_fn,
+                    class_indices=class_indices,
+                )
             # per_classifier_correct[ci] is a list of length S_actual in LoRA mode.
         else:
             # Reset encoder + predictor to initial weights
@@ -1144,28 +1386,41 @@ def evaluate_ttt_dataset(
 
             # Adapt and classify
             S_actual = 1
-            per_classifier_correct, ttt_losses = ttt_adapt_one_image(
-                img=imgs,
-                label=labels,
-                student_encoder=student_encoder,
-                predictor=predictor,
-                teacher_encoder=teacher_encoder,
-                classifiers=classifiers,
-                mask_collator=mask_collator,
-                target_names=target_names,
-                target_standardization=target_standardization,
-                multitarget_standardization=multitarget_standardization,
-                target_combine_method=target_combine_method,
-                target_combine_standardization=target_combine_standardization,
-                num_global_targets=num_global_targets,
-                target_reg_tokens=target_reg_tokens,
-                ttt_config=ttt_config,
-                amp_dtype=amp_dtype,
-                remove_final_norm=remove_final_norm,
-                original_norm=original_norm,
-                loss_fn=loss_fn,
-                class_indices=class_indices,
-            )
+            if mae_ctx is not None:
+                per_classifier_correct, ttt_losses = ttt_adapt_one_image_mae(
+                    img=imgs,
+                    label=labels,
+                    student_encoder=student_encoder,
+                    decoder=predictor,
+                    classifiers=classifiers,
+                    ttt_config=ttt_config,
+                    mae_config=mae_ctx,
+                    amp_dtype=amp_dtype,
+                    class_indices=class_indices,
+                )
+            else:
+                per_classifier_correct, ttt_losses = ttt_adapt_one_image(
+                    img=imgs,
+                    label=labels,
+                    student_encoder=student_encoder,
+                    predictor=predictor,
+                    teacher_encoder=teacher_encoder,
+                    classifiers=classifiers,
+                    mask_collator=mask_collator,
+                    target_names=target_names,
+                    target_standardization=target_standardization,
+                    multitarget_standardization=multitarget_standardization,
+                    target_combine_method=target_combine_method,
+                    target_combine_standardization=target_combine_standardization,
+                    num_global_targets=num_global_targets,
+                    target_reg_tokens=target_reg_tokens,
+                    ttt_config=ttt_config,
+                    amp_dtype=amp_dtype,
+                    remove_final_norm=remove_final_norm,
+                    original_norm=original_norm,
+                    loss_fn=loss_fn,
+                    class_indices=class_indices,
+                )
 
         if ttt_losses:
             all_mean_losses.append(np.mean(ttt_losses))
@@ -1618,21 +1873,45 @@ def main(
         reg_tokens = args_eval["pretrain"]["reg_tokens"] = config_meta.get("reg_tokens", 0)
 
     # ----------------------------------------------------------------------- #
-    # Load predictor from pretrain checkpoint (for TTT)
+    # Load predictor (or MAE decoder) for TTT
     # ----------------------------------------------------------------------- #
 
     predictor = None
     pretrain_config = None
+    mae_ctx = None  # If set, TTT runs TTT-MAE (pixel decoder + random mask) instead of hidden self-distillation.
 
-    # The predictor lives in the pretrain checkpoint (never in a probe or FT
-    # checkpoint — those only store the encoder and classifier head). So load
-    # it from pretrained_path regardless of whether the outer checkpoint is a
-    # probe or a fine-tune. For third-party pretrains (MAE/DINO/timm/etc.)
-    # pretrained_path is not a native I-JEPA pretrain file, so this will hit
-    # the "not found" branch and fail at the RuntimeError below — which is
-    # the correct behaviour, since TTT here requires an I-JEPA-compatible
-    # predictor.
-    if not is_direct_model:
+    # TTT-MAE on an MAE fine-tuned checkpoint: the FT checkpoint has only the
+    # encoder, and Meta's standard pretrain URL ships without the decoder.
+    # Download the ``_full`` variant's decoder instead. All three encoder sizes
+    # we care about (ViT-S is ours, ViT-B and ViT-L come from Meta) are
+    # handled here by mapping on ``encoder_model_name``.
+    if is_finetuned and third_party_checkpoint is not None and third_party_checkpoint.lower() == "mae":
+        ft_pretrain = ckpt_config.get("pretrain", {})
+        encoder_model_name = model_name or ft_pretrain.get("model_name") or ""
+        logger.info(f"MAE FT detected — loading MAE pixel decoder for encoder '{encoder_model_name}'")
+        mae_decoder, mae_dec_cfg = load_mae_decoder(encoder_name=encoder_model_name, img_size=resolution, device=device)
+        predictor = mae_decoder
+        has_predictor = True
+        mae_ctx = {
+            "mask_ratio": args_eval.get("ttt", {}).get("mae", {}).get("mask_ratio", 0.75),
+            "norm_pix_loss": args_eval.get("ttt", {}).get("mae", {}).get("norm_pix_loss", True),
+            "patch_size": mae_dec_cfg["patch_size"],
+            "num_patches": mae_dec_cfg["num_patches"],
+        }
+        args_eval.setdefault("ttt", {}).setdefault("mae", {})
+        args_eval["ttt"]["mae"]["mask_ratio"] = mae_ctx["mask_ratio"]
+        args_eval["ttt"]["mae"]["norm_pix_loss"] = mae_ctx["norm_pix_loss"]
+        logger.info(
+            f"  MAE TTT config: mask_ratio={mae_ctx['mask_ratio']}, "
+            f"norm_pix_loss={mae_ctx['norm_pix_loss']}, patch_size={mae_ctx['patch_size']}, "
+            f"num_patches={mae_ctx['num_patches']}"
+        )
+    elif not is_direct_model:
+        # Native I-JEPA / Bootleg path: the predictor lives in the pretrain checkpoint.
+        # (Probe/FT checkpoints only store the encoder and classifier head.) For third-party
+        # pretrains other than MAE this will hit the "not found" branch and fail at the
+        # RuntimeError below, which is the correct behaviour — TTT here needs either an
+        # I-JEPA-compatible predictor or the MAE decoder path above.
         if os.path.isfile(pretrained_path):
             logger.info(f"Loading pretrain checkpoint for predictor: {pretrained_path}")
             pretrain_ckpt = torch.load(pretrained_path, map_location="cpu")
@@ -1648,11 +1927,10 @@ def main(
 
     if not has_predictor:
         raise RuntimeError(
-            "TTT requires a predictor, but none was loaded from the pretrain checkpoint. "
-            "This eval does not perform any adaptation without a predictor, so running the "
+            "TTT requires a predictor (or MAE decoder), but none was loaded. "
+            "This eval does not perform any adaptation without one, so running the "
             "IN-1k and shifted-set baselines here would just duplicate the frozen probe eval. "
-            "Aborting before wasted compute — see earlier warnings for why the predictor could "
-            "not be loaded."
+            "Aborting before wasted compute — see earlier warnings for details."
         )
 
     # ----------------------------------------------------------------------- #
@@ -1770,7 +2048,16 @@ def main(
     initial_encoder_state = None
     initial_predictor_state = None
 
-    if has_predictor:
+    if has_predictor and mae_ctx is not None:
+        # TTT-MAE: no teacher encoder, no masking collator, no hidden-target
+        # loss. The FT encoder becomes the student; the MAE pixel decoder
+        # (loaded earlier as ``predictor``) is the reconstruction head.
+        logger.info("TTT-MAE init: student <- FT encoder, decoder <- MAE _full pretrain")
+        student_encoder = copy.deepcopy(encoder)
+        student_encoder.to(device)
+        # Baseline classification still goes through the FT encoder's own norm.
+        original_norm = getattr(student_encoder, "norm", nn.Identity())
+    elif has_predictor:
         if is_finetuned:
             # TTT on a fine-tuned checkpoint: adapt the FT encoder. The
             # teacher still comes from the pretrain EMA ``target_encoder``
@@ -1898,6 +2185,7 @@ def main(
                 )
                 original_norm = student_encoder.norm
 
+    if has_predictor:
         if ttt_adapt_params == "lora":
             # Inject per-sample LoRA adapters; main weights stay frozen (no state-dict reload per image).
             n_enc = inject_lora(
@@ -1930,20 +2218,30 @@ def main(
             initial_encoder_state = copy.deepcopy(student_encoder.state_dict())
             initial_predictor_state = copy.deepcopy(predictor.state_dict())
 
-        # Create mask collator for TTT and resolve the pretrain-configured loss
-        ttt_pretrain_config = pretrain_config if pretrain_config is not None else pt_config
-        mask_collator_ttt = make_ttt_mask_collator(ttt_pretrain_config, resolution, patch_size)
-        ttt_loss_fn, ttt_loss_name = resolve_ttt_loss_fn(ttt_pretrain_config)
+        # Create mask collator for TTT and resolve the pretrain-configured loss.
+        # MAE-mode TTT owns its own random masking + pixel MSE loss, so skip these.
+        if mae_ctx is not None:
+            mask_collator_ttt = None
+            ttt_loss_fn = None
+            ttt_loss_name = "mae_pixel_mse"
+        else:
+            ttt_pretrain_config = pretrain_config if pretrain_config is not None else pt_config
+            mask_collator_ttt = make_ttt_mask_collator(ttt_pretrain_config, resolution, patch_size)
+            ttt_loss_fn, ttt_loss_name = resolve_ttt_loss_fn(ttt_pretrain_config)
 
         logger.info(f"TTT config: num_steps={ttt_num_steps}, ttt_batch_size={ttt_batch_size}")
         logger.info(f"  lr={ttt_lr}, momentum={ttt_momentum}, weight_decay={ttt_weight_decay}")
         logger.info(f"  adapt_params={ttt_adapt_params}")
         if ttt_adapt_params == "lora":
             logger.info(f"  lora_rank={lora_rank}, samples_per_batch={samples_per_batch}")
-        logger.info(f"  target_names={target_names}")
-        logger.info(f"  target_standardization={target_standardization}")
-        logger.info(f"  target_combine_method={target_combine_method}")
-        logger.info(f"  mask_strategy={ttt_pretrain_config['mask'].get('strategy', 'multiblock')}")
+        if mae_ctx is not None:
+            logger.info(f"  mask_strategy=mae_random (ratio={mae_ctx['mask_ratio']})")
+            logger.info(f"  norm_pix_loss={mae_ctx['norm_pix_loss']}")
+        else:
+            logger.info(f"  target_names={target_names}")
+            logger.info(f"  target_standardization={target_standardization}")
+            logger.info(f"  target_combine_method={target_combine_method}")
+            logger.info(f"  mask_strategy={ttt_pretrain_config['mask'].get('strategy', 'multiblock')}")
         logger.info(f"  loss={ttt_loss_name}")
     else:
         student_encoder = None
@@ -1978,6 +2276,8 @@ def main(
         "imagenet_c_severities": sorted(imagenet_c_severities),
         "imagenet_c_corruptions": sorted(imagenet_c_corruptions) if imagenet_c_corruptions else None,
         "classifier_codes": sorted(ck.get("classifier_code", "") for ck in classifiers_kwargs),
+        "mae_mask_ratio": mae_ctx["mask_ratio"] if mae_ctx is not None else None,
+        "mae_norm_pix_loss": mae_ctx["norm_pix_loss"] if mae_ctx is not None else None,
     }
 
     progress_checkpoint_path = os.path.join(folder, "ttt-checkpoint.pth.tar")
@@ -2239,6 +2539,7 @@ def main(
                 class_indices=ds_class_indices,
                 partial_state=cached_ttt_state,
                 progress_callback=on_progress,
+                mae_ctx=mae_ctx,
             )
 
             if preempted:

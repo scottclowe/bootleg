@@ -68,6 +68,50 @@ def unpatchify(x: torch.Tensor, patch_size: int, in_chans: int = 3) -> torch.Ten
     return x.reshape(n, in_chans, gh * p, gw * p)
 
 
+def encoder_masked_forward(encoder: nn.Module, imgs: torch.Tensor, ids_keep: torch.Tensor) -> torch.Tensor:
+    """Run a timm ``VisionTransformer`` as MAE's ``forward_encoder`` on visible patches.
+
+    Works on the MAE fine-tuning VisionTransformer subclass
+    (``evals/_common/mae/models_vit.py``) and, by extension, any timm ViT that
+    exposes ``patch_embed``, ``cls_token``, ``pos_embed``, ``pos_drop``, ``blocks``,
+    and a ``norm`` attribute.
+
+    Parameters
+    ----------
+    encoder : nn.Module
+    imgs : (N, C, H, W)
+    ids_keep : (N, L_keep) integer indices into the unmasked patch sequence.
+
+    Returns
+    -------
+    (N, 1 + L_keep, D)
+        CLS token at position 0 followed by the visible patch tokens, after all
+        transformer blocks and the encoder-level LayerNorm (or, if ``norm`` was
+        swapped to ``Identity`` by the avg-pool MAE subclass, after ``fc_norm``).
+    """
+    x = encoder.patch_embed(imgs)  # (N, L, D)
+    x = x + encoder.pos_embed[:, 1:, :]
+    d = x.shape[-1]
+    x = torch.gather(x, dim=1, index=ids_keep.unsqueeze(-1).expand(-1, -1, d))
+
+    cls = encoder.cls_token + encoder.pos_embed[:, :1, :]
+    cls = cls.expand(x.shape[0], -1, -1)
+    x = torch.cat([cls, x], dim=1)
+    x = encoder.pos_drop(x)
+    for blk in encoder.blocks:
+        x = blk(x)
+
+    # Pick whichever norm actually has parameters. MAE's FT subclass swaps the
+    # pretrain ``norm`` for Identity when ``global_pool='avg'`` and introduces
+    # a trained ``fc_norm`` instead; for ``global_pool='token'`` the pretrain
+    # norm is preserved and fc_norm is Identity.
+    if hasattr(encoder, "norm") and not isinstance(encoder.norm, nn.Identity):
+        x = encoder.norm(x)
+    elif hasattr(encoder, "fc_norm") and not isinstance(encoder.fc_norm, nn.Identity):
+        x = encoder.fc_norm(x)
+    return x
+
+
 def random_masking(
     batch_size: int,
     num_patches: int,
