@@ -1643,7 +1643,13 @@ def main(
             logger.warning(f"Pretrain checkpoint not found at {pretrained_path} — TTT will be skipped")
 
     if not has_predictor:
-        logger.warning("No predictor available — will only run baseline evaluation (no TTT)")
+        raise RuntimeError(
+            "TTT requires a predictor, but none was loaded from the pretrain checkpoint. "
+            "This eval does not perform any adaptation without a predictor, so running the "
+            "IN-1k and shifted-set baselines here would just duplicate the frozen probe eval. "
+            "Aborting before wasted compute — see earlier warnings for why the predictor could "
+            "not be loaded."
+        )
 
     # ----------------------------------------------------------------------- #
     # Initialize classifiers
