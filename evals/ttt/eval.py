@@ -1196,11 +1196,14 @@ def evaluate_ttt_dataset(
             # model loading (which otherwise dominate the first print).
             elapsed = time.time() - t_loop_start
             rate = elapsed / max(total_seen, 1)
+            remaining = max(dataset_length - running_total_samples, 0)
+            eta_s = int(rate * remaining)
+            eta = f"{eta_s // 3600:d}h{(eta_s % 3600) // 60:02d}m"
             pct = 100.0 * running_total_samples / dataset_length
             acc_so_far = 100.0 * ttt_correct[0] / max(total_seen, 1) if n_classifiers > 0 else 0
             logger.info(
                 f"  [{pct:5.1f}%] {running_total_samples}/{dataset_length} images, "
-                f"acc={acc_so_far:.2f}%, elapsed={elapsed:.0f}s, {rate:.2f}s/img"
+                f"acc={acc_so_far:.2f}%, elapsed={elapsed:.0f}s, {rate:.2f}s/img, ETA={eta}"
             )
 
         loop_batches_processed += 1
