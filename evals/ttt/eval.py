@@ -1192,14 +1192,15 @@ def evaluate_ttt_dataset(
         total_seen += real_samples
 
         if batch_idx % log_interval == 0 and rank == 0:
-            from evals.scaffold import _GLOBAL_T0
-
-            elapsed = time.time() - _GLOBAL_T0
+            # Elapsed measures the TTT loop only — excludes baseline eval and
+            # model loading (which otherwise dominate the first print).
+            elapsed = time.time() - t_loop_start
+            rate = elapsed / max(total_seen, 1)
             pct = 100.0 * running_total_samples / dataset_length
             acc_so_far = 100.0 * ttt_correct[0] / max(total_seen, 1) if n_classifiers > 0 else 0
             logger.info(
                 f"  [{pct:5.1f}%] {running_total_samples}/{dataset_length} images, "
-                f"acc={acc_so_far:.2f}%, elapsed={elapsed:.0f}s"
+                f"acc={acc_so_far:.2f}%, elapsed={elapsed:.0f}s, {rate:.2f}s/img"
             )
 
         loop_batches_processed += 1
