@@ -1644,13 +1644,22 @@ def main(
     initial_predictor_state = None
 
     if has_predictor:
-        # We need the encoder WITH its real LayerNorm for TTT
-        # The loaded encoder may have norm=Identity if remove_final_norm=True
-        # We need to reconstruct it from the pretrain checkpoint
+        # TTT protocol mirrors TTT-MAE, which adapts the network that received
+        # gradient updates during pretraining. For Bootleg/I-JEPA that is the
+        # (non-EMA) student — ``checkpoint["encoder"]`` — while the teacher
+        # providing targets is the EMA ``checkpoint["target_encoder"]``.
+        # The outer ``encoder`` was already loaded under ``checkpoint_key``
+        # (typically "target_encoder"), so we reuse it for the teacher and
+        # load the student from the "encoder" key explicitly.
+        student_checkpoint_key = "encoder"
+        logger.info(
+            f"TTT init: teacher <- checkpoint['{checkpoint_key}'], "
+            f"student <- checkpoint['{student_checkpoint_key}']"
+        )
         if remove_final_norm:
-            # The encoder was loaded with remove_final_norm=True (norm=Identity)
-            # Load a fresh copy from pretrain for teacher + initial student state
-            logger.info("Loading fresh encoder with real LayerNorm for TTT...")
+            # The outer ``encoder`` was loaded with norm=Identity; we need
+            # both teacher and student with the real LayerNorm for TTT.
+            logger.info("Loading fresh teacher + student with real LayerNorm for TTT...")
             teacher_encoder, _ = init_model(
                 crop_size=resolution,
                 device=device,
@@ -1670,8 +1679,6 @@ def main(
             for p in teacher_encoder.parameters():
                 p.requires_grad = False
 
-            # Student encoder also needs real norm for TTT
-            # Create a fresh student encoder from pretrain checkpoint
             student_encoder, _ = init_model(
                 crop_size=resolution,
                 device=device,
@@ -1682,20 +1689,35 @@ def main(
                 reg_tokens=reg_tokens,
                 drop_path_rate=drop_path_rate,
                 remove_final_norm=False,  # Keep real norm for TTT
-                checkpoint_key=checkpoint_key,
+                checkpoint_key=student_checkpoint_key,
                 use_sdpa=use_sdpa,
                 in_chans=eval_in_chans,
                 adapt_patch_embed=adapt_patch_embed,
             )
             original_norm = student_encoder.norm  # The real LayerNorm
         else:
-            # norm is already real — use encoder directly
+            # Outer ``encoder`` already has real norm — reuse it as teacher,
+            # then load a fresh student from the "encoder" key.
             teacher_encoder = copy.deepcopy(encoder)
             teacher_encoder.eval()
             for p in teacher_encoder.parameters():
                 p.requires_grad = False
 
-            student_encoder = copy.deepcopy(encoder)
+            student_encoder, _ = init_model(
+                crop_size=resolution,
+                device=device,
+                pretrained=pretrained_path,
+                model_name=model_name,
+                patch_size=patch_size,
+                cls_tokens=cls_tokens,
+                reg_tokens=reg_tokens,
+                drop_path_rate=drop_path_rate,
+                remove_final_norm=False,
+                checkpoint_key=student_checkpoint_key,
+                use_sdpa=use_sdpa,
+                in_chans=eval_in_chans,
+                adapt_patch_embed=adapt_patch_embed,
+            )
             original_norm = student_encoder.norm
 
         if ttt_adapt_params == "lora":
