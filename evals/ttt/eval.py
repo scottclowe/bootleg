@@ -1085,7 +1085,10 @@ def evaluate_ttt_dataset(
         running_total_samples = 0
         start_batch_idx = 0
 
-    log_interval = max(1, dataset_length // (world_size * 20))  # Log ~20 times
+    # Log at ~20 points across the dataset, but at least as often as the
+    # checkpoint/time-check (so every save line is preceded by a progress
+    # line with the current image count and accuracy).
+    log_interval = max(1, min(dataset_length // (world_size * 20), progress_interval))
     t_loop_start = time.time()
     loop_batches_processed = 0
 
