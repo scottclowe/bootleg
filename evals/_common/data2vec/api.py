@@ -6,6 +6,7 @@ import torch
 
 from ..utils import resample_abs_pos_embed
 from . import models_vit
+from .models_d2v import Data2VecConvDecoder
 
 # Data2Vec 2.0 vision model URLs from fairseq
 # https://github.com/facebookresearch/fairseq/tree/main/examples/data2vec
@@ -312,3 +313,165 @@ def load_pretrained_model(
         model = model.to(device)
 
     return model, config
+
+
+# Mapping for decoder loading: encoder size -> embed_dim, patch_size, grid_size at 224
+_D2V_ENCODER_SPECS = {
+    "vit_base": {"embed_dim": 768, "patch_size": 16, "grid_size": (14, 14)},
+    "vit_large": {"embed_dim": 1024, "patch_size": 16, "grid_size": (14, 14)},
+    "vit_huge": {"embed_dim": 1280, "patch_size": 14, "grid_size": (16, 16)},
+}
+
+_D2V_TRAIN_CFG = {
+    # Matches cfg.model fields extracted from the public checkpoints.
+    "average_top_k_layers": 10,
+    "instance_norm_target_layer": True,
+    "layer_norm_targets": True,
+    "end_of_block_targets": False,
+    # Decoder: Decoder2d defaults in the published model. decoder_dim=encoder_embed_dim,
+    # decoder_groups=16, decoder_kernel=3, decoder_layers=6, decoder_residual=True.
+    "decoder_kernel": 3,
+    "decoder_groups": 16,
+    "decoder_layers": 6,
+    "decoder_residual": True,
+    # Masking used during pretraining. We expose these for reference but the TTT
+    # code uses uniform random masking at this mask_prob (see models_d2v).
+    "mask_prob": 0.8,
+    "mask_length": 3,
+    "inverse_mask": True,
+    "encoder_zero_mask": True,
+}
+
+
+def _normalize_encoder_name(encoder_name: str) -> str:
+    name = encoder_name.lower()
+    for prefix in ("data2vec2_", "d2v2_"):
+        if name.startswith(prefix):
+            name = name[len(prefix) :]
+            break
+    if name.endswith("_ft"):
+        name = name[: -len("_ft")]
+    name = name.replace("_patch16", "").replace("_patch14", "")
+    # Short forms
+    if name in ("vitb", "base"):
+        name = "vit_base"
+    elif name in ("vitl", "large"):
+        name = "vit_large"
+    elif name in ("vith", "huge"):
+        name = "vit_huge"
+    return name
+
+
+def load_pretrained_decoder(
+    encoder_name: str,
+    img_size: int = 224,
+    pretrained_dir: str = DEFAULT_CACHE,
+    download: bool = True,
+    device=None,
+):
+    """Load data2vec 2.0's pretrained convolutional decoder for a given encoder size.
+
+    The decoder weights live in the same public checkpoint as the encoder,
+    under keys ``modality_encoders.IMAGE.decoder.*``.
+
+    Parameters
+    ----------
+    encoder_name : str
+        Size tag: ``"vit_base"``, ``"vit_large"``, ``"vit_huge"`` (prefixes like
+        ``data2vec2_`` / ``d2v2_`` and suffixes like ``_ft`` are stripped).
+    img_size : int
+        Input resolution; sets ``grid_size = (img_size // patch_size)``.
+    pretrained_dir, download, device :
+        Same meaning as :func:`load_pretrained_model`.
+
+    Returns
+    -------
+    (Data2VecConvDecoder, dict)
+        Decoder module with pretrained weights, and a config dict containing
+        ``encoder_embed_dim``, ``grid_size``, ``patch_size``, training hparams
+        (mask_prob, average_top_k_layers, etc.).
+    """
+    name = _normalize_encoder_name(encoder_name)
+    if name not in _D2V_ENCODER_SPECS:
+        raise ValueError(
+            f"Unrecognized data2vec encoder '{encoder_name}' (normalized to '{name}'). "
+            f"Supported: {sorted(_D2V_ENCODER_SPECS)}."
+        )
+
+    spec = _D2V_ENCODER_SPECS[name]
+    patch_size = spec["patch_size"]
+    embed_dim = spec["embed_dim"]
+    if img_size % patch_size != 0:
+        raise ValueError(f"img_size={img_size} not divisible by patch_size={patch_size}")
+    grid_h = grid_w = img_size // patch_size
+    grid_size = (grid_h, grid_w)
+
+    # Pretrained (SSL) URL; the decoder lives only in the pretrained checkpoint.
+    full_key = f"data2vec2_{name}"
+    if full_key not in model_name_to_url:
+        raise ValueError(f"No pretrained data2vec URL registered for {full_key}")
+
+    is_distributed = torch.distributed.is_available() and torch.distributed.is_initialized()
+    rank = torch.distributed.get_rank() if is_distributed else 0
+    weight_path = os.path.join(pretrained_dir, model_name_to_weights[full_key])
+
+    if not os.path.isfile(weight_path) and download:
+        if rank == 0:
+            print(f"Downloading data2vec checkpoint from\n\t{model_name_to_url[full_key]}\n\tto {weight_path}")
+            os.makedirs(pretrained_dir, exist_ok=True)
+            temp_path = weight_path + ".downloading"
+            try:
+                urllib.request.urlretrieve(model_name_to_url[full_key], temp_path)
+                os.rename(temp_path, weight_path)
+            except Exception:
+                if os.path.exists(temp_path):
+                    os.remove(temp_path)
+                raise
+        if is_distributed:
+            torch.distributed.barrier()
+
+    if not os.path.isfile(weight_path):
+        raise FileNotFoundError(f"Data2vec weight file not found: {weight_path}")
+
+    print(f"=> loading data2vec decoder from '{weight_path}'")
+    checkpoint = torch.load(weight_path, weights_only=False, map_location="cpu")
+    sd = checkpoint["model"]
+    decoder_prefix = "modality_encoders.IMAGE.decoder."
+    decoder_sd = {k[len(decoder_prefix) :]: v for k, v in sd.items() if k.startswith(decoder_prefix)}
+    if not decoder_sd:
+        raise RuntimeError(f"Checkpoint at {weight_path} has no {decoder_prefix}* keys")
+
+    decoder = Data2VecConvDecoder(
+        input_dim=embed_dim,
+        decoder_dim=embed_dim,
+        decoder_kernel=_D2V_TRAIN_CFG["decoder_kernel"],
+        decoder_groups=_D2V_TRAIN_CFG["decoder_groups"],
+        decoder_layers=_D2V_TRAIN_CFG["decoder_layers"],
+        decoder_residual=_D2V_TRAIN_CFG["decoder_residual"],
+        grid_size=grid_size,
+    )
+    missing, unexpected = decoder.load_state_dict(decoder_sd, strict=False)
+    if missing or unexpected:
+        raise RuntimeError(f"Data2vec decoder load mismatch: missing={missing}, unexpected={unexpected}")
+
+    config = {
+        "model_name": full_key,
+        "encoder_embed_dim": embed_dim,
+        "patch_size": patch_size,
+        "grid_size": grid_size,
+        "num_patches": grid_h * grid_w,
+        **{
+            k: _D2V_TRAIN_CFG[k]
+            for k in (
+                "average_top_k_layers",
+                "instance_norm_target_layer",
+                "layer_norm_targets",
+                "end_of_block_targets",
+                "mask_prob",
+                "encoder_zero_mask",
+            )
+        },
+    }
+    if device is not None:
+        decoder = decoder.to(device)
+    return decoder, config

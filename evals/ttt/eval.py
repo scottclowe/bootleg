@@ -47,6 +47,13 @@ import torch.multiprocessing as mp
 import torch.nn as nn
 import torch.nn.functional as F
 
+from evals._common.data2vec.api import load_pretrained_decoder as load_d2v_decoder
+from evals._common.data2vec.api import load_pretrained_model as load_d2v_encoder
+from evals._common.data2vec.models_d2v import (
+    encoder_forward_zero_masked as d2v_encoder_forward,
+)
+from evals._common.data2vec.models_d2v import random_masking as d2v_random_masking
+from evals._common.data2vec.models_d2v import teacher_targets as d2v_teacher_targets
 from evals._common.helper import init_model
 from evals._common.mae.api import load_pretrained_decoder as load_mae_decoder
 from evals._common.mae.models_mae import (
@@ -1092,6 +1099,222 @@ def ttt_adapt_batch_mae(
 
 
 # =========================================================================== #
+# Data2Vec-mode TTT (feature-space reconstruction against a frozen EMA teacher)
+# =========================================================================== #
+
+
+def _d2v_adapt_parameters(encoder, decoder, adapt_params):
+    """Same policy as :func:`_mae_adapt_parameters`: ``all`` or ``layernorm``."""
+    if adapt_params == "all":
+        return list(encoder.parameters()) + list(decoder.parameters())
+    if adapt_params == "layernorm":
+        params = []
+        for name, p in encoder.named_parameters():
+            if "norm" in name and ("weight" in name or "bias" in name):
+                params.append(p)
+            else:
+                p.requires_grad_(False)
+        params += list(decoder.parameters())
+        return params
+    raise ValueError(f"Unknown adapt_params for Data2Vec-mode TTT: {adapt_params}")
+
+
+def _d2v_feature_loss(pred, target, mask):
+    """MSE on masked positions only.
+
+    Parameters
+    ----------
+    pred, target : (N, L, D)
+    mask : (N, L) float 1 for masked, 0 for kept.
+    """
+    per_patch = (pred - target).pow(2).mean(dim=-1)  # (N, L)
+    return (per_patch * mask).sum() / mask.sum().clamp(min=1.0)
+
+
+def ttt_adapt_one_image_d2v(
+    img,
+    label,
+    student_encoder,
+    decoder,
+    teacher_encoder,
+    classifiers,
+    ttt_config,
+    d2v_config,
+    amp_dtype,
+    class_indices=None,
+    original_norm=None,
+):
+    """TTT-Data2Vec: adapt (encoder + conv decoder) on one image via feature MSE.
+
+    Mirrors :func:`ttt_adapt_one_image_mae` but the regression target is
+    produced by the frozen EMA teacher (top-K layer average, instance-norm
+    per layer, layer-norm on average) rather than pixel patches.
+    """
+    device = img.device
+    num_steps = ttt_config.get("num_steps", 20)
+    ttt_batch_size = ttt_config.get("ttt_batch_size", 16)
+    lr = ttt_config.get("lr", 0.005)
+    momentum = ttt_config.get("momentum", 0.9)
+    weight_decay = ttt_config.get("weight_decay", 0.2)
+    adapt_params = ttt_config.get("adapt_params", "all")
+
+    mask_ratio = d2v_config["mask_ratio"]
+    num_patches = d2v_config["num_patches"]
+    average_top_k = d2v_config["average_top_k_layers"]
+    end_of_block = d2v_config["end_of_block_targets"]
+
+    if amp_dtype is None:
+        amp_dtype_use = torch.float32
+        use_amp = False
+    else:
+        amp_dtype_use = amp_dtype
+        use_amp = True
+
+    student_encoder.train()
+    decoder.train()
+
+    params = _d2v_adapt_parameters(student_encoder, decoder, adapt_params)
+    optimizer = torch.optim.SGD(
+        [p for p in params if p.requires_grad], lr=lr, momentum=momentum, weight_decay=weight_decay
+    )
+
+    imgs_batch = img.expand(ttt_batch_size, -1, -1, -1)
+
+    # Teacher target is constant across TTT steps for this image: compute once.
+    with torch.no_grad():
+        with torch.amp.autocast("cuda", dtype=amp_dtype_use, enabled=use_amp):
+            target_all = d2v_teacher_targets(
+                teacher_encoder,
+                imgs_batch,
+                average_top_k=average_top_k,
+                end_of_block_targets=end_of_block,
+            )  # (B, L, D)
+
+    ttt_losses = []
+    for _step in range(num_steps):
+        _, _, mask = d2v_random_masking(ttt_batch_size, num_patches, mask_ratio, device)
+
+        with torch.amp.autocast("cuda", dtype=amp_dtype_use, enabled=use_amp):
+            feats = d2v_encoder_forward(student_encoder, imgs_batch, mask)[:, 1:, :]  # drop CLS
+            pred = decoder(feats)
+            loss = _d2v_feature_loss(pred, target_all, mask)
+
+        ttt_losses.append(loss.item())
+
+        optimizer.zero_grad()
+        loss.backward()
+        optimizer.step()
+
+    student_encoder.eval()
+    ttt_norm = getattr(student_encoder, "norm", None)
+    if original_norm is not None and ttt_norm is not None:
+        student_encoder.norm = original_norm
+    try:
+        per_classifier_correct = _mae_classify(
+            student_encoder, img, classifiers, class_indices, label, use_amp, amp_dtype_use
+        )
+    finally:
+        if original_norm is not None and ttt_norm is not None:
+            student_encoder.norm = ttt_norm
+    return per_classifier_correct, ttt_losses
+
+
+def ttt_adapt_batch_d2v(
+    imgs,
+    labels,
+    student_encoder,
+    decoder,
+    teacher_encoder,
+    classifiers,
+    ttt_config,
+    d2v_config,
+    amp_dtype,
+    class_indices=None,
+    original_norm=None,
+):
+    """TTT-Data2Vec with per-sample LoRA adapters over ``S`` images in parallel.
+
+    Analogue of :func:`ttt_adapt_batch_mae` for the data2vec feature-space
+    reconstruction loss.
+    """
+    device = imgs.device
+    num_steps = ttt_config.get("num_steps", 20)
+    ttt_batch_size = ttt_config.get("ttt_batch_size", 16)
+    lr = ttt_config.get("lr", 0.005)
+    momentum = ttt_config.get("momentum", 0.9)
+    weight_decay = ttt_config.get("weight_decay", 0.2)
+
+    mask_ratio = d2v_config["mask_ratio"]
+    num_patches = d2v_config["num_patches"]
+    average_top_k = d2v_config["average_top_k_layers"]
+    end_of_block = d2v_config["end_of_block_targets"]
+
+    S = imgs.shape[0]
+    B = ttt_batch_size
+
+    if amp_dtype is None:
+        amp_dtype_use = torch.float32
+        use_amp = False
+    else:
+        amp_dtype_use = amp_dtype
+        use_amp = True
+
+    reset_all_lora(student_encoder)
+    reset_all_lora(decoder)
+    set_lora_active_samples(student_encoder, S)
+    set_lora_active_samples(decoder, S)
+
+    student_encoder.train()
+    decoder.train()
+
+    lora_params = collect_lora_params(student_encoder, decoder)
+    if not lora_params:
+        raise RuntimeError("adapt_params='lora' but no BatchedLoRALinear modules found in student/decoder")
+    optimizer = torch.optim.SGD(lora_params, lr=lr, momentum=momentum, weight_decay=weight_decay)
+
+    imgs_sb = imgs.repeat_interleave(B, dim=0)
+
+    # Teacher target: compute once per image, then expand to sample-major layout.
+    with torch.no_grad():
+        with torch.amp.autocast("cuda", dtype=amp_dtype_use, enabled=use_amp):
+            target_per_image = d2v_teacher_targets(
+                teacher_encoder,
+                imgs,
+                average_top_k=average_top_k,
+                end_of_block_targets=end_of_block,
+            )  # (S, L, D)
+        target_sb = target_per_image.repeat_interleave(B, dim=0)
+
+    ttt_losses = []
+    for _step in range(num_steps):
+        _, _, mask = d2v_random_masking(S * B, num_patches, mask_ratio, device)
+
+        with torch.amp.autocast("cuda", dtype=amp_dtype_use, enabled=use_amp):
+            feats = d2v_encoder_forward(student_encoder, imgs_sb, mask)[:, 1:, :]
+            pred = decoder(feats)
+            loss = _d2v_feature_loss(pred, target_sb, mask) * S
+
+        ttt_losses.append(loss.item() / S)
+
+        optimizer.zero_grad()
+        loss.backward()
+        optimizer.step()
+
+    student_encoder.eval()
+    ttt_norm = getattr(student_encoder, "norm", None)
+    if original_norm is not None and ttt_norm is not None:
+        student_encoder.norm = original_norm
+    try:
+        per_classifier_correct = _mae_classify(
+            student_encoder, imgs, classifiers, class_indices, labels, use_amp, amp_dtype_use
+        )
+    finally:
+        if original_norm is not None and ttt_norm is not None:
+            student_encoder.norm = ttt_norm
+    return per_classifier_correct, ttt_losses
+
+
+# =========================================================================== #
 # Baseline Evaluation
 # =========================================================================== #
 
@@ -1235,6 +1458,7 @@ def evaluate_ttt_dataset(
     progress_callback=None,
     progress_interval=50,
     mae_ctx=None,
+    d2v_ctx=None,
 ):
     """
     Run TTT adaptation over an entire dataset.
@@ -1374,6 +1598,20 @@ def evaluate_ttt_dataset(
                     class_indices=class_indices,
                     original_norm=original_norm,
                 )
+            elif d2v_ctx is not None:
+                per_classifier_correct, ttt_losses = ttt_adapt_batch_d2v(
+                    imgs=imgs,
+                    labels=labels,
+                    student_encoder=student_encoder,
+                    decoder=predictor,
+                    teacher_encoder=teacher_encoder,
+                    classifiers=classifiers,
+                    ttt_config=ttt_config,
+                    d2v_config=d2v_ctx,
+                    amp_dtype=amp_dtype,
+                    class_indices=class_indices,
+                    original_norm=original_norm,
+                )
             else:
                 per_classifier_correct, ttt_losses = ttt_adapt_batch(
                     imgs=imgs,
@@ -1418,6 +1656,20 @@ def evaluate_ttt_dataset(
                     classifiers=classifiers,
                     ttt_config=ttt_config,
                     mae_config=mae_ctx,
+                    amp_dtype=amp_dtype,
+                    class_indices=class_indices,
+                    original_norm=original_norm,
+                )
+            elif d2v_ctx is not None:
+                per_classifier_correct, ttt_losses = ttt_adapt_one_image_d2v(
+                    img=imgs,
+                    label=labels,
+                    student_encoder=student_encoder,
+                    decoder=predictor,
+                    teacher_encoder=teacher_encoder,
+                    classifiers=classifiers,
+                    ttt_config=ttt_config,
+                    d2v_config=d2v_ctx,
                     amp_dtype=amp_dtype,
                     class_indices=class_indices,
                     original_norm=original_norm,
@@ -1903,12 +2155,50 @@ def main(
     predictor = None
     pretrain_config = None
     mae_ctx = None  # If set, TTT runs TTT-MAE (pixel decoder + random mask) instead of hidden self-distillation.
+    d2v_ctx = None  # If set, TTT runs TTT-Data2Vec (conv decoder + feature-MSE vs frozen EMA teacher).
 
+    # TTT-Data2Vec on a Data2Vec 2.0 checkpoint (fine-tuned OR frozen probe): the
+    # public ``*_imagenet.pt`` checkpoint ships with the conv decoder AND the EMA
+    # teacher in the ``_ema`` submap, so both are loaded from the same file.
+    if third_party_checkpoint is not None and third_party_checkpoint.lower() in ("data2vec", "data2vec2"):
+        ft_pretrain = ckpt_config.get("pretrain", {}) if ckpt_config else {}
+        encoder_model_name = model_name or ft_pretrain.get("model_name") or ckp_fname or ""
+        mode_tag = "FT" if is_finetuned else "probe"
+        logger.info(f"Data2Vec {mode_tag} detected — loading conv decoder + EMA teacher for '{encoder_model_name}'")
+        d2v_decoder, d2v_dec_cfg = load_d2v_decoder(encoder_name=encoder_model_name, img_size=resolution, device=device)
+        d2v_teacher, _ = load_d2v_encoder(
+            model_name=encoder_model_name,
+            img_size=resolution,
+            device=device,
+            checkpoint_key="target_encoder",
+        )
+        d2v_teacher.eval()
+        for p in d2v_teacher.parameters():
+            p.requires_grad = False
+        predictor = d2v_decoder
+        has_predictor = True
+        d2v_ctx = {
+            "mask_ratio": args_eval.get("ttt", {}).get("data2vec", {}).get("mask_ratio", d2v_dec_cfg["mask_prob"]),
+            "num_patches": d2v_dec_cfg["num_patches"],
+            "patch_size": d2v_dec_cfg["patch_size"],
+            "grid_size": d2v_dec_cfg["grid_size"],
+            "average_top_k_layers": d2v_dec_cfg["average_top_k_layers"],
+            "end_of_block_targets": d2v_dec_cfg["end_of_block_targets"],
+            "teacher": d2v_teacher,
+        }
+        args_eval.setdefault("ttt", {}).setdefault("data2vec", {})
+        args_eval["ttt"]["data2vec"]["mask_ratio"] = d2v_ctx["mask_ratio"]
+        logger.info(
+            f"  Data2Vec TTT config: mask_ratio={d2v_ctx['mask_ratio']}, "
+            f"patch_size={d2v_ctx['patch_size']}, num_patches={d2v_ctx['num_patches']}, "
+            f"average_top_k_layers={d2v_ctx['average_top_k_layers']}, "
+            f"end_of_block_targets={d2v_ctx['end_of_block_targets']}"
+        )
     # TTT-MAE on an MAE checkpoint (fine-tuned OR frozen probe): Meta's standard
     # pretrain URL ships without the decoder, so download the ``_full`` variant's
     # decoder instead. The ViT-B/L/H encoder sizes we care about are all resolved
     # by :func:`load_pretrained_decoder` via name normalization.
-    if third_party_checkpoint is not None and third_party_checkpoint.lower() == "mae":
+    elif third_party_checkpoint is not None and third_party_checkpoint.lower() == "mae":
         ft_pretrain = ckpt_config.get("pretrain", {}) if ckpt_config else {}
         # For FT checkpoints the pretrain.model_name is reliable; for probes the
         # encoder name lives in pretrain.checkpoint (e.g. "mae_pretrain_vit_base").
@@ -1936,9 +2226,9 @@ def main(
     elif not is_direct_model:
         # Native I-JEPA / Bootleg path: the predictor lives in the pretrain checkpoint.
         # (Probe/FT checkpoints only store the encoder and classifier head.) For third-party
-        # pretrains other than MAE this will hit the "not found" branch and fail at the
-        # RuntimeError below, which is the correct behaviour — TTT here needs either an
-        # I-JEPA-compatible predictor or the MAE decoder path above.
+        # pretrains other than MAE/Data2Vec this will hit the "not found" branch and fail
+        # at the RuntimeError below, which is the correct behaviour — TTT here needs
+        # either an I-JEPA-compatible predictor or one of the MAE / Data2Vec paths above.
         if os.path.isfile(pretrained_path):
             logger.info(f"Loading pretrain checkpoint for predictor: {pretrained_path}")
             pretrain_ckpt = torch.load(pretrained_path, map_location="cpu")
@@ -2096,6 +2386,21 @@ def main(
             logger.info("TTT-MAE: student.norm=Identity — installing pretrain LayerNorm for TTT loss path")
             student_encoder.norm = copy.deepcopy(mae_pretrain_norm).to(device)
         mae_ctx["pretrain_norm"] = None  # drop the reference; we have it on the student now
+    elif has_predictor and d2v_ctx is not None:
+        # TTT-Data2Vec: student from probe/FT encoder, decoder from data2vec
+        # ``_full`` pretrain checkpoint (already loaded into ``predictor``), and
+        # teacher is the frozen EMA encoder from ``d2v_ctx['teacher']``.
+        # Data2Vec's forward path uses ``encoder.norm`` BEFORE the transformer
+        # blocks (POST-norm convention), so the classification-time norm and the
+        # TTT-time norm are the same object — no swap needed.
+        logger.info("TTT-Data2Vec init: student <- encoder, decoder <- data2vec conv decoder, teacher <- EMA")
+        student_encoder = copy.deepcopy(encoder)
+        student_encoder.to(device)
+        teacher_encoder = d2v_ctx["teacher"]
+        # Remember the pre-block norm so classification runs through the same
+        # module the probe/FT head was trained against; for data2vec this is
+        # typically the real LayerNorm loaded from the checkpoint.
+        original_norm = getattr(student_encoder, "norm", None)
     elif has_predictor:
         if is_finetuned:
             # TTT on a fine-tuned checkpoint: adapt the FT encoder. The
@@ -2258,11 +2563,15 @@ def main(
             initial_predictor_state = copy.deepcopy(predictor.state_dict())
 
         # Create mask collator for TTT and resolve the pretrain-configured loss.
-        # MAE-mode TTT owns its own random masking + pixel MSE loss, so skip these.
+        # MAE- and Data2Vec-mode TTT own their own random masking + loss, so skip these.
         if mae_ctx is not None:
             mask_collator_ttt = None
             ttt_loss_fn = None
             ttt_loss_name = "mae_pixel_mse"
+        elif d2v_ctx is not None:
+            mask_collator_ttt = None
+            ttt_loss_fn = None
+            ttt_loss_name = "d2v_feature_mse"
         else:
             ttt_pretrain_config = pretrain_config if pretrain_config is not None else pt_config
             mask_collator_ttt = make_ttt_mask_collator(ttt_pretrain_config, resolution, patch_size)
@@ -2276,6 +2585,11 @@ def main(
         if mae_ctx is not None:
             logger.info(f"  mask_strategy=mae_random (ratio={mae_ctx['mask_ratio']})")
             logger.info(f"  norm_pix_loss={mae_ctx['norm_pix_loss']}")
+        elif d2v_ctx is not None:
+            logger.info(f"  mask_strategy=d2v_random (ratio={d2v_ctx['mask_ratio']})")
+            logger.info(
+                f"  target=teacher_top{d2v_ctx['average_top_k_layers']}" f"_instance_norm_per_layer_layer_norm_average"
+            )
         else:
             logger.info(f"  target_names={target_names}")
             logger.info(f"  target_standardization={target_standardization}")
@@ -2317,6 +2631,8 @@ def main(
         "classifier_codes": sorted(ck.get("classifier_code", "") for ck in classifiers_kwargs),
         "mae_mask_ratio": mae_ctx["mask_ratio"] if mae_ctx is not None else None,
         "mae_norm_pix_loss": mae_ctx["norm_pix_loss"] if mae_ctx is not None else None,
+        "d2v_mask_ratio": d2v_ctx["mask_ratio"] if d2v_ctx is not None else None,
+        "d2v_average_top_k_layers": d2v_ctx["average_top_k_layers"] if d2v_ctx is not None else None,
     }
 
     progress_checkpoint_path = os.path.join(folder, "ttt-checkpoint.pth.tar")
@@ -2579,6 +2895,7 @@ def main(
                 partial_state=cached_ttt_state,
                 progress_callback=on_progress,
                 mae_ctx=mae_ctx,
+                d2v_ctx=d2v_ctx,
             )
 
             if preempted:
