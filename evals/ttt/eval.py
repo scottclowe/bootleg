@@ -1565,6 +1565,11 @@ def evaluate_ttt_dataset(
     # line with the current image count and accuracy).
     log_interval = max(1, min(dataset_length // (world_size * 20), progress_interval))
     t_loop_start = time.time()
+    # For ETA, only count progress made in this session — `total_seen` and
+    # `running_total_samples` may have been restored from a resume checkpoint,
+    # but `t_loop_start` is "now", so dividing one by the other underestimates
+    # the per-image cost.
+    total_seen_at_start = total_seen
     loop_batches_processed = 0
 
     def _current_results():
@@ -1726,7 +1731,8 @@ def evaluate_ttt_dataset(
             # Elapsed measures the TTT loop only — excludes baseline eval and
             # model loading (which otherwise dominate the first print).
             elapsed = time.time() - t_loop_start
-            rate = elapsed / max(total_seen, 1)
+            session_seen = max(total_seen - total_seen_at_start, 1)
+            rate = elapsed / session_seen
             remaining = max(dataset_length - running_total_samples, 0)
             eta_s = int(rate * remaining)
             eta = f"{eta_s // 3600:d}h{(eta_s % 3600) // 60:02d}m"
