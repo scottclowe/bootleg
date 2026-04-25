@@ -1737,7 +1737,10 @@ def evaluate_ttt_dataset(
             eta_s = int(rate * remaining)
             eta = f"{eta_s // 3600:d}h{(eta_s % 3600) // 60:02d}m"
             pct = 100.0 * running_total_samples / dataset_length
-            acc_so_far = 100.0 * ttt_correct[0] / max(total_seen, 1) if n_classifiers > 0 else 0
+            # Single number across heads: FT has one classifier, probes have many
+            # heads (lr/wd sweep) — report the best so far so we get one value.
+            best_correct = max(ttt_correct) if n_classifiers > 0 else 0
+            acc_so_far = 100.0 * best_correct / max(total_seen, 1)
             logger.info(
                 f"  [{pct:5.1f}%] {running_total_samples}/{dataset_length} images, "
                 f"acc={acc_so_far:.2f}%, elapsed={elapsed:.0f}s, {rate:.2f}s/img, ETA={eta}"
