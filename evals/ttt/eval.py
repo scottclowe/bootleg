@@ -21,10 +21,13 @@ Reference: TTT-MAE (Gandelsman et al., NeurIPS 2022)
 """
 
 import copy
+import glob
+import json
 import logging
 import math
 import os
 import time
+import uuid
 
 try:
     os.environ["CUDA_VISIBLE_DEVICES"] = os.environ["SLURM_LOCALID"]
@@ -77,7 +80,7 @@ from evals.ttt.lora import (
 )
 from evals.ttt.lora import set_active_samples as set_lora_active_samples
 from src.datasets.api import IMAGENET_C_CORRUPTION_TYPES
-from src.datasets.image_dataset import make_image_dataloader
+from src.datasets.image_dataset import make_image_dataloader, make_image_dataset
 from src.masks.colornoise import MaskCollator as ColorNoiseMaskCollator
 from src.masks.cyclic import MaskCollator as CyclicMaskCollator
 from src.masks.inverseblock import MaskCollator as InverseBlockMaskCollator
@@ -1419,8 +1422,223 @@ def evaluate_baseline(
 
 
 # =========================================================================== #
+# Per-image results manifest (layout-independent resume)
+# =========================================================================== #
+#
+# The TTT eval is embarrassingly parallel by image: each test image is adapted,
+# classified, and discarded with no cross-image state. To make resume work
+# across changing world sizes / parallelism, we store progress as a per-image
+# manifest of "which dataset indices are done" rather than per-rank counters.
+#
+# Storage:
+#   ``{progress_dir}/per_image_results__{uuid}.jsonl``  — one file per worker
+#   process, exclusive writer. New uuid on every launch, so files accumulate
+#   across restarts and are unioned at read time. No shared writes ever.
+#
+#   ``{progress_dir}/migration_credit.json``  — sidecar written once when an
+#   in-flight legacy partial_state is migrated. Contributes a contiguous
+#   prefix of done indices and an aggregated correct-count to the totals.
+#
+# Each manifest line is a JSON record:
+#   ``{"idx": int, "correct": [int, ...], "loss": float|null}``
+# A reader tolerates a truncated trailing line (kill mid-write loses at most
+# one image, which gets re-done on the next launch).
+
+
+def _image_results_glob(progress_dir):
+    return sorted(glob.glob(os.path.join(progress_dir, "per_image_results__*.jsonl")))
+
+
+def _load_image_results(progress_dir):
+    """Read every per-worker manifest in ``progress_dir`` and return rows.
+
+    Tolerates a truncated trailing line in any one file (a crashed writer).
+    Returns a list of dicts; later callers de-dup by ``idx``.
+    """
+    rows = []
+    for path in _image_results_glob(progress_dir):
+        try:
+            with open(path, "r") as f:
+                for line in f:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        rows.append(json.loads(line))
+                    except json.JSONDecodeError:
+                        # Last line of a crashed writer; skip silently.
+                        continue
+        except OSError:
+            continue
+    return rows
+
+
+def _load_migration_credit(progress_dir):
+    """Return the migration sidecar dict or ``None`` if absent."""
+    path = os.path.join(progress_dir, "migration_credit.json")
+    if not os.path.exists(path):
+        return None
+    try:
+        with open(path, "r") as f:
+            return json.load(f)
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
+def _write_migration_credit(progress_dir, bulk_count, bulk_correct):
+    """Write the migration sidecar once, after observing legacy partial_state."""
+    os.makedirs(progress_dir, exist_ok=True)
+    path = os.path.join(progress_dir, "migration_credit.json")
+    payload = {
+        "bulk_count": int(bulk_count),
+        "bulk_correct": [int(c) for c in bulk_correct],
+        # ``head`` means: the bulk corresponds to dataset indices [0, bulk_count).
+        # Valid for shuffle=False eval, which is what TTT uses.
+        "bulk_indices_consumed_from": "head",
+    }
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(payload, f)
+    os.replace(tmp, path)
+
+
+def _open_image_results_writer(progress_dir):
+    """Create + open this worker's exclusive manifest file in append mode.
+
+    Returns a line-buffered text file handle. The caller should ``close()``
+    when done with the dataset.
+    """
+    os.makedirs(progress_dir, exist_ok=True)
+    path = os.path.join(progress_dir, f"per_image_results__{uuid.uuid4().hex}.jsonl")
+    # buffering=1 → line-buffered. Each ``write(line)`` is flushed on '\n'.
+    return open(path, "a", buffering=1)
+
+
+def _write_image_result(writer, idx, correct, loss):
+    """Append one record to the worker's manifest. ``correct`` is a list[int]."""
+    record = {"idx": int(idx), "correct": [int(c) for c in correct]}
+    if loss is not None and not (isinstance(loss, float) and math.isnan(loss)):
+        record["loss"] = float(loss)
+    writer.write(json.dumps(record))
+    writer.write("\n")
+    writer.flush()
+
+
+def _aggregate_results(progress_dir, n_classifiers):
+    """Collapse manifest + migration credit into one total per classifier.
+
+    Returns
+    -------
+    correct_per_classifier : list[int] of length ``n_classifiers``
+    total_count            : int
+    losses                 : list[float]   — only over rows that recorded a loss
+    """
+    rows = _load_image_results(progress_dir)
+    seen = {}
+    losses = []
+    for r in rows:
+        idx = r.get("idx")
+        if idx is None:
+            continue
+        # If two workers somehow processed the same idx (e.g. resumed before the
+        # done-set update), keep the first record we see — they should agree.
+        if idx in seen:
+            continue
+        seen[idx] = r
+        if "loss" in r and r["loss"] is not None:
+            losses.append(float(r["loss"]))
+    correct = [0] * n_classifiers
+    for r in seen.values():
+        c = r.get("correct", [])
+        for ci in range(min(n_classifiers, len(c))):
+            correct[ci] += int(c[ci])
+    total = len(seen)
+
+    credit = _load_migration_credit(progress_dir)
+    if credit is not None:
+        total += int(credit.get("bulk_count", 0))
+        bc = credit.get("bulk_correct", [])
+        for ci in range(min(n_classifiers, len(bc))):
+            correct[ci] += int(bc[ci])
+    return correct, total, losses
+
+
+def _done_indices(progress_dir, dataset_length):
+    """Return the set of dataset indices already accounted for on disk."""
+    done = set()
+    for r in _load_image_results(progress_dir):
+        idx = r.get("idx")
+        if isinstance(idx, int) and 0 <= idx < dataset_length:
+            done.add(idx)
+    credit = _load_migration_credit(progress_dir)
+    if credit is not None:
+        bulk = int(credit.get("bulk_count", 0))
+        # ``bulk_indices_consumed_from == "head"`` means [0, bulk_count).
+        if credit.get("bulk_indices_consumed_from", "head") == "head":
+            done.update(range(min(bulk, dataset_length)))
+        else:
+            raise ValueError(f"Unsupported migration mode: {credit.get('bulk_indices_consumed_from')}")
+    return done
+
+
+# =========================================================================== #
 # TTT Dataset Evaluation
 # =========================================================================== #
+
+
+class _IndexedSubset(torch.utils.data.Dataset):
+    """Subset wrapper that also returns each sample's original dataset index.
+
+    Used so the TTT loop can record per-image manifest rows keyed by absolute
+    dataset index regardless of how ``indices`` is sharded across processes.
+    """
+
+    def __init__(self, base, indices):
+        self.base = base
+        self.indices = list(indices)
+
+    def __len__(self):
+        return len(self.indices)
+
+    def __getitem__(self, i):
+        idx = self.indices[i]
+        x, y = self.base[idx]
+        return x, y, idx
+
+
+def _build_pending_loader(
+    dataset_name,
+    transform,
+    batch_size,
+    num_workers,
+    root_path,
+    image_folder,
+    pending_indices,
+):
+    """Build a DataLoader over an explicit list of dataset indices.
+
+    Returns ``(loader, full_dataset_length)``. Sequential, no shuffling, no
+    distributed sampler — sharding has already happened upstream by slicing
+    ``pending_indices`` per rank.
+    """
+    base = make_image_dataset(
+        transform=transform,
+        dataset_name=dataset_name,
+        root_path=root_path,
+        image_folder=image_folder,
+        training=False,
+    )
+    indexed = _IndexedSubset(base, pending_indices)
+    loader = torch.utils.data.DataLoader(
+        indexed,
+        batch_size=batch_size,
+        shuffle=False,
+        num_workers=num_workers,
+        pin_memory=True,
+        drop_last=False,
+        persistent_workers=False,
+    )
+    return loader, len(base)
 
 
 def evaluate_ttt_dataset(
@@ -1451,10 +1669,10 @@ def evaluate_ttt_dataset(
     amp_dtype,
     remove_final_norm,
     original_norm,
+    progress_dir,
     loss_fn=F.mse_loss,
     normalization=None,
     class_indices=None,
-    partial_state=None,
     progress_callback=None,
     progress_interval=50,
     mae_ctx=None,
@@ -1463,55 +1681,37 @@ def evaluate_ttt_dataset(
     """
     Run TTT adaptation over an entire dataset.
 
+    Resume + multi-process parallelism are handled via the per-image manifest
+    in ``progress_dir`` (see the manifest section above). Each rank/process
+    reads the manifest at start to determine which dataset indices remain,
+    takes its slice via ``pending[rank::world_size]``, and writes one row per
+    completed image to its own exclusive ``per_image_results__{uuid}.jsonl``.
+    No cross-rank communication during the loop; final accuracies are
+    aggregated from disk.
+
     Parameters
     ----------
-    student_encoder : nn.Module
-    predictor : nn.Module
-    teacher_encoder : nn.Module
-    classifiers : list of nn.Module
-    classifiers_kwargs : list of dict
-    initial_encoder_state : dict
-    initial_predictor_state : dict
-    mask_collator : MaskCollator
-    target_names : list of list of str
-    target_standardization : str
-    multitarget_standardization : bool
-    target_combine_method : str
-    target_combine_standardization : str
-    num_global_targets : int
-    target_reg_tokens : bool
-    ttt_config : dict
-    device : torch.device
-    dataset_name : str
-    root_path : str
-    image_folder : str or None
-    resolution : int
-    world_size : int
-    rank : int
-    num_workers : int
-    amp_dtype : torch.dtype or None
-    remove_final_norm : bool
-    original_norm : nn.Module
-    normalization : str or None
-    class_indices : list of int, optional
-    partial_state : dict, optional
-        Resume state from a prior preempted run. When provided, the loop
-        skips up to and including ``partial_state["batch_idx"]`` and restores
-        accumulated counters.
+    progress_dir : str
+        Directory holding the per-image manifest and migration sidecar. Must
+        be unique per (job, dataset) so that distinct datasets don't share a
+        done-set. Created on demand.
     progress_callback : callable, optional
-        Called every ``progress_interval`` images with a state dict. May return
-        True to signal that the caller has requested a requeue (in which case
-        this function returns early with partial results and ``preempted=True``).
+        Called every ``progress_interval`` batches with a small state dict
+        ``{time_per_batch, remaining_samples, dataset_length}``. May return
+        True to signal that the caller has requested a requeue, in which
+        case this function returns early with ``preempted=True``. The
+        manifest on disk is up to date through the previously processed
+        batch.
     progress_interval : int
-        Image-count interval between ``progress_callback`` invocations.
+        Batch-count interval between ``progress_callback`` invocations.
 
     Returns
     -------
     results : dict
         Keyed by classifier_code with {"ttt": float accuracy}. Partial if
-        preempted.
+        preempted (reflects the manifest at the moment of return).
     mean_ttt_loss : float
-        Mean TTT loss across all images processed so far.
+        Mean TTT loss across all images recorded in the manifest.
     preempted : bool
         True if ``progress_callback`` signalled a requeue; caller should
         propagate this upward and exit ``main`` without marking the dataset
@@ -1524,72 +1724,78 @@ def evaluate_ttt_dataset(
     if samples_per_batch < 1:
         raise ValueError(f"samples_per_batch must be >=1, got {samples_per_batch}")
 
-    _, data_loader, _ = make_image_dataloader(
-        dataset_name=dataset_name,
-        transform=transform,
-        batch_size=samples_per_batch,  # >1 only for LoRA; each "batch" of S images adapts in parallel
-        num_workers=num_workers,
-        world_size=world_size,
-        rank=rank,
-        root_path=root_path,
-        image_folder=image_folder,
-        training=False,
-        drop_last=False,
-        persistent_workers=False,
-    )
-
     for c in classifiers:
         c.eval()
 
     n_classifiers = len(classifiers)
-    dataset_length = len(data_loader.dataset)
 
-    if partial_state is not None:
-        ttt_correct = list(partial_state["ttt_correct"])
-        total_seen = int(partial_state["total_seen"])
-        all_mean_losses = list(partial_state.get("all_mean_losses", []))
-        running_total_samples = int(partial_state["running_total_samples"])
-        start_batch_idx = int(partial_state["batch_idx"]) + 1
-        logger.info(
-            f"  Resuming TTT at image {running_total_samples}/{dataset_length} " f"(batch_idx={start_batch_idx})"
-        )
-    else:
-        ttt_correct = [0] * n_classifiers
-        total_seen = 0
-        all_mean_losses = []
-        running_total_samples = 0
-        start_batch_idx = 0
+    # Build the full dataset once (cheap — just metadata) to learn the length,
+    # then compute this rank's pending shard from the manifest.
+    base_for_len = make_image_dataset(
+        transform=transform,
+        dataset_name=dataset_name,
+        root_path=root_path,
+        image_folder=image_folder,
+        training=False,
+    )
+    dataset_length = len(base_for_len)
+    del base_for_len
 
-    # Log at ~20 points across the dataset, but at least as often as the
-    # checkpoint/time-check (so every save line is preceded by a progress
-    # line with the current image count and accuracy).
-    log_interval = max(1, min(dataset_length // (world_size * 20), progress_interval))
-    t_loop_start = time.time()
-    # For ETA, only count progress made in this session — `total_seen` and
-    # `running_total_samples` may have been restored from a resume checkpoint,
-    # but `t_loop_start` is "now", so dividing one by the other underestimates
-    # the per-image cost.
-    total_seen_at_start = total_seen
-    loop_batches_processed = 0
+    done_idx = _done_indices(progress_dir, dataset_length)
+    pending_all = sorted(set(range(dataset_length)) - done_idx)
+    my_pending = pending_all[rank::world_size]
+
+    logger.info(
+        f"  TTT manifest: {len(done_idx)}/{dataset_length} done; "
+        f"rank {rank}/{world_size} owns {len(my_pending)} of {len(pending_all)} pending"
+    )
 
     def _current_results():
-        mean_loss = float(np.mean(all_mean_losses)) if all_mean_losses else 0.0
+        correct, total, losses = _aggregate_results(progress_dir, n_classifiers)
+        mean_loss = float(np.mean(losses)) if losses else 0.0
         out = {}
         for ci in range(n_classifiers):
             code = classifiers_kwargs[ci].get("classifier_code", f"classifier_{ci}")
-            out[code] = {"ttt": 100.0 * ttt_correct[ci] / max(total_seen, 1)}
+            out[code] = {"ttt": 100.0 * correct[ci] / max(total, 1)}
         return out, mean_loss
 
-    for batch_idx, (imgs, labels) in enumerate(data_loader):
-        if batch_idx < start_batch_idx:
-            continue
+    if not my_pending:
+        # Nothing left for this rank to do; aggregate from disk and return.
+        results, mean_ttt_loss = _current_results()
+        return results, mean_ttt_loss, False
+
+    data_loader, _ = _build_pending_loader(
+        dataset_name=dataset_name,
+        transform=transform,
+        batch_size=samples_per_batch,
+        num_workers=num_workers,
+        root_path=root_path,
+        image_folder=image_folder,
+        pending_indices=my_pending,
+    )
+
+    # Open this worker's exclusive manifest writer.
+    results_writer = _open_image_results_writer(progress_dir)
+    logger.info(f"  TTT manifest writer: {results_writer.name}")
+
+    # Log at ~20 points across this rank's pending slice, but at least as
+    # often as the progress callback (so every save line is preceded by a
+    # progress line with the current image count and accuracy).
+    log_interval = max(1, min(len(my_pending) // 20 if len(my_pending) >= 20 else 1, progress_interval))
+    t_loop_start = time.time()
+    loop_batches_processed = 0
+    session_seen = 0  # images this rank has processed this session
+    session_correct = [0] * n_classifiers  # for the in-session log line only
+
+    for batch_idx, (imgs, labels, idxs) in enumerate(data_loader):
         imgs = imgs.to(device, non_blocking=True)
         labels = labels.to(device, non_blocking=True)
+        # ``idxs`` arrives as a tensor of length S_actual.
+        idxs_list = [int(i) for i in idxs.tolist()]
 
         if use_lora:
             # LoRA path: adapt S samples simultaneously. The encoder+predictor main
             # weights never change — ttt_adapt_batch resets LoRA adapters internally.
-            S_actual = imgs.shape[0]
             if mae_ctx is not None:
                 per_classifier_correct, ttt_losses = ttt_adapt_batch_mae(
                     imgs=imgs,
@@ -1651,7 +1857,6 @@ def evaluate_ttt_dataset(
             predictor.requires_grad_(True)
 
             # Adapt and classify
-            S_actual = 1
             if mae_ctx is not None:
                 per_classifier_correct, ttt_losses = ttt_adapt_one_image_mae(
                     img=imgs,
@@ -1703,67 +1908,68 @@ def evaluate_ttt_dataset(
                     class_indices=class_indices,
                 )
 
-        if ttt_losses:
-            all_mean_losses.append(np.mean(ttt_losses))
-
-        # Gather results across ranks
+        # Per-sample correctness, shape: list-of-classifiers × list-of-samples.
+        # In the non-LoRA path each ``per_classifier_correct[ci]`` is a Python
+        # int; coerce to a single-element list for uniform handling.
+        per_sample_correct = []
         for ci in range(n_classifiers):
-            if use_lora:
-                # per-sample list of length S_actual
-                correct_tensor = torch.tensor(per_classifier_correct[ci], device=device, dtype=torch.int64)
+            cc = per_classifier_correct[ci]
+            if isinstance(cc, (list, tuple)):
+                per_sample_correct.append([int(x) for x in cc])
             else:
-                correct_tensor = torch.tensor([per_classifier_correct[ci]], device=device)
-            if world_size > 1:
-                all_correct = concat_all_gather(correct_tensor)
-                real_samples = min(len(all_correct), dataset_length - running_total_samples)
-                ttt_correct[ci] += int(all_correct[:real_samples].sum())
-            else:
-                ttt_correct[ci] += int(correct_tensor.sum())
+                per_sample_correct.append([int(cc)])
 
-        if world_size > 1:
-            real_samples = min(world_size * S_actual, dataset_length - running_total_samples)
+        # Per-sample loss attribution. ``ttt_losses`` is the loss timeline
+        # across the inner SGD steps for THIS batch, not a per-sample value;
+        # we record the final-step loss for every sample in the batch.
+        if ttt_losses:
+            final_loss = float(ttt_losses[-1])
         else:
-            real_samples = S_actual
-        running_total_samples += real_samples
-        total_seen += real_samples
+            final_loss = None
+
+        # Append one manifest row per processed image.
+        for s, idx_global in enumerate(idxs_list):
+            row_correct = [per_sample_correct[ci][s] for ci in range(n_classifiers)]
+            _write_image_result(results_writer, idx_global, row_correct, final_loss)
+            session_seen += 1
+            for ci in range(n_classifiers):
+                session_correct[ci] += row_correct[ci]
 
         if batch_idx % log_interval == 0 and rank == 0:
             # Elapsed measures the TTT loop only — excludes baseline eval and
             # model loading (which otherwise dominate the first print).
             elapsed = time.time() - t_loop_start
-            session_seen = max(total_seen - total_seen_at_start, 1)
-            rate = elapsed / session_seen
-            remaining = max(dataset_length - running_total_samples, 0)
+            rate = elapsed / max(session_seen, 1)
+            remaining = max(len(my_pending) - session_seen, 0)
             eta_s = int(rate * remaining)
             eta = f"{eta_s // 3600:d}h{(eta_s % 3600) // 60:02d}m"
-            pct = 100.0 * running_total_samples / dataset_length
-            # Single number across heads: FT has one classifier, probes have many
-            # heads (lr/wd sweep) — report the best so far so we get one value.
-            best_correct = max(ttt_correct) if n_classifiers > 0 else 0
-            acc_so_far = 100.0 * best_correct / max(total_seen, 1)
+            # Aggregate across all ranks/processes and the migration credit
+            # for the headline number; this is the only place we touch disk
+            # mid-loop, so keep it inside the rank-0 throttled block.
+            agg_correct, agg_total, _ = _aggregate_results(progress_dir, n_classifiers)
+            pct = 100.0 * agg_total / dataset_length if dataset_length else 0.0
+            best_correct = max(agg_correct) if n_classifiers > 0 else 0
+            acc_so_far = 100.0 * best_correct / max(agg_total, 1)
             logger.info(
-                f"  [{pct:5.1f}%] {running_total_samples}/{dataset_length} images, "
+                f"  [{pct:5.1f}%] {agg_total}/{dataset_length} images, "
                 f"acc={acc_so_far:.2f}%, elapsed={elapsed:.0f}s, {rate:.2f}s/img, ETA={eta}"
             )
 
         loop_batches_processed += 1
         if progress_callback is not None and loop_batches_processed % progress_interval == 0:
             time_per_batch = (time.time() - t_loop_start) / loop_batches_processed
-            remaining_samples = max(dataset_length - running_total_samples, 0)
+            remaining_samples_local = max(len(my_pending) - session_seen, 0)
             state = {
-                "batch_idx": batch_idx,
-                "ttt_correct": list(ttt_correct),
-                "total_seen": total_seen,
-                "all_mean_losses": list(all_mean_losses),
-                "running_total_samples": running_total_samples,
                 "time_per_batch": time_per_batch,
-                "remaining_samples": remaining_samples,
+                "remaining_samples": remaining_samples_local,
                 "dataset_length": dataset_length,
             }
             if progress_callback(state):
+                results_writer.close()
                 results, mean_loss = _current_results()
                 return results, mean_loss, True
 
+    results_writer.close()
     results, mean_ttt_loss = _current_results()
     return results, mean_ttt_loss, False
 
@@ -2797,12 +3003,37 @@ def main(
         """Run baseline + TTT adaptation on one dataset.
 
         Returns (ds_results, preempted). If preempted=True, caller must exit
-        main() after persisting progress (partial state is already saved in
-        ``partial_progress[result_key]``).
+        main() after persisting progress. Per-image TTT progress lives in the
+        per-worker manifest under ``ttt_progress/{result_key}/``; baseline
+        results live in ``partial_progress[result_key]``.
         """
         prior = partial_progress.get(result_key, {}) or {}
         cached_baseline = prior.get("baseline_results")
         cached_ttt_state = prior.get("ttt_state")
+
+        # Per-dataset manifest dir. All ranks/workers for this dataset share
+        # this dir; each writes its own UUID-named ``per_image_results__*.jsonl``.
+        progress_dir = os.path.join(folder, "ttt_progress", result_key)
+
+        # One-time migration from pre-manifest checkpoints. If a prior run was
+        # preempted mid-TTT under the old per-rank-counter scheme, replay its
+        # aggregated counts as a single ``migration_credit.json`` so the new
+        # manifest path inherits them. Safe to retry: writes are atomic and
+        # the same input produces the same file.
+        if cached_ttt_state is not None and rank == 0 and not _image_results_glob(progress_dir):
+            rts = cached_ttt_state.get("running_total_samples")
+            tc = cached_ttt_state.get("ttt_correct")
+            if rts and tc:
+                _write_migration_credit(progress_dir, int(rts), [int(c) for c in tc])
+                logger.info(
+                    f"  Migrated legacy ttt_state for {result_key}: "
+                    f"credited {int(rts)} images from prior partial run."
+                )
+        if dist.is_initialized():
+            dist.barrier()
+        # Drop the legacy field — manifest + migration credit fully replace it.
+        if cached_ttt_state is not None and "ttt_state" in prior:
+            partial_progress[result_key] = {k: v for k, v in prior.items() if k != "ttt_state"}
 
         ds_results = {}
 
@@ -2830,10 +3061,7 @@ def main(
                 class_indices=ds_class_indices,
             )
             # Persist baseline so a mid-TTT preemption doesn't re-run it.
-            partial_progress[result_key] = {
-                "baseline_results": baseline_results,
-                "ttt_state": cached_ttt_state,
-            }
+            partial_progress[result_key] = {"baseline_results": baseline_results}
             save_progress_checkpoint(snapshot_state())
 
         for code, metrics in baseline_results.items():
@@ -2845,22 +3073,14 @@ def main(
             logger.info(f"  Running TTT adaptation on {eval_ds_name}...")
 
             def on_progress(ttt_state):
-                # Persist mid-run TTT counters, then decide whether to requeue.
-                partial_progress[result_key] = {
-                    "baseline_results": baseline_results,
-                    "ttt_state": {
-                        "batch_idx": ttt_state["batch_idx"],
-                        "ttt_correct": ttt_state["ttt_correct"],
-                        "total_seen": ttt_state["total_seen"],
-                        "all_mean_losses": ttt_state["all_mean_losses"],
-                        "running_total_samples": ttt_state["running_total_samples"],
-                    },
-                }
-                save_progress_checkpoint(snapshot_state())
+                # Per-image rows are written by the worker into the manifest;
+                # this callback only exists so the rank-0 timeout check can
+                # decide whether to requeue.
                 if timeout is None:
                     return False
                 time_per_batch = ttt_state.get("time_per_batch", 0.0)
-                remaining_batches = max(1, math.ceil(ttt_state.get("remaining_samples", 0) / max(world_size, 1)))
+                remaining_samples = ttt_state.get("remaining_samples", 0)
+                remaining_batches = max(1, math.ceil(remaining_samples / max(samples_per_batch, 1)))
                 return check_time_and_requeue(
                     timeout,
                     time_per_batch,
@@ -2898,10 +3118,10 @@ def main(
                 amp_dtype=amp_dtype,
                 remove_final_norm=remove_final_norm,
                 original_norm=original_norm,
+                progress_dir=progress_dir,
                 loss_fn=ttt_loss_fn,
                 normalization=normalization,
                 class_indices=ds_class_indices,
-                partial_state=cached_ttt_state,
                 progress_callback=on_progress,
                 mae_ctx=mae_ctx,
                 d2v_ctx=d2v_ctx,
