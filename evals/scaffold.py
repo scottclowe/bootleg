@@ -19,6 +19,42 @@ logger = logging.getLogger()
 _GLOBAL_T0 = time.time()
 
 
+# Per-model-size process-per-GPU defaults for TTT. The TTT loop is
+# launch-latency-bound for smaller models, so multiple processes time-slice the
+# GPU well; larger models max out memory at lower replica counts.
+_TTT_REPLICAS_PER_GPU_BY_SIZE = {
+    "vits": 5,
+    "vitb": 3,
+    "vitl": 2,
+    "vith": 1,
+    "vitg": 1,
+}
+
+
+def derive_default_replicas_per_gpu(pretrained_checkpoint, eval_name):
+    """Pick a replicas-per-GPU default from the model size in the checkpoint path.
+
+    Only TTT gets >1; other evals run one process per GPU. Returns 1 when the
+    model size can't be inferred (e.g. third-party with non-standard naming).
+    Pattern matches both the in-house ``checkpoints_vit{s,b,l,h}-*`` layout and
+    common third-party names (``vit_small``, ``vits16``, etc.).
+    """
+    if eval_name != "ttt" or not pretrained_checkpoint:
+        return 1
+    s = pretrained_checkpoint.lower()
+    patterns = [
+        (("vits16", "vit_small", "checkpoints_vits"), _TTT_REPLICAS_PER_GPU_BY_SIZE["vits"]),
+        (("vitb16", "vit_base", "checkpoints_vitb"), _TTT_REPLICAS_PER_GPU_BY_SIZE["vitb"]),
+        (("vitl16", "vit_large", "checkpoints_vitl"), _TTT_REPLICAS_PER_GPU_BY_SIZE["vitl"]),
+        (("vith16", "vit_huge", "checkpoints_vith"), _TTT_REPLICAS_PER_GPU_BY_SIZE["vith"]),
+        (("vitg", "vit_giant"), _TTT_REPLICAS_PER_GPU_BY_SIZE["vitg"]),
+    ]
+    for keys, n in patterns:
+        if any(k in s for k in keys):
+            return n
+    return 1
+
+
 def check_time_and_requeue(
     timeout,
     time_step,

@@ -20,6 +20,7 @@ import yaml
 
 DIRNAME = os.path.dirname(os.path.dirname(os.path.abspath(getsourcefile(lambda: 0))))
 sys.path.insert(0, DIRNAME)
+from evals.scaffold import derive_default_replicas_per_gpu
 from evals.scaffold import main as eval_main
 from src.slurm_node_tracker import (
     NodeFailureTracker,
@@ -56,6 +57,16 @@ parser.add_argument("--partition", type=str, help="cluster partition to submit j
 parser.add_argument("--time", type=int, default=4300, help="time in minutes to run job")
 parser.add_argument("--nodes", type=int, default=1, help="num. nodes to request for job")
 parser.add_argument("--tasks-per-node", type=int, default=1, help="num. procs to per node")
+parser.add_argument(
+    "--replicas-per-gpu",
+    type=int,
+    default=None,
+    help=(
+        "Number of processes to share each GPU (multiplies --tasks-per-node while "
+        "keeping gpus_per_node fixed). Default: model-size-aware for TTT "
+        "(vits=5, vitb=3, vitl=2; inferred from --pretrained-checkpoint), 1 elsewhere."
+    ),
+)
 group = parser.add_mutually_exclusive_group()
 group.add_argument("--mem", "--mem-per-node", type=str, help="memory per node to request for job")
 group.add_argument("--mem-per-gpu", type=str, help="memory per gpu to request for job")
@@ -276,6 +287,23 @@ def launch_evals():
             configs += [_params]
     logger.info(f"Loaded {len(configs)} config files")
     logger.info(f"Running all jobs with {nodes=} / {tasks_per_node=}")
+
+    # Per-GPU replica multiplier: keep gpus_per_node = tasks_per_node (one
+    # GPU per "rank slot"), but ask SLURM for replicas_per_gpu × tasks_per_node
+    # processes. The eval module maps SLURM_LOCALID -> GPU via modulo so the
+    # extra ranks share the existing GPU set.
+    replicas_per_gpu = args.replicas_per_gpu
+    if replicas_per_gpu is None:
+        replicas_per_gpu = derive_default_replicas_per_gpu(args.pretrained_checkpoint, configs[0].get("eval_name"))
+    if replicas_per_gpu < 1:
+        raise ValueError(f"--replicas-per-gpu must be >=1, got {replicas_per_gpu}")
+    gpus_per_node = tasks_per_node
+    total_tasks_per_node = tasks_per_node * replicas_per_gpu
+    if replicas_per_gpu > 1:
+        logger.info(
+            f"Multi-replica per GPU enabled: {replicas_per_gpu} replicas/GPU "
+            f"-> {total_tasks_per_node} SLURM tasks across {gpus_per_node} GPUs/node."
+        )
     # ---------------------------------------------------------------------- #
 
     # ---------------------------------------------------------------------- #
@@ -323,9 +351,9 @@ def launch_evals():
         name=job_name,
         slurm_partition=args.partition,
         nodes=nodes,
-        tasks_per_node=tasks_per_node,
+        tasks_per_node=total_tasks_per_node,
         cpus_per_task=args.cpus_per_task,
-        gpus_per_node=args.tasks_per_node if args.gres is None else None,
+        gpus_per_node=gpus_per_node if args.gres is None else None,
         slurm_gres=args.gres,
         mem_per_node=args.mem,
         mem_per_gpu=args.mem_per_gpu,

@@ -30,7 +30,11 @@ import time
 import uuid
 
 try:
-    os.environ["CUDA_VISIBLE_DEVICES"] = os.environ["SLURM_LOCALID"]
+    # Map SLURM_LOCALID -> GPU id, using modulo to fold multi-replica-per-GPU
+    # tasks down onto the available physical GPUs (replicas_per_gpu > 1 in TTT).
+    _local = int(os.environ["SLURM_LOCALID"])
+    _gpus = int(os.environ.get("SLURM_GPUS_ON_NODE", os.environ.get("SLURM_GPUS_PER_NODE", "1")))
+    os.environ["CUDA_VISIBLE_DEVICES"] = str(_local % max(_gpus, 1))
 except Exception:
     pass
 

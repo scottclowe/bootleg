@@ -16,6 +16,7 @@ import yaml
 
 DIRNAME = os.path.dirname(os.path.dirname(os.path.abspath(getsourcefile(lambda: 0))))
 sys.path.insert(0, DIRNAME)
+from evals.scaffold import derive_default_replicas_per_gpu
 from evals.scaffold import main as eval_main
 from src.utils.distributed import init_distributed
 
@@ -32,6 +33,15 @@ parser.add_argument(
     "--vtab-dataset",
     type=str,
     help="VTAB task name (e.g., 'cifar100', 'dtd', 'clevr_count'). Overrides data.dataset_name to vtab/{name}.",
+)
+parser.add_argument(
+    "--replicas-per-gpu",
+    type=int,
+    default=None,
+    help=(
+        "Number of processes to spawn per --devices entry. Default: model-size-aware "
+        "for TTT (vits=5, vitb=3, vitl=2; inferred from --pretrained-checkpoint), 1 elsewhere."
+    ),
 )
 
 
@@ -84,16 +94,28 @@ def process_main(
 
 if __name__ == "__main__":
     args = parser.parse_args()
-    num_gpus = len(args.devices)
+
+    replicas = args.replicas_per_gpu
+    if replicas is None:
+        with open(args.fname, "r") as _y:
+            _cfg = yaml.safe_load(_y) or {}
+        replicas = derive_default_replicas_per_gpu(args.pretrained_checkpoint, _cfg.get("eval_name"))
+    if replicas < 1:
+        raise ValueError(f"--replicas-per-gpu must be >=1, got {replicas}")
+    expanded_devices = [d for d in args.devices for _ in range(replicas)]
+    num_procs = len(expanded_devices)
+    if replicas > 1:
+        print(f"Spawning {replicas} processes per device -> {num_procs} total processes on {expanded_devices}")
+
     mp.set_start_method("spawn")
-    for rank in range(num_gpus):
+    for rank in range(num_procs):
         mp.Process(
             target=process_main,
             args=(
                 rank,
                 args.fname,
-                num_gpus,
-                args.devices,
+                num_procs,
+                expanded_devices,
                 args.pretrained_checkpoint,
                 args.third_party_checkpoint,
                 args.vtab_dataset,
