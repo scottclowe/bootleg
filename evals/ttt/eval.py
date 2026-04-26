@@ -1760,7 +1760,11 @@ def evaluate_ttt_dataset(
         return out, mean_loss
 
     if not my_pending:
-        # Nothing left for this rank to do; aggregate from disk and return.
+        # Nothing left for this rank to do; wait for any working ranks to flush
+        # their last writes (otherwise the barrier at the end of the working
+        # ranks' loop would deadlock), then aggregate from disk and return.
+        if dist.is_initialized():
+            dist.barrier()
         results, mean_ttt_loss = _current_results()
         return results, mean_ttt_loss, False
 
@@ -1970,6 +1974,11 @@ def evaluate_ttt_dataset(
                 return results, mean_loss, True
 
     results_writer.close()
+    # Sync ranks so the final aggregation sees every rank's flushed manifest.
+    # Without this, an early-finishing rank could report a stale headline count
+    # to wandb (the on-disk manifest is still correct).
+    if dist.is_initialized():
+        dist.barrier()
     results, mean_ttt_loss = _current_results()
     return results, mean_ttt_loss, False
 
