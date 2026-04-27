@@ -15,7 +15,7 @@ data:
 ttt:
   num_steps: 20            # SGD steps per (batch of) test image(s)
   ttt_batch_size: 16       # masked copies per image (inner batch)
-  lr: 0.005                # SGD learning rate — will likely need retuning for LoRA
+  lr_ref: 0.08             # base LR; effective lr = lr_ref * ttt_batch_size / 256 (=> 5e-3 at bs=16; will likely need retuning for LoRA)
   momentum: 0.9
   weight_decay: 0.2
   adapt_params: lora       # per-sample LoRA residuals; main weights stay frozen

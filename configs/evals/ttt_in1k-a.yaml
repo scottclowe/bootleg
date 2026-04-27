@@ -15,7 +15,7 @@ data:
 ttt:
   num_steps: 20            # SGD steps per test image
   ttt_batch_size: 128      # masked copies per image (inner batch); TTT-MAE recipe
-  lr: 0.005                # SGD lr; matches TTT-MAE blr=1e-2 x bs=128/256
+  lr_ref: 0.01            # base LR; effective lr = lr_ref * ttt_batch_size / 256 (matches TTT-MAE blr=1e-2 -> 5e-3 at bs=128)
   momentum: 0.9
   weight_decay: 0.0        # upstream SGD ctor drops wd kwarg, so released runs use 0
   adapt_params: all        # encoder + decoder/predictor; matches paper §4.1 (vs 'encoder' = decoder frozen)

@@ -37,7 +37,7 @@ Hyperparameter        | Argparse default               | README recipe          
 ----------------------|--------------------------------|----------------------------|-----------
 ``num_steps``         | ``steps_per_example=1`` L50    | ``steps_per_example 20`` L94 | 20
 ``ttt_batch_size``    | ``batch_size=256`` L59         | ``batch_size 128`` L93     | 128
-``lr`` (effective)    | ``blr=1e-3 × bs/256 = 1e-3``   | ``blr=1e-2 × 128/256 = 5e-3`` L96 | 5e-3
+``lr_ref`` (=blr)     | ``blr=1e-3`` -> lr=1e-3 @bs256 | ``blr=1e-2`` L96 -> lr=5e-3 @bs128 | 1e-2 -> 5e-3 @bs128
 ``momentum``          | ``optimizer_momentum=0.9`` L75 | inherits default           | 0.9
 ``weight_decay`` ⚠    | ``weight_decay=0.05`` L53      | ``weight_decay 0.2`` L64   | 0.2
 ``adapt_params`` ⚠    | ``finetune_mode='encoder'`` L39 | ``finetune_mode 'encoder'`` L105 | encoder+decoder+cls+mask
@@ -2280,7 +2280,11 @@ def main(
     args_ttt = args_eval.setdefault("ttt", {})
     ttt_num_steps = args_ttt["num_steps"] = args_ttt.get("num_steps", 20)
     ttt_batch_size = args_ttt["ttt_batch_size"] = args_ttt.get("ttt_batch_size", 16)
-    ttt_lr = args_ttt["lr"] = args_ttt.get("lr", 0.005)
+    # LR scaled by ttt_batch_size / 256 from a base reference, mirroring the
+    # MAE/BEiT/DeiT/finetune convention. Upstream TTT-MAE uses blr=1e-2 at
+    # bs=128, giving the recipe's effective lr of 5e-3.
+    ttt_lr_ref = args_ttt["lr_ref"] = args_ttt.get("lr_ref", 0.01)
+    ttt_lr = args_ttt["lr"] = ttt_lr_ref * ttt_batch_size / 256
     ttt_momentum = args_ttt["momentum"] = args_ttt.get("momentum", 0.9)
     ttt_weight_decay = args_ttt["weight_decay"] = args_ttt.get("weight_decay", 0.2)
     ttt_adapt_params = args_ttt["adapt_params"] = args_ttt.get("adapt_params", "all")
@@ -2976,7 +2980,10 @@ def main(
             ttt_loss_fn, ttt_loss_name = resolve_ttt_loss_fn(ttt_pretrain_config)
 
         logger.info(f"TTT config: num_steps={ttt_num_steps}, ttt_batch_size={ttt_batch_size}")
-        logger.info(f"  lr={ttt_lr}, momentum={ttt_momentum}, weight_decay={ttt_weight_decay}")
+        logger.info(
+            f"  lr_ref={ttt_lr_ref} -> lr={ttt_lr} (= lr_ref * {ttt_batch_size}/256),"
+            f" momentum={ttt_momentum}, weight_decay={ttt_weight_decay}"
+        )
         logger.info(f"  adapt_params={ttt_adapt_params}")
         if ttt_adapt_params == "lora":
             logger.info(f"  lora_rank={lora_rank}, samples_per_batch={samples_per_batch}")
@@ -3015,6 +3022,7 @@ def main(
     ttt_config_signature = {
         "num_steps": ttt_num_steps,
         "ttt_batch_size": ttt_batch_size,
+        "lr_ref": ttt_lr_ref,
         "lr": ttt_lr,
         "momentum": ttt_momentum,
         "weight_decay": ttt_weight_decay,
