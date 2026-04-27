@@ -18,6 +18,60 @@ Since TTT uses task-agnostic SSL loss, the encoder is adapted once per image
 and all classifiers evaluate simultaneously. No per-classifier cost scaling.
 
 Reference: TTT-MAE (Gandelsman et al., NeurIPS 2022)
+arXiv: 2209.07522 — https://arxiv.org/abs/2209.07522
+Code:  https://github.com/yossigandelsman/test_time_training_mae
+
+==============================================================================
+Upstream hyperparameter pinboard (DO NOT trust local comments — verify upstream)
+==============================================================================
+Pinned to upstream commit ``81edb0768fa8233b3a9cfcf5a9190316d8084b5d`` (main).
+
+When auditing TTT against TTT-MAE, the **README recipe** is the ground truth
+for what produced the published numbers — argparse defaults differ, and the
+paper text disagrees with the released code on a couple of points (noted ⚠).
+
+Sources below cite line numbers in upstream ``main_test_time_training.py`` (argparse)
+and ``README.md`` (recipe) at the pinned SHA. ``ETT`` = ``engine_test_time.py``.
+
+Hyperparameter        | Argparse default               | README recipe              | Paper §4.1
+----------------------|--------------------------------|----------------------------|-----------
+``num_steps``         | ``steps_per_example=1`` L50    | ``steps_per_example 20`` L94 | 20
+``ttt_batch_size``    | ``batch_size=256`` L59         | ``batch_size 128`` L93     | 128
+``lr`` (effective)    | ``blr=1e-3 × bs/256 = 1e-3``   | ``blr=1e-2 × 128/256 = 5e-3`` L96 | 5e-3
+``momentum``          | ``optimizer_momentum=0.9`` L75 | inherits default           | 0.9
+``weight_decay`` ⚠    | ``weight_decay=0.05`` L53      | ``weight_decay 0.2`` L64   | 0.2
+``adapt_params`` ⚠    | ``finetune_mode='encoder'`` L39 | ``finetune_mode 'encoder'`` L105 | encoder+decoder+cls+mask
+``optimizer_type``    | ``sgd`` L74                    | ``optimizer_type 'sgd'`` L98 | SGD
+``mask_ratio`` (MAE)  | ``0.75`` L48                   | ``mask_ratio 0.75`` L95    | 0.75
+``norm_pix_loss``     | False                          | ``--norm_pix_loss`` L97    | True
+``head_type``         | ``vit_head`` L89               | ``head_type "vit_head"`` L100 | ViT probing (12-blk)
+``classifier_depth``  | ``0`` L45                      | ``classifier_depth 12`` L99 | 12
+``single_crop``       | False L92 (store_true)         | ``--single_crop`` flag L101 | True (1 crop ×128)
+
+WD ⚠: ``ETT:65`` builds SGD without a ``weight_decay=`` kwarg, so released
+runs effectively use WD=0 regardless of ``--weight_decay``; paper says 0.2.
+adapt_params ⚠: ``finetune_mode=encoder`` (``ETT:39-52``) freezes ``decoder.*``
+only; paper says encoder+decoder+cls+mask are all trained.
+
+Discrepancies:
+- WD: paper says 0.2; code silently uses 0 (SGD ctor at engine_test_time.py:65
+  receives only ``lr=`` and ``momentum=``). We follow the code (WD=0).
+- adapt_params: paper says encoder + decoder + cls + mask token; README+code use
+  ``--finetune_mode encoder`` which freezes the decoder only. Paper notes the
+  difference is "negligible" — we run both as a sanity check. Configs:
+  ``ttt_in1k*.yaml`` (paper variant, ``adapt_params: 'all'``) and
+  ``ttt_in1k*_adenc.yaml`` (released-recipe variant, ``adapt_params: 'encoder'``).
+  For the I-JEPA/Bootleg path, ``encoder`` freezes the predictor by analogy.
+- Classifier head: paper+code use a 12-block ViT-Base head ("ViT probing").
+  We deliberately use our existing attentive probe (frozen encoder + 1 cross-
+  attention block) as the closest analogue — known asymmetry, accepted.
+
+Verification protocol when editing this file or its configs:
+  1. ``gh api repos/yossigandelsman/test_time_training_mae/contents/<path>``
+     to fetch the upstream source at a pinned SHA.
+  2. Cross-check argparse default *and* README recipe — they often disagree.
+  3. Cross-check paper §4.1 — paper text occasionally disagrees with code.
+  4. Update this pinboard (and the SHA) if upstream has moved.
 """
 
 import copy
@@ -620,6 +674,13 @@ def ttt_adapt_one_image(
     # Collect parameters to optimize
     if adapt_params == "all":
         params = list(student_encoder.parameters()) + list(predictor.parameters())
+    elif adapt_params == "encoder":
+        # Encoder only; predictor frozen. Mirrors upstream TTT-MAE
+        # ``--finetune_mode encoder`` (engine_test_time.py:39-52), where the
+        # decoder is frozen and only the encoder is adapted.
+        for p in predictor.parameters():
+            p.requires_grad_(False)
+        params = list(student_encoder.parameters())
     elif adapt_params == "layernorm":
         # Only encoder LayerNorm params + all predictor params
         params = []
@@ -870,12 +931,20 @@ def _mae_adapt_parameters(encoder, decoder, adapt_params):
     """Collect parameters to optimize for MAE-mode TTT.
 
     TTT-MAE adapts the encoder (and by default the decoder) via SGD on pixel
-    reconstruction loss. We use the same ``adapt_params`` switch as the
-    I-JEPA path: ``all`` adapts everything, ``layernorm`` restricts encoder
-    grads to LayerNorm params but leaves the decoder fully trainable.
+    reconstruction loss. ``adapt_params`` switch:
+
+    - ``all``: encoder + decoder both trained (matches paper §4.1 text).
+    - ``encoder``: encoder only, decoder frozen. Matches the released TTT-MAE
+      recipe (``--finetune_mode encoder``, engine_test_time.py:39-52). Paper
+      notes the difference vs ``all`` is "negligible".
+    - ``layernorm``: encoder LayerNorm params only + full decoder.
     """
     if adapt_params == "all":
         return list(encoder.parameters()) + list(decoder.parameters())
+    if adapt_params == "encoder":
+        for p in decoder.parameters():
+            p.requires_grad_(False)
+        return list(encoder.parameters())
     if adapt_params == "layernorm":
         params = []
         for name, p in encoder.named_parameters():
@@ -1111,9 +1180,13 @@ def ttt_adapt_batch_mae(
 
 
 def _d2v_adapt_parameters(encoder, decoder, adapt_params):
-    """Same policy as :func:`_mae_adapt_parameters`: ``all`` or ``layernorm``."""
+    """Same policy as :func:`_mae_adapt_parameters`: ``all``, ``encoder``, or ``layernorm``."""
     if adapt_params == "all":
         return list(encoder.parameters()) + list(decoder.parameters())
+    if adapt_params == "encoder":
+        for p in decoder.parameters():
+            p.requires_grad_(False)
+        return list(encoder.parameters())
     if adapt_params == "layernorm":
         params = []
         for name, p in encoder.named_parameters():

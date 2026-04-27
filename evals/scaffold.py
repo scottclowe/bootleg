@@ -19,13 +19,13 @@ logger = logging.getLogger()
 _GLOBAL_T0 = time.time()
 
 
-# Per-model-size process-per-GPU defaults for TTT. The TTT loop is
-# launch-latency-bound for smaller models, so multiple processes time-slice the
-# GPU well; larger models max out memory at lower replica counts.
+# Per-model-size process-per-GPU defaults for TTT. With ttt_batch_size=128
+# (TTT-MAE recipe), a single process saturates the GPU at every model size,
+# so replicas are pinned to 1.
 _TTT_REPLICAS_PER_GPU_BY_SIZE = {
-    "vits": 5,
-    "vitb": 3,
-    "vitl": 2,
+    "vits": 1,
+    "vitb": 1,
+    "vitl": 1,
     "vith": 1,
     "vitg": 1,
 }
