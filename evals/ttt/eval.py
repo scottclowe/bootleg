@@ -642,11 +642,10 @@ def ttt_adapt_one_image(
         1 if correct, 0 if wrong, for each classifier (final-step accuracy).
     ttt_losses : list of float
         Loss at each TTT step.
-    per_step_correct : list of list of int, or None
-        When ``ttt_config.record_per_step`` is True (default), a list of length
-        ``num_steps + 1`` where entry ``s`` is the per-classifier correctness
-        list after the s-th SGD step (entry 0 = pre-TTT baseline, entry
-        ``num_steps`` = final). Returned as ``None`` when disabled.
+    per_step_correct : list of list of int
+        A list of length ``num_steps + 1`` where entry ``s`` is the
+        per-classifier correctness list after the s-th SGD step (entry 0 =
+        pre-TTT baseline, entry ``num_steps`` = final).
     """
     device = img.device
     num_steps = ttt_config.get("num_steps", 20)
@@ -709,8 +708,6 @@ def ttt_adapt_one_image(
     if hasattr(student_encoder, "reg_tokens") and student_encoder.reg_tokens is not None:
         encoder_kwargs["remove_reg_tokens"] = False
 
-    record_per_step = bool(ttt_config.get("record_per_step", True))
-
     def _classify_now():
         """Classify ``img`` with the encoder's current state. Restores train mode."""
         student_encoder.eval()
@@ -733,7 +730,7 @@ def ttt_adapt_one_image(
                 student_encoder.norm = original_norm
             student_encoder.train()
 
-    per_step_correct = [_classify_now()] if record_per_step else None
+    per_step_correct = [_classify_now()]
 
     ttt_losses = []
     for _step in range(num_steps):
@@ -776,15 +773,9 @@ def ttt_adapt_one_image(
         loss.backward()
         optimizer.step()
 
-        if record_per_step:
-            per_step_correct.append(_classify_now())
+        per_step_correct.append(_classify_now())
 
-    # --- Step 3: Final classification (final-step correctness) ---
-    if record_per_step:
-        per_classifier_correct = list(per_step_correct[-1])
-    else:
-        per_classifier_correct = _classify_now()
-
+    per_classifier_correct = list(per_step_correct[-1])
     return per_classifier_correct, ttt_losses, per_step_correct
 
 
@@ -1075,8 +1066,6 @@ def ttt_adapt_one_image_mae(
 
     imgs_batch = img.expand(ttt_batch_size, -1, -1, -1)
 
-    record_per_step = bool(ttt_config.get("record_per_step", True))
-
     def _classify_now():
         was_training = student_encoder.training
         student_encoder.eval()
@@ -1092,7 +1081,7 @@ def ttt_adapt_one_image_mae(
                 student_encoder.train()
         return cor
 
-    per_step_correct = [_classify_now()] if record_per_step else None
+    per_step_correct = [_classify_now()]
 
     ttt_losses = []
     for _step in range(num_steps):
@@ -1109,13 +1098,9 @@ def ttt_adapt_one_image_mae(
         loss.backward()
         optimizer.step()
 
-        if record_per_step:
-            per_step_correct.append(_classify_now())
+        per_step_correct.append(_classify_now())
 
-    if record_per_step:
-        per_classifier_correct = list(per_step_correct[-1])
-    else:
-        per_classifier_correct = _classify_now()
+    per_classifier_correct = list(per_step_correct[-1])
     return per_classifier_correct, ttt_losses, per_step_correct
 
 
@@ -1308,8 +1293,6 @@ def ttt_adapt_one_image_d2v(
                 end_of_block_targets=end_of_block,
             )  # (B, L, D)
 
-    record_per_step = bool(ttt_config.get("record_per_step", True))
-
     def _classify_now():
         was_training = student_encoder.training
         student_encoder.eval()
@@ -1325,7 +1308,7 @@ def ttt_adapt_one_image_d2v(
                 student_encoder.train()
         return cor
 
-    per_step_correct = [_classify_now()] if record_per_step else None
+    per_step_correct = [_classify_now()]
 
     ttt_losses = []
     for _step in range(num_steps):
@@ -1342,13 +1325,9 @@ def ttt_adapt_one_image_d2v(
         loss.backward()
         optimizer.step()
 
-        if record_per_step:
-            per_step_correct.append(_classify_now())
+        per_step_correct.append(_classify_now())
 
-    if record_per_step:
-        per_classifier_correct = list(per_step_correct[-1])
-    else:
-        per_classifier_correct = _classify_now()
+    per_classifier_correct = list(per_step_correct[-1])
     return per_classifier_correct, ttt_losses, per_step_correct
 
 
@@ -2111,12 +2090,13 @@ def evaluate_ttt_dataset(
         else:
             final_loss = None
 
-        # ``per_step_correct`` is None in the LoRA/batch path or when the
-        # ``record_per_step`` flag is False; otherwise it's a list of length
+        # ``per_step_correct`` is None only in the LoRA/batch path (per-image
+        # per-step accuracy is not well-defined when S samples share encoder
+        # state via a batched LoRA adapter); otherwise it's a list of length
         # ``num_steps + 1`` (step 0 = pre-TTT) of per-classifier correctness
         # for the single image processed this iteration.
         per_step_row = None
-        if per_step_correct is not None and len(idxs_list) == 1:
+        if per_step_correct is not None:
             per_step_row = [[int(c) for c in step_cor] for step_cor in per_step_correct]
 
         # Append one manifest row per processed image.
