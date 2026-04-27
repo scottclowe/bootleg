@@ -639,9 +639,14 @@ def ttt_adapt_one_image(
     Returns
     -------
     per_classifier_correct : list of int
-        1 if correct, 0 if wrong, for each classifier.
+        1 if correct, 0 if wrong, for each classifier (final-step accuracy).
     ttt_losses : list of float
         Loss at each TTT step.
+    per_step_correct : list of list of int, or None
+        When ``ttt_config.record_per_step`` is True (default), a list of length
+        ``num_steps + 1`` where entry ``s`` is the per-classifier correctness
+        list after the s-th SGD step (entry 0 = pre-TTT baseline, entry
+        ``num_steps`` = final). Returned as ``None`` when disabled.
     """
     device = img.device
     num_steps = ttt_config.get("num_steps", 20)
@@ -700,6 +705,36 @@ def ttt_adapt_one_image(
         weight_decay=weight_decay,
     )
 
+    encoder_kwargs = {}
+    if hasattr(student_encoder, "reg_tokens") and student_encoder.reg_tokens is not None:
+        encoder_kwargs["remove_reg_tokens"] = False
+
+    record_per_step = bool(ttt_config.get("record_per_step", True))
+
+    def _classify_now():
+        """Classify ``img`` with the encoder's current state. Restores train mode."""
+        student_encoder.eval()
+        if remove_final_norm:
+            student_encoder.norm = nn.Identity()
+        try:
+            with torch.no_grad():
+                with torch.amp.autocast("cuda", dtype=amp_dtype_use, enabled=use_amp):
+                    features = student_encoder(img, **encoder_kwargs)
+                    outputs = [c(features) for c in classifiers]
+            cor = []
+            for out in outputs:
+                if class_indices is not None:
+                    out = out[:, class_indices]
+                pred_label = out.max(dim=1).indices
+                cor.append(int(pred_label.eq(label).sum()))
+            return cor
+        finally:
+            if remove_final_norm:
+                student_encoder.norm = original_norm
+            student_encoder.train()
+
+    per_step_correct = [_classify_now()] if record_per_step else None
+
     ttt_losses = []
     for _step in range(num_steps):
         # Generate random masks for this step
@@ -741,35 +776,16 @@ def ttt_adapt_one_image(
         loss.backward()
         optimizer.step()
 
-    # --- Step 3: Classify with adapted encoder ---
-    student_encoder.eval()
+        if record_per_step:
+            per_step_correct.append(_classify_now())
 
-    # Swap norm for classification if needed
-    if remove_final_norm:
-        student_encoder.norm = nn.Identity()
+    # --- Step 3: Final classification (final-step correctness) ---
+    if record_per_step:
+        per_classifier_correct = list(per_step_correct[-1])
+    else:
+        per_classifier_correct = _classify_now()
 
-    encoder_kwargs = {}
-    if hasattr(student_encoder, "reg_tokens") and student_encoder.reg_tokens is not None:
-        encoder_kwargs["remove_reg_tokens"] = False
-
-    with torch.no_grad():
-        with torch.amp.autocast("cuda", dtype=amp_dtype_use, enabled=use_amp):
-            features = student_encoder(img, **encoder_kwargs)
-            outputs = [c(features) for c in classifiers]
-
-    per_classifier_correct = []
-    for out in outputs:
-        if class_indices is not None:
-            out = out[:, class_indices]
-        pred_label = out.max(dim=1).indices
-        correct = int(pred_label.eq(label).sum())
-        per_classifier_correct.append(correct)
-
-    # Restore original norm for next image's TTT
-    if remove_final_norm:
-        student_encoder.norm = original_norm
-
-    return per_classifier_correct, ttt_losses
+    return per_classifier_correct, ttt_losses, per_step_correct
 
 
 def ttt_adapt_batch(
@@ -811,6 +827,10 @@ def ttt_adapt_batch(
         sample ``si`` correctly, else 0.
     ttt_losses : list of float
         Per-step aggregated loss (averaged over the S*B inner batch).
+    per_step_correct : None
+        Always ``None`` for the LoRA/batch path: encoder state is shared
+        across all S samples via the LoRA adapter, so per-image per-step
+        accuracy is not well-defined.
     """
     device = imgs.device
     num_steps = ttt_config.get("num_steps", 20)
@@ -919,7 +939,10 @@ def ttt_adapt_batch(
     if remove_final_norm:
         student_encoder.norm = original_norm
 
-    return per_classifier_correct, ttt_losses
+    # LoRA/batch path doesn't support per-step recording: encoder state is
+    # adapter-shared across all S samples, so per-step accuracy is not
+    # well-defined per image. Return None for the third tuple entry.
+    return per_classifier_correct, ttt_losses, None
 
 
 # =========================================================================== #
@@ -1052,6 +1075,25 @@ def ttt_adapt_one_image_mae(
 
     imgs_batch = img.expand(ttt_batch_size, -1, -1, -1)
 
+    record_per_step = bool(ttt_config.get("record_per_step", True))
+
+    def _classify_now():
+        was_training = student_encoder.training
+        student_encoder.eval()
+        ttt_norm = student_encoder.norm
+        if original_norm is not None:
+            student_encoder.norm = original_norm
+        try:
+            cor = _mae_classify(student_encoder, img, classifiers, class_indices, label, use_amp, amp_dtype_use)
+        finally:
+            if original_norm is not None:
+                student_encoder.norm = ttt_norm
+            if was_training:
+                student_encoder.train()
+        return cor
+
+    per_step_correct = [_classify_now()] if record_per_step else None
+
     ttt_losses = []
     for _step in range(num_steps):
         ids_keep, ids_restore, mask = mae_random_masking(ttt_batch_size, num_patches, mask_ratio, device)
@@ -1067,18 +1109,14 @@ def ttt_adapt_one_image_mae(
         loss.backward()
         optimizer.step()
 
-    student_encoder.eval()
-    ttt_norm = student_encoder.norm
-    if original_norm is not None:
-        student_encoder.norm = original_norm
-    try:
-        per_classifier_correct = _mae_classify(
-            student_encoder, img, classifiers, class_indices, label, use_amp, amp_dtype_use
-        )
-    finally:
-        if original_norm is not None:
-            student_encoder.norm = ttt_norm
-    return per_classifier_correct, ttt_losses
+        if record_per_step:
+            per_step_correct.append(_classify_now())
+
+    if record_per_step:
+        per_classifier_correct = list(per_step_correct[-1])
+    else:
+        per_classifier_correct = _classify_now()
+    return per_classifier_correct, ttt_losses, per_step_correct
 
 
 def ttt_adapt_batch_mae(
@@ -1171,7 +1209,7 @@ def ttt_adapt_batch_mae(
     finally:
         if original_norm is not None:
             student_encoder.norm = ttt_norm
-    return per_classifier_correct, ttt_losses
+    return per_classifier_correct, ttt_losses, None
 
 
 # =========================================================================== #
@@ -1270,6 +1308,25 @@ def ttt_adapt_one_image_d2v(
                 end_of_block_targets=end_of_block,
             )  # (B, L, D)
 
+    record_per_step = bool(ttt_config.get("record_per_step", True))
+
+    def _classify_now():
+        was_training = student_encoder.training
+        student_encoder.eval()
+        ttt_norm = getattr(student_encoder, "norm", None)
+        if original_norm is not None and ttt_norm is not None:
+            student_encoder.norm = original_norm
+        try:
+            cor = _mae_classify(student_encoder, img, classifiers, class_indices, label, use_amp, amp_dtype_use)
+        finally:
+            if original_norm is not None and ttt_norm is not None:
+                student_encoder.norm = ttt_norm
+            if was_training:
+                student_encoder.train()
+        return cor
+
+    per_step_correct = [_classify_now()] if record_per_step else None
+
     ttt_losses = []
     for _step in range(num_steps):
         _, _, mask = d2v_random_masking(ttt_batch_size, num_patches, mask_ratio, device)
@@ -1285,18 +1342,14 @@ def ttt_adapt_one_image_d2v(
         loss.backward()
         optimizer.step()
 
-    student_encoder.eval()
-    ttt_norm = getattr(student_encoder, "norm", None)
-    if original_norm is not None and ttt_norm is not None:
-        student_encoder.norm = original_norm
-    try:
-        per_classifier_correct = _mae_classify(
-            student_encoder, img, classifiers, class_indices, label, use_amp, amp_dtype_use
-        )
-    finally:
-        if original_norm is not None and ttt_norm is not None:
-            student_encoder.norm = ttt_norm
-    return per_classifier_correct, ttt_losses
+        if record_per_step:
+            per_step_correct.append(_classify_now())
+
+    if record_per_step:
+        per_classifier_correct = list(per_step_correct[-1])
+    else:
+        per_classifier_correct = _classify_now()
+    return per_classifier_correct, ttt_losses, per_step_correct
 
 
 def ttt_adapt_batch_d2v(
@@ -1391,7 +1444,7 @@ def ttt_adapt_batch_d2v(
     finally:
         if original_norm is not None and ttt_norm is not None:
             student_encoder.norm = ttt_norm
-    return per_classifier_correct, ttt_losses
+    return per_classifier_correct, ttt_losses, None
 
 
 # =========================================================================== #
@@ -1591,11 +1644,19 @@ def _open_image_results_writer(progress_dir):
     return open(path, "a", buffering=1)
 
 
-def _write_image_result(writer, idx, correct, loss):
-    """Append one record to the worker's manifest. ``correct`` is a list[int]."""
+def _write_image_result(writer, idx, correct, loss, correct_per_step=None):
+    """Append one record to the worker's manifest.
+
+    ``correct`` is a list[int] (final-step per-classifier correctness).
+    ``correct_per_step`` is optional; when present, it's a list of length
+    ``num_steps + 1`` of per-classifier correctness lists (step 0 = pre-TTT
+    baseline, step k = after the k-th SGD step).
+    """
     record = {"idx": int(idx), "correct": [int(c) for c in correct]}
     if loss is not None and not (isinstance(loss, float) and math.isnan(loss)):
         record["loss"] = float(loss)
+    if correct_per_step is not None:
+        record["correct_per_step"] = [[int(c) for c in step] for step in correct_per_step]
     writer.write(json.dumps(record))
     writer.write("\n")
     writer.flush()
@@ -1638,6 +1699,44 @@ def _aggregate_results(progress_dir, n_classifiers):
         for ci in range(min(n_classifiers, len(bc))):
             correct[ci] += int(bc[ci])
     return correct, total, losses
+
+
+def _aggregate_per_step_results(progress_dir, n_classifiers):
+    """Per-step accuracy aggregation across all rows that recorded ``correct_per_step``.
+
+    Returns
+    -------
+    per_step_correct : list[list[int]] of shape ``(num_steps_plus_one, n_classifiers)``
+        Sum of correctness across all per-step-recorded images. Empty list if
+        no row recorded per-step correctness.
+    per_step_total   : int
+        Number of images contributing to the per-step counts (rows with a
+        ``correct_per_step`` field).
+    """
+    rows = _load_image_results(progress_dir)
+    seen = {}
+    for r in rows:
+        idx = r.get("idx")
+        if idx is None:
+            continue
+        if idx in seen:
+            continue
+        seen[idx] = r
+    per_step = []
+    total = 0
+    for r in seen.values():
+        cps = r.get("correct_per_step")
+        if not cps:
+            continue
+        if not per_step:
+            per_step = [[0] * n_classifiers for _ in range(len(cps))]
+        for s, step_cor in enumerate(cps):
+            if s >= len(per_step):
+                break
+            for ci in range(min(n_classifiers, len(step_cor))):
+                per_step[s][ci] += int(step_cor[ci])
+        total += 1
+    return per_step, total
 
 
 def _done_indices(progress_dir, dataset_length):
@@ -1830,10 +1929,14 @@ def evaluate_ttt_dataset(
     def _current_results():
         correct, total, losses = _aggregate_results(progress_dir, n_classifiers)
         mean_loss = float(np.mean(losses)) if losses else 0.0
+        per_step, ps_total = _aggregate_per_step_results(progress_dir, n_classifiers)
         out = {}
         for ci in range(n_classifiers):
             code = classifiers_kwargs[ci].get("classifier_code", f"classifier_{ci}")
-            out[code] = {"ttt": 100.0 * correct[ci] / max(total, 1)}
+            entry = {"ttt": 100.0 * correct[ci] / max(total, 1)}
+            if per_step and ps_total > 0:
+                entry["per_step"] = [100.0 * step_cor[ci] / ps_total for step_cor in per_step]
+            out[code] = entry
         return out, mean_loss
 
     if not my_pending:
@@ -1878,7 +1981,7 @@ def evaluate_ttt_dataset(
             # LoRA path: adapt S samples simultaneously. The encoder+predictor main
             # weights never change — ttt_adapt_batch resets LoRA adapters internally.
             if mae_ctx is not None:
-                per_classifier_correct, ttt_losses = ttt_adapt_batch_mae(
+                per_classifier_correct, ttt_losses, per_step_correct = ttt_adapt_batch_mae(
                     imgs=imgs,
                     labels=labels,
                     student_encoder=student_encoder,
@@ -1891,7 +1994,7 @@ def evaluate_ttt_dataset(
                     original_norm=original_norm,
                 )
             elif d2v_ctx is not None:
-                per_classifier_correct, ttt_losses = ttt_adapt_batch_d2v(
+                per_classifier_correct, ttt_losses, per_step_correct = ttt_adapt_batch_d2v(
                     imgs=imgs,
                     labels=labels,
                     student_encoder=student_encoder,
@@ -1905,7 +2008,7 @@ def evaluate_ttt_dataset(
                     original_norm=original_norm,
                 )
             else:
-                per_classifier_correct, ttt_losses = ttt_adapt_batch(
+                per_classifier_correct, ttt_losses, per_step_correct = ttt_adapt_batch(
                     imgs=imgs,
                     labels=labels,
                     student_encoder=student_encoder,
@@ -1939,7 +2042,7 @@ def evaluate_ttt_dataset(
 
             # Adapt and classify
             if mae_ctx is not None:
-                per_classifier_correct, ttt_losses = ttt_adapt_one_image_mae(
+                per_classifier_correct, ttt_losses, per_step_correct = ttt_adapt_one_image_mae(
                     img=imgs,
                     label=labels,
                     student_encoder=student_encoder,
@@ -1952,7 +2055,7 @@ def evaluate_ttt_dataset(
                     original_norm=original_norm,
                 )
             elif d2v_ctx is not None:
-                per_classifier_correct, ttt_losses = ttt_adapt_one_image_d2v(
+                per_classifier_correct, ttt_losses, per_step_correct = ttt_adapt_one_image_d2v(
                     img=imgs,
                     label=labels,
                     student_encoder=student_encoder,
@@ -1966,7 +2069,7 @@ def evaluate_ttt_dataset(
                     original_norm=original_norm,
                 )
             else:
-                per_classifier_correct, ttt_losses = ttt_adapt_one_image(
+                per_classifier_correct, ttt_losses, per_step_correct = ttt_adapt_one_image(
                     img=imgs,
                     label=labels,
                     student_encoder=student_encoder,
@@ -2008,10 +2111,24 @@ def evaluate_ttt_dataset(
         else:
             final_loss = None
 
+        # ``per_step_correct`` is None in the LoRA/batch path or when the
+        # ``record_per_step`` flag is False; otherwise it's a list of length
+        # ``num_steps + 1`` (step 0 = pre-TTT) of per-classifier correctness
+        # for the single image processed this iteration.
+        per_step_row = None
+        if per_step_correct is not None and len(idxs_list) == 1:
+            per_step_row = [[int(c) for c in step_cor] for step_cor in per_step_correct]
+
         # Append one manifest row per processed image.
         for s, idx_global in enumerate(idxs_list):
             row_correct = [per_sample_correct[ci][s] for ci in range(n_classifiers)]
-            _write_image_result(results_writer, idx_global, row_correct, final_loss)
+            _write_image_result(
+                results_writer,
+                idx_global,
+                row_correct,
+                final_loss,
+                correct_per_step=per_step_row,
+            )
             session_seen += 1
             for ci in range(n_classifiers):
                 session_correct[ci] += row_correct[ci]
@@ -3040,6 +3157,15 @@ def main(
             if "ttt" in metrics:
                 log_dict[f"TTT/{ds_name}/{code}/ttt"] = metrics["ttt"]
                 log_dict[f"TTT/{ds_name}/{code}/improvement"] = metrics["improvement"]
+            # Per-step accuracy curve (step 0 = pre-TTT). Logged as flat keys
+            # ``TTT/{ds}/{code}/step_{N}/top1`` so they show up as separate
+            # scalar columns; downstream notebooks can build the curve from
+            # these. Step 0 should match ``baseline`` (modulo any feature-space
+            # mismatch in the norm-swap logic).
+            per_step = metrics.get("per_step")
+            if per_step:
+                for step_idx, acc in enumerate(per_step):
+                    log_dict[f"TTT/{ds_name}/{code}/step_{step_idx:02d}/top1"] = acc
         if log_dict:
             wandb.log(log_dict, commit=True)
 
@@ -3222,6 +3348,8 @@ def main(
                 if code in ds_results:
                     ds_results[code]["ttt"] = metrics["ttt"]
                     ds_results[code]["improvement"] = metrics["ttt"] - ds_results[code]["baseline"]
+                    if "per_step" in metrics:
+                        ds_results[code]["per_step"] = metrics["per_step"]
         else:
             logger.info(f"  Skipping TTT on {eval_ds_name} (no predictor available)")
 
