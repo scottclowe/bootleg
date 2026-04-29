@@ -115,7 +115,7 @@ from evals._common.data2vec.models_d2v import (
 )
 from evals._common.data2vec.models_d2v import random_masking as d2v_random_masking
 from evals._common.data2vec.models_d2v import teacher_targets as d2v_teacher_targets
-from evals._common.helper import init_model
+from evals._common.helper import init_model, relativize_pretrain_folder
 from evals._common.mae.api import load_pretrained_decoder as load_mae_decoder
 from evals._common.mae.models_mae import (
     encoder_masked_forward as mae_encoder_masked_forward,
@@ -2203,7 +2203,7 @@ def main(
 
         # Auto-detect third-party model type from pretrain folder path
         # (applies to both fine-tuned and probe checkpoints)
-        encoder_folder = ckpt_pretrain.get("folder", "")
+        encoder_folder = relativize_pretrain_folder(ckpt_pretrain.get("folder", ""))
         from evals._common.third_party import MODEL_TYPE_ALIASES
 
         folder_parts = encoder_folder.split("/") if encoder_folder else []
@@ -2237,7 +2237,7 @@ def main(
                 )
 
         args_eval.setdefault("pretrain", {})
-        args_eval["pretrain"]["folder"] = ckpt_pretrain.get("folder", "")
+        args_eval["pretrain"]["folder"] = relativize_pretrain_folder(ckpt_pretrain.get("folder", ""))
         # For both probe and FT checkpoints we need the pretrain checkpoint path:
         # probes use it to load the encoder; FT uses it to load the TTT predictor
         # and the TTT teacher (the FT ``encoder`` itself becomes the TTT student).

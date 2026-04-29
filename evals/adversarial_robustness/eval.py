@@ -42,7 +42,7 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 import torchvision.transforms as transforms
 
-from evals._common.helper import init_model
+from evals._common.helper import init_model, relativize_pretrain_folder
 from evals._common.third_party import load_pretrained_model as load_third_party_model
 from evals.robustness_eval.eval import BuiltinClassifier
 from evals.scaffold import check_time_and_requeue, verify_checkpoint_complete
@@ -434,7 +434,7 @@ def main(
 
         # Auto-detect third-party model type from pretrain folder path
         # (applies to both fine-tuned and probe checkpoints)
-        encoder_folder = ckpt_pretrain.get("folder", "")
+        encoder_folder = relativize_pretrain_folder(ckpt_pretrain.get("folder", ""))
         from evals._common.third_party import MODEL_TYPE_ALIASES
 
         folder_parts = encoder_folder.split("/") if encoder_folder else []
@@ -469,7 +469,7 @@ def main(
                 )
 
         args_eval.setdefault("pretrain", {})
-        args_eval["pretrain"]["folder"] = ckpt_pretrain.get("folder", "")
+        args_eval["pretrain"]["folder"] = relativize_pretrain_folder(ckpt_pretrain.get("folder", ""))
         if not is_finetuned:
             args_eval["pretrain"]["checkpoint"] = ckpt_pretrain.get("checkpoint", "")
             encoder_path = f"{args_eval['pretrain']['folder']}/{args_eval['pretrain']['checkpoint']}"

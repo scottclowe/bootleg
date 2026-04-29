@@ -10,6 +10,22 @@ logger = logging.getLogger()
 logger.setLevel(logging.INFO)
 
 
+_ABS_PREFIXES_TO_RELATIVIZE = (
+    "/project/aip-gwtaylor/slowe/git/scottclowe/bootleg/",
+    "/project/aip-gwtaylor/slowe/git/scottclowe/ijepa/",
+)
+
+
+def relativize_pretrain_folder(folder):
+    """Strip cluster-specific absolute prefixes so the path resolves under CWD."""
+    if not folder:
+        return folder
+    for prefix in _ABS_PREFIXES_TO_RELATIVIZE:
+        if folder.startswith(prefix):
+            return "./" + folder[len(prefix) :]
+    return folder
+
+
 def load_checkpoint(
     encoder, classifiers, opt, scalers, val_only=False, frozen_encoder=None, r_path=None, checkpoint=None
 ):
