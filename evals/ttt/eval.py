@@ -147,6 +147,7 @@ from src.masks.random import MaskCollator as RandomMaskCollator
 from src.masks.utils import apply_masks
 from src.models import vision_transformer as vit
 from src.models.classifiers import make_classifier_head
+from src.models.convolutional_decoder import conv_predictor_2d
 from src.utils.checkpoint import safe_torch_save
 from src.utils.diagnostics import log_gpu_diagnostics
 from src.utils.distributed import concat_all_gather, init_distributed
@@ -201,6 +202,9 @@ def load_predictor(pretrain_ckpt, encoder, device):
     use_layer_scale_pred = meta.get("use_layer_scale_pred", use_layer_scale)
     layer_scale_init_values = meta.get("layer_scale_init_values", 1e-5)
     pred_cross_attention = meta.get("pred_cross_attention", False)
+    pred_type = meta.get("pred_type")
+    if pred_type is None:
+        pred_type = "cross_attention" if pred_cross_attention else "transformer"
     in_chans = meta.get("in_chans", 3)
     patch_size = mask_config.get("patch_size", 16)
 
@@ -234,10 +238,18 @@ def load_predictor(pretrain_ckpt, encoder, device):
     if num_global_targets == 0 and meta.get("target_reg_tokens", False):
         num_global_targets = cls_tokens + meta.get("reg_tokens", 0)
 
-    # Build predictor
-    pred_name = "vit_predictor_cross_attention" if pred_cross_attention else "vit_predictor"
+    # Build predictor (mirrors src.helper.init_model dispatch on pred_type)
+    pred_factory_map = {
+        "transformer": vit.vit_predictor,
+        "cross_attention": vit.vit_predictor_cross_attention,
+        "conv2d": conv_predictor_2d,
+    }
+    if pred_type not in pred_factory_map:
+        raise ValueError(f"Unknown pred_type: {pred_type!r}. Must be one of {list(pred_factory_map.keys())}")
+    pred_factory = pred_factory_map[pred_type]
+
     predictor_kwargs = {}
-    if pred_cross_attention:
+    if pred_type == "cross_attention":
         pred_self_attn = meta.get("pred_self_attn", "none")
         pred_weight_fm = meta.get("pred_weight_fm", False)
         pred_weight_fm_use_tok = meta.get("pred_weight_fm_use_tok", False)
@@ -248,8 +260,14 @@ def load_predictor(pretrain_ckpt, encoder, device):
             predictor_kwargs["weight_fm"] = len(encoder.blocks)
             if pred_weight_fm_use_tok:
                 predictor_kwargs["weight_fm"] += 1
+    elif pred_type == "conv2d":
+        predictor_kwargs["kernel_size"] = meta.get("pred_kernel_size", 5)
+        predictor_kwargs["groups"] = meta.get("pred_groups", 16)
+        predictor_kwargs["residual"] = meta.get("pred_residual", True)
+        predictor_kwargs["input_dropout"] = meta.get("pred_input_dropout", 0.1)
+        predictor_kwargs["mask_noise_std"] = meta.get("pred_mask_noise_std", 0.0)
 
-    predictor = vit.__dict__[pred_name](
+    predictor = pred_factory(
         grid_size=encoder.grid_size,
         embed_dim=encoder.embed_dim,
         predictor_embed_dim=pred_emb_dim,
