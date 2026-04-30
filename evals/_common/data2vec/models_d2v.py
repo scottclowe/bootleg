@@ -2,12 +2,14 @@
 Data2Vec 2.0 convolutional decoder and teacher target helpers for TTT.
 
 The decoder architecture and state-dict layout mirror fairseq's
-``examples/data2vec/models/modalities/modules.py::Decoder2d``:
-six residual blocks of grouped 2D convolutions followed by a linear projection
-back to ``input_dim``. Each block is ``Conv2d -> SamePad2d -> LayerNorm(unaffine)
--> GELU``; with ``decoder_kernel=3`` (odd) ``SamePad2d`` is a no-op, and the
-LayerNorm has no learnable parameters, so only the Conv2d weights/biases and
-the final projection show up in the checkpoint.
+``examples/data2vec/models/modalities/modules.py::Decoder2d``: a stack of
+``decoder_layers`` residual blocks of grouped 2D convolutions followed by a
+linear projection back to ``input_dim``. Each block is ``Conv2d -> SamePad2d
+-> LayerNorm(unaffine) -> GELU``; with odd ``decoder_kernel`` ``SamePad2d`` is
+a no-op, and the LayerNorm has no learnable parameters, so only the Conv2d
+weights/biases and the final projection show up in the checkpoint. Per-encoder-
+size hyperparameters (kernel, layers, decoder_dim) come from the upstream
+fairseq YAMLs — see :mod:`evals._common.data2vec.api`.
 
 Teacher targets follow the data2vec 2.0 image config: per-block output is the
 MLP output BEFORE the final post-norm2 + residual (``ffn_targets=True,

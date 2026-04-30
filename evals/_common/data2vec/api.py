@@ -322,21 +322,48 @@ _D2V_ENCODER_SPECS = {
     "vit_huge": {"embed_dim": 1280, "patch_size": 14, "grid_size": (16, 16)},
 }
 
-_D2V_TRAIN_CFG = {
-    # Matches cfg.model fields extracted from the public checkpoints.
-    "average_top_k_layers": 10,
+# Per-encoder-size training/decoder config, matching the upstream fairseq YAMLs at
+# examples/data2vec/config/v2/{base,large,huge_images14}_images_only_task.yaml. The
+# decoder hyperparameters and target-aggregation depth differ across sizes — the
+# base config has decoder_kernel=3, decoder_layers=6 while large/huge use a wider
+# 5x5 kernel with only 3 layers, and huge's decoder_dim=1024 is smaller than its
+# encoder embed_dim=1280.
+_D2V_TRAIN_CFGS = {
+    "vit_base": {
+        "average_top_k_layers": 10,
+        "decoder_dim": 768,
+        "decoder_kernel": 3,
+        "decoder_layers": 6,
+        "mask_prob": 0.8,
+        "mask_prob_adjust": 0.07,
+    },
+    "vit_large": {
+        "average_top_k_layers": 18,
+        "decoder_dim": 1024,
+        "decoder_kernel": 5,
+        "decoder_layers": 3,
+        "mask_prob": 0.75,
+        "mask_prob_adjust": 0.1,
+    },
+    "vit_huge": {
+        "average_top_k_layers": 24,
+        "decoder_dim": 1024,
+        "decoder_kernel": 5,
+        "decoder_layers": 3,
+        "mask_prob": 0.75,
+        "mask_prob_adjust": 0.1,
+    },
+}
+
+# Fields shared across all sizes (constant across the upstream image YAMLs).
+_D2V_TRAIN_CFG_SHARED = {
     "instance_norm_target_layer": True,
     "layer_norm_targets": True,
     "end_of_block_targets": False,
-    # Decoder: Decoder2d defaults in the published model. decoder_dim=encoder_embed_dim,
-    # decoder_groups=16, decoder_kernel=3, decoder_layers=6, decoder_residual=True.
-    "decoder_kernel": 3,
     "decoder_groups": 16,
-    "decoder_layers": 6,
     "decoder_residual": True,
     # Masking used during pretraining. We expose these for reference but the TTT
     # code uses uniform random masking at this mask_prob (see models_d2v).
-    "mask_prob": 0.8,
     "mask_length": 3,
     "inverse_mask": True,
     "encoder_zero_mask": True,
@@ -441,13 +468,14 @@ def load_pretrained_decoder(
     if not decoder_sd:
         raise RuntimeError(f"Checkpoint at {weight_path} has no {decoder_prefix}* keys")
 
+    train_cfg = _D2V_TRAIN_CFGS[name]
     decoder = Data2VecConvDecoder(
         input_dim=embed_dim,
-        decoder_dim=embed_dim,
-        decoder_kernel=_D2V_TRAIN_CFG["decoder_kernel"],
-        decoder_groups=_D2V_TRAIN_CFG["decoder_groups"],
-        decoder_layers=_D2V_TRAIN_CFG["decoder_layers"],
-        decoder_residual=_D2V_TRAIN_CFG["decoder_residual"],
+        decoder_dim=train_cfg["decoder_dim"],
+        decoder_kernel=train_cfg["decoder_kernel"],
+        decoder_groups=_D2V_TRAIN_CFG_SHARED["decoder_groups"],
+        decoder_layers=train_cfg["decoder_layers"],
+        decoder_residual=_D2V_TRAIN_CFG_SHARED["decoder_residual"],
         grid_size=grid_size,
     )
     missing, unexpected = decoder.load_state_dict(decoder_sd, strict=False)
@@ -460,17 +488,12 @@ def load_pretrained_decoder(
         "patch_size": patch_size,
         "grid_size": grid_size,
         "num_patches": grid_h * grid_w,
-        **{
-            k: _D2V_TRAIN_CFG[k]
-            for k in (
-                "average_top_k_layers",
-                "instance_norm_target_layer",
-                "layer_norm_targets",
-                "end_of_block_targets",
-                "mask_prob",
-                "encoder_zero_mask",
-            )
-        },
+        "average_top_k_layers": train_cfg["average_top_k_layers"],
+        "mask_prob": train_cfg["mask_prob"],
+        "instance_norm_target_layer": _D2V_TRAIN_CFG_SHARED["instance_norm_target_layer"],
+        "layer_norm_targets": _D2V_TRAIN_CFG_SHARED["layer_norm_targets"],
+        "end_of_block_targets": _D2V_TRAIN_CFG_SHARED["end_of_block_targets"],
+        "encoder_zero_mask": _D2V_TRAIN_CFG_SHARED["encoder_zero_mask"],
     }
     if device is not None:
         decoder = decoder.to(device)
