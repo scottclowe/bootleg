@@ -361,13 +361,17 @@ def make_ttt_mask_collator(pretrain_config, crop_size, patch_size):
             seed=0,
         )
     if strategy == "inverseblock":
+        # Force num_masks=1: TTT's ttt_batch_size already controls how many mask
+        # variants we want per inner step. Honoring the pretrain num_masks (e.g.
+        # 16 for data2vec2) would inflate masks to (ttt_batch_size * num_masks),
+        # mismatching the encoder's image batch.
         return InverseBlockMaskCollator(
             input_size=input_size,
             patch_size=patch_size,
             block_size=mask_cfg.get("block_size", 3),
             mask_ratio=mask_cfg.get("mask_ratio", 0.8),
             mask_prob_adjust=mask_cfg.get("mask_prob_adjust", 0.07),
-            num_masks=mask_cfg.get("num_masks", 1),
+            num_masks=1,
             world_size=1,
             rank=0,
             seed=0,
