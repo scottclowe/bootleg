@@ -116,7 +116,14 @@ from evals._common.data2vec.models_d2v import (
 from evals._common.data2vec.models_d2v import random_masking as d2v_random_masking
 from evals._common.data2vec.models_d2v import teacher_targets as d2v_teacher_targets
 from evals._common.helper import init_model, relativize_pretrain_folder
+from evals._common.mae.api import (
+    is_crossmae_model_name,
+    load_pretrained_crossmae_decoder,
+)
 from evals._common.mae.api import load_pretrained_decoder as load_mae_decoder
+from evals._common.mae.models_crossmae import (
+    crossmae_encoder_masked_forward,
+)
 from evals._common.mae.models_mae import (
     encoder_masked_forward as mae_encoder_masked_forward,
 )
@@ -1220,6 +1227,244 @@ def ttt_adapt_batch_mae(
 
 
 # =========================================================================== #
+# CrossMAE-mode TTT (TTT-MAE on CrossMAE checkpoints: cross-attention decoder
+# with weighted feature maps over per-block encoder outputs)
+# =========================================================================== #
+
+
+def _crossmae_adapt_parameters(encoder, decoder, adapt_params):
+    """Same policy as :func:`_mae_adapt_parameters`: ``all``, ``encoder``, or ``layernorm``.
+
+    The ``decoder`` here owns the WFM, per-block ``dec_norms``, mask token,
+    cross-attention blocks, and pixel-prediction head — all of which are
+    counted as "decoder" for these knobs.
+    """
+    if adapt_params == "all":
+        return list(encoder.parameters()) + list(decoder.parameters())
+    if adapt_params == "encoder":
+        for p in decoder.parameters():
+            p.requires_grad_(False)
+        return list(encoder.parameters())
+    if adapt_params == "layernorm":
+        params = []
+        for name, p in encoder.named_parameters():
+            if "norm" in name and ("weight" in name or "bias" in name):
+                params.append(p)
+            else:
+                p.requires_grad_(False)
+        params += list(decoder.parameters())
+        return params
+    raise ValueError(f"Unknown adapt_params for CrossMAE-mode TTT: {adapt_params}")
+
+
+def _crossmae_pixel_loss(pred, target_all, mask, norm_pix_loss):
+    """CrossMAE reconstruction loss: per-patch MSE at masked positions.
+
+    Unlike :func:`_mae_pixel_loss`, the prediction tensor here is already
+    aligned with the masked positions (shape ``(N, L_masked, p*p*C)``); we
+    gather the corresponding rows out of the full target before computing MSE.
+
+    Parameters
+    ----------
+    pred : (N, L_masked, p*p*C)
+        Decoder predictions at masked positions only.
+    target_all : (N, L, p*p*C)
+        Full patchified image (all positions).
+    mask : (N, L) — 1 for masked, 0 for kept.
+    norm_pix_loss : bool
+        Per-patch z-score the target before MSE (MAE/CrossMAE pretrain default).
+    """
+    if norm_pix_loss:
+        mean = target_all.mean(dim=-1, keepdim=True)
+        var = target_all.var(dim=-1, keepdim=True)
+        target_all = (target_all - mean) / (var + 1.0e-6) ** 0.5
+    N, _, C = target_all.shape
+    target = target_all[mask.bool()].reshape(N, -1, C)
+    return (pred - target).pow(2).mean()
+
+
+def ttt_adapt_one_image_crossmae(
+    img,
+    label,
+    student_encoder,
+    decoder,
+    classifiers,
+    ttt_config,
+    crossmae_config,
+    amp_dtype,
+    class_indices=None,
+    original_norm=None,
+):
+    """TTT-CrossMAE: per-image adaptation via CrossMAE pixel reconstruction.
+
+    Mirrors :func:`ttt_adapt_one_image_mae` but uses CrossMAE's encoder-feature
+    forward (``crossmae_encoder_masked_forward``, no final ``self.norm``) and
+    cross-attention decoder. The encoder's per-block features feed the WFM
+    inside the decoder, which predicts pixels at the masked positions only.
+
+    ``original_norm`` is honoured at classification time (when the probe was
+    trained against a different ``encoder.norm``); the TTT loss path always
+    bypasses ``encoder.norm`` regardless.
+    """
+    device = img.device
+    num_steps = ttt_config.get("num_steps", 20)
+    ttt_batch_size = ttt_config.get("ttt_batch_size", 16)
+    lr = ttt_config.get("lr", 0.005)
+    momentum = ttt_config.get("momentum", 0.9)
+    weight_decay = ttt_config.get("weight_decay", 0.2)
+    adapt_params = ttt_config.get("adapt_params", "all")
+
+    mask_ratio = crossmae_config["mask_ratio"]
+    norm_pix_loss = crossmae_config["norm_pix_loss"]
+    patch_size = crossmae_config["patch_size"]
+    num_patches = crossmae_config["num_patches"]
+    use_input = crossmae_config.get("use_input", True)
+
+    if amp_dtype is None:
+        amp_dtype_use = torch.float32
+        use_amp = False
+    else:
+        amp_dtype_use = amp_dtype
+        use_amp = True
+
+    student_encoder.train()
+    decoder.train()
+
+    params = _crossmae_adapt_parameters(student_encoder, decoder, adapt_params)
+    optimizer = torch.optim.SGD(
+        [p for p in params if p.requires_grad], lr=lr, momentum=momentum, weight_decay=weight_decay
+    )
+
+    with torch.no_grad():
+        target_all = mae_patchify(img, patch_size)  # (1, L, p*p*C)
+    target_all = target_all.expand(ttt_batch_size, -1, -1)
+    imgs_batch = img.expand(ttt_batch_size, -1, -1, -1)
+
+    def _classify_now():
+        was_training = student_encoder.training
+        student_encoder.eval()
+        ttt_norm = student_encoder.norm
+        if original_norm is not None:
+            student_encoder.norm = original_norm
+        try:
+            cor = _mae_classify(student_encoder, img, classifiers, class_indices, label, use_amp, amp_dtype_use)
+        finally:
+            if original_norm is not None:
+                student_encoder.norm = ttt_norm
+            if was_training:
+                student_encoder.train()
+        return cor
+
+    per_step_correct = [_classify_now()]
+
+    ttt_losses = []
+    for _step in range(num_steps):
+        ids_keep, ids_restore, mask = mae_random_masking(ttt_batch_size, num_patches, mask_ratio, device)
+
+        with torch.amp.autocast("cuda", dtype=amp_dtype_use, enabled=use_amp):
+            feats = crossmae_encoder_masked_forward(student_encoder, imgs_batch, ids_keep, use_input=use_input)
+            pred = decoder(feats, mask, ids_restore)
+            loss = _crossmae_pixel_loss(pred, target_all, mask, norm_pix_loss)
+
+        ttt_losses.append(loss.item())
+
+        optimizer.zero_grad()
+        loss.backward()
+        optimizer.step()
+
+        per_step_correct.append(_classify_now())
+
+    per_classifier_correct = list(per_step_correct[-1])
+    return per_classifier_correct, ttt_losses, per_step_correct
+
+
+def ttt_adapt_batch_crossmae(
+    imgs,
+    labels,
+    student_encoder,
+    decoder,
+    classifiers,
+    ttt_config,
+    crossmae_config,
+    amp_dtype,
+    class_indices=None,
+    original_norm=None,
+):
+    """TTT-CrossMAE with per-sample LoRA adapters over ``S`` images in parallel.
+
+    Analogue of :func:`ttt_adapt_batch_mae` for the CrossMAE decoder path.
+    """
+    device = imgs.device
+    num_steps = ttt_config.get("num_steps", 20)
+    ttt_batch_size = ttt_config.get("ttt_batch_size", 16)
+    lr = ttt_config.get("lr", 0.005)
+    momentum = ttt_config.get("momentum", 0.9)
+    weight_decay = ttt_config.get("weight_decay", 0.2)
+
+    mask_ratio = crossmae_config["mask_ratio"]
+    norm_pix_loss = crossmae_config["norm_pix_loss"]
+    patch_size = crossmae_config["patch_size"]
+    num_patches = crossmae_config["num_patches"]
+    use_input = crossmae_config.get("use_input", True)
+
+    S = imgs.shape[0]
+    B = ttt_batch_size
+
+    if amp_dtype is None:
+        amp_dtype_use = torch.float32
+        use_amp = False
+    else:
+        amp_dtype_use = amp_dtype
+        use_amp = True
+
+    reset_all_lora(student_encoder)
+    reset_all_lora(decoder)
+    set_lora_active_samples(student_encoder, S)
+    set_lora_active_samples(decoder, S)
+
+    student_encoder.train()
+    decoder.train()
+
+    lora_params = collect_lora_params(student_encoder, decoder)
+    if not lora_params:
+        raise RuntimeError("adapt_params='lora' but no BatchedLoRALinear modules found in student/decoder")
+    optimizer = torch.optim.SGD(lora_params, lr=lr, momentum=momentum, weight_decay=weight_decay)
+
+    with torch.no_grad():
+        target_all = mae_patchify(imgs, patch_size)  # (S, L, p*p*C)
+    target_sb = target_all.repeat_interleave(B, dim=0)
+    imgs_sb = imgs.repeat_interleave(B, dim=0)
+
+    ttt_losses = []
+    for _step in range(num_steps):
+        ids_keep, ids_restore, mask = mae_random_masking(S * B, num_patches, mask_ratio, device)
+
+        with torch.amp.autocast("cuda", dtype=amp_dtype_use, enabled=use_amp):
+            feats = crossmae_encoder_masked_forward(student_encoder, imgs_sb, ids_keep, use_input=use_input)
+            pred = decoder(feats, mask, ids_restore)
+            loss = _crossmae_pixel_loss(pred, target_sb, mask, norm_pix_loss) * S
+
+        ttt_losses.append(loss.item() / S)
+
+        optimizer.zero_grad()
+        loss.backward()
+        optimizer.step()
+
+    student_encoder.eval()
+    ttt_norm = student_encoder.norm
+    if original_norm is not None:
+        student_encoder.norm = original_norm
+    try:
+        per_classifier_correct = _mae_classify(
+            student_encoder, imgs, classifiers, class_indices, labels, use_amp, amp_dtype_use
+        )
+    finally:
+        if original_norm is not None:
+            student_encoder.norm = ttt_norm
+    return per_classifier_correct, ttt_losses, None
+
+
+# =========================================================================== #
 # Data2Vec-mode TTT (feature-space reconstruction against a frozen EMA teacher)
 # =========================================================================== #
 
@@ -1853,6 +2098,7 @@ def evaluate_ttt_dataset(
     progress_callback=None,
     progress_interval=50,
     mae_ctx=None,
+    crossmae_ctx=None,
     d2v_ctx=None,
 ):
     """
@@ -1994,6 +2240,19 @@ def evaluate_ttt_dataset(
                     class_indices=class_indices,
                     original_norm=original_norm,
                 )
+            elif crossmae_ctx is not None:
+                per_classifier_correct, ttt_losses, per_step_correct = ttt_adapt_batch_crossmae(
+                    imgs=imgs,
+                    labels=labels,
+                    student_encoder=student_encoder,
+                    decoder=predictor,
+                    classifiers=classifiers,
+                    ttt_config=ttt_config,
+                    crossmae_config=crossmae_ctx,
+                    amp_dtype=amp_dtype,
+                    class_indices=class_indices,
+                    original_norm=original_norm,
+                )
             elif d2v_ctx is not None:
                 per_classifier_correct, ttt_losses, per_step_correct = ttt_adapt_batch_d2v(
                     imgs=imgs,
@@ -2051,6 +2310,19 @@ def evaluate_ttt_dataset(
                     classifiers=classifiers,
                     ttt_config=ttt_config,
                     mae_config=mae_ctx,
+                    amp_dtype=amp_dtype,
+                    class_indices=class_indices,
+                    original_norm=original_norm,
+                )
+            elif crossmae_ctx is not None:
+                per_classifier_correct, ttt_losses, per_step_correct = ttt_adapt_one_image_crossmae(
+                    img=imgs,
+                    label=labels,
+                    student_encoder=student_encoder,
+                    decoder=predictor,
+                    classifiers=classifiers,
+                    ttt_config=ttt_config,
+                    crossmae_config=crossmae_ctx,
                     amp_dtype=amp_dtype,
                     class_indices=class_indices,
                     original_norm=original_norm,
@@ -2579,6 +2851,7 @@ def main(
     predictor = None
     pretrain_config = None
     mae_ctx = None  # If set, TTT runs TTT-MAE (pixel decoder + random mask) instead of hidden self-distillation.
+    crossmae_ctx = None  # If set, TTT runs TTT-CrossMAE (cross-attn decoder + WFM over per-block encoder feats).
     d2v_ctx = None  # If set, TTT runs TTT-Data2Vec (conv decoder + feature-MSE vs frozen EMA teacher).
 
     # TTT-Data2Vec on a Data2Vec 2.0 checkpoint (fine-tuned OR frozen probe): the
@@ -2628,25 +2901,60 @@ def main(
         # encoder name lives in pretrain.checkpoint (e.g. "mae_pretrain_vit_base").
         encoder_model_name = model_name or ft_pretrain.get("model_name") or ckp_fname or ""
         mode_tag = "FT" if is_finetuned else "probe"
-        logger.info(f"MAE {mode_tag} detected — loading MAE pixel decoder for encoder '{encoder_model_name}'")
-        mae_decoder, mae_dec_cfg = load_mae_decoder(encoder_name=encoder_model_name, img_size=resolution, device=device)
-        predictor = mae_decoder
-        has_predictor = True
-        mae_ctx = {
-            "mask_ratio": args_eval.get("ttt", {}).get("mae", {}).get("mask_ratio", 0.75),
-            "norm_pix_loss": args_eval.get("ttt", {}).get("mae", {}).get("norm_pix_loss", True),
-            "patch_size": mae_dec_cfg["patch_size"],
-            "num_patches": mae_dec_cfg["num_patches"],
-            "pretrain_norm": mae_dec_cfg.get("pretrain_norm"),
-        }
-        args_eval.setdefault("ttt", {}).setdefault("mae", {})
-        args_eval["ttt"]["mae"]["mask_ratio"] = mae_ctx["mask_ratio"]
-        args_eval["ttt"]["mae"]["norm_pix_loss"] = mae_ctx["norm_pix_loss"]
-        logger.info(
-            f"  MAE TTT config: mask_ratio={mae_ctx['mask_ratio']}, "
-            f"norm_pix_loss={mae_ctx['norm_pix_loss']}, patch_size={mae_ctx['patch_size']}, "
-            f"num_patches={mae_ctx['num_patches']}"
-        )
+        if is_crossmae_model_name(encoder_model_name):
+            logger.info(
+                f"CrossMAE {mode_tag} detected — loading CrossMAE cross-attn decoder for "
+                f"encoder '{encoder_model_name}'"
+            )
+            crossmae_decoder, crossmae_dec_cfg = load_pretrained_crossmae_decoder(
+                encoder_name=encoder_model_name, img_size=resolution, device=device
+            )
+            predictor = crossmae_decoder
+            has_predictor = True
+            crossmae_ctx = {
+                "mask_ratio": args_eval.get("ttt", {})
+                .get("crossmae", {})
+                .get("mask_ratio", crossmae_dec_cfg["mask_ratio"]),
+                "norm_pix_loss": args_eval.get("ttt", {}).get("crossmae", {}).get("norm_pix_loss", True),
+                "patch_size": crossmae_dec_cfg["patch_size"],
+                "num_patches": crossmae_dec_cfg["num_patches"],
+                "use_input": crossmae_dec_cfg["use_input"],
+                "encoder_depth": crossmae_dec_cfg["encoder_depth"],
+                "kept_mask_ratio": crossmae_dec_cfg["kept_mask_ratio"],
+            }
+            args_eval.setdefault("ttt", {}).setdefault("crossmae", {})
+            args_eval["ttt"]["crossmae"]["mask_ratio"] = crossmae_ctx["mask_ratio"]
+            args_eval["ttt"]["crossmae"]["norm_pix_loss"] = crossmae_ctx["norm_pix_loss"]
+            logger.info(
+                f"  CrossMAE TTT config: mask_ratio={crossmae_ctx['mask_ratio']}, "
+                f"norm_pix_loss={crossmae_ctx['norm_pix_loss']}, "
+                f"patch_size={crossmae_ctx['patch_size']}, "
+                f"num_patches={crossmae_ctx['num_patches']}, "
+                f"use_input={crossmae_ctx['use_input']}, "
+                f"encoder_depth={crossmae_ctx['encoder_depth']}"
+            )
+        else:
+            logger.info(f"MAE {mode_tag} detected — loading MAE pixel decoder for encoder '{encoder_model_name}'")
+            mae_decoder, mae_dec_cfg = load_mae_decoder(
+                encoder_name=encoder_model_name, img_size=resolution, device=device
+            )
+            predictor = mae_decoder
+            has_predictor = True
+            mae_ctx = {
+                "mask_ratio": args_eval.get("ttt", {}).get("mae", {}).get("mask_ratio", 0.75),
+                "norm_pix_loss": args_eval.get("ttt", {}).get("mae", {}).get("norm_pix_loss", True),
+                "patch_size": mae_dec_cfg["patch_size"],
+                "num_patches": mae_dec_cfg["num_patches"],
+                "pretrain_norm": mae_dec_cfg.get("pretrain_norm"),
+            }
+            args_eval.setdefault("ttt", {}).setdefault("mae", {})
+            args_eval["ttt"]["mae"]["mask_ratio"] = mae_ctx["mask_ratio"]
+            args_eval["ttt"]["mae"]["norm_pix_loss"] = mae_ctx["norm_pix_loss"]
+            logger.info(
+                f"  MAE TTT config: mask_ratio={mae_ctx['mask_ratio']}, "
+                f"norm_pix_loss={mae_ctx['norm_pix_loss']}, patch_size={mae_ctx['patch_size']}, "
+                f"num_patches={mae_ctx['num_patches']}"
+            )
     elif not is_direct_model:
         # Native I-JEPA / Bootleg path: the predictor lives in the pretrain checkpoint.
         # (Probe/FT checkpoints only store the encoder and classifier head.) For third-party
@@ -2810,6 +3118,17 @@ def main(
             logger.info("TTT-MAE: student.norm=Identity — installing pretrain LayerNorm for TTT loss path")
             student_encoder.norm = copy.deepcopy(mae_pretrain_norm).to(device)
         mae_ctx["pretrain_norm"] = None  # drop the reference; we have it on the student now
+    elif has_predictor and crossmae_ctx is not None:
+        # TTT-CrossMAE: like TTT-MAE, but the loss path uses
+        # ``crossmae_encoder_masked_forward`` which bypasses ``encoder.norm``
+        # entirely (CrossMAE applies per-decoder-block norms inside the
+        # decoder's ``dec_norms[i]`` instead). So we don't need to install a
+        # pretrain LayerNorm on the student — the classification path keeps
+        # using whatever ``encoder.norm`` the probe was trained against.
+        logger.info("TTT-CrossMAE init: student <- encoder, decoder <- CrossMAE pretrain (cross-attn + WFM)")
+        student_encoder = copy.deepcopy(encoder)
+        student_encoder.to(device)
+        original_norm = getattr(student_encoder, "norm", nn.Identity())
     elif has_predictor and d2v_ctx is not None:
         # TTT-Data2Vec: student from probe/FT encoder, decoder from data2vec
         # ``_full`` pretrain checkpoint (already loaded into ``predictor``), and
@@ -2987,11 +3306,16 @@ def main(
             initial_predictor_state = copy.deepcopy(predictor.state_dict())
 
         # Create mask collator for TTT and resolve the pretrain-configured loss.
-        # MAE- and Data2Vec-mode TTT own their own random masking + loss, so skip these.
+        # MAE-, CrossMAE-, and Data2Vec-mode TTT own their own random masking +
+        # loss, so skip these.
         if mae_ctx is not None:
             mask_collator_ttt = None
             ttt_loss_fn = None
             ttt_loss_name = "mae_pixel_mse"
+        elif crossmae_ctx is not None:
+            mask_collator_ttt = None
+            ttt_loss_fn = None
+            ttt_loss_name = "crossmae_pixel_mse"
         elif d2v_ctx is not None:
             mask_collator_ttt = None
             ttt_loss_fn = None
@@ -3012,6 +3336,10 @@ def main(
         if mae_ctx is not None:
             logger.info(f"  mask_strategy=mae_random (ratio={mae_ctx['mask_ratio']})")
             logger.info(f"  norm_pix_loss={mae_ctx['norm_pix_loss']}")
+        elif crossmae_ctx is not None:
+            logger.info(f"  mask_strategy=mae_random (ratio={crossmae_ctx['mask_ratio']})")
+            logger.info(f"  norm_pix_loss={crossmae_ctx['norm_pix_loss']}")
+            logger.info(f"  decoder=crossmae (use_input={crossmae_ctx['use_input']})")
         elif d2v_ctx is not None:
             logger.info(f"  mask_strategy=d2v_random (ratio={d2v_ctx['mask_ratio']})")
             logger.info(
@@ -3059,6 +3387,9 @@ def main(
         "classifier_codes": sorted(ck.get("classifier_code", "") for ck in classifiers_kwargs),
         "mae_mask_ratio": mae_ctx["mask_ratio"] if mae_ctx is not None else None,
         "mae_norm_pix_loss": mae_ctx["norm_pix_loss"] if mae_ctx is not None else None,
+        "crossmae_mask_ratio": crossmae_ctx["mask_ratio"] if crossmae_ctx is not None else None,
+        "crossmae_norm_pix_loss": crossmae_ctx["norm_pix_loss"] if crossmae_ctx is not None else None,
+        "crossmae_use_input": crossmae_ctx["use_input"] if crossmae_ctx is not None else None,
         "d2v_mask_ratio": d2v_ctx["mask_ratio"] if d2v_ctx is not None else None,
         "d2v_average_top_k_layers": d2v_ctx["average_top_k_layers"] if d2v_ctx is not None else None,
     }
@@ -3346,6 +3677,7 @@ def main(
                 class_indices=ds_class_indices,
                 progress_callback=on_progress,
                 mae_ctx=mae_ctx,
+                crossmae_ctx=crossmae_ctx,
                 d2v_ctx=d2v_ctx,
             )
 

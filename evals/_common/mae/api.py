@@ -6,6 +6,7 @@ import torch
 
 from ..utils import resample_abs_pos_embed
 from . import models_vit
+from .models_crossmae import CrossMAEDecoder
 from .models_mae import MAEDecoder
 
 model_name_to_url = {
@@ -297,4 +298,219 @@ def load_pretrained_decoder(
         if pretrain_norm is not None:
             pretrain_norm.to(device)
             config["pretrain_norm"] = pretrain_norm
+    return decoder, config
+
+
+# CrossMAE encoder/decoder spec table — values match the released
+# ``imagenet-mae-cross-vit{s,b,l,h}-pretrain-wfm-...-ui.pth`` checkpoints.
+# These come from upstream ``models_cross.py`` (vit_{s,b,l,h}_patch16/14
+# factories) and the README's pretrain commands. ``decoder_depth=12`` and
+# ``use_input=True`` are part of the released checkpoint name (``-dd12-...-ui``).
+_CROSSMAE_SPECS = {
+    "vits": {
+        "encoder_embed_dim": 384,
+        "encoder_depth": 12,
+        "patch_size": 16,
+        "decoder_embed_dim": 256,
+        "decoder_num_heads": 8,
+    },
+    "vitb": {
+        "encoder_embed_dim": 768,
+        "encoder_depth": 12,
+        "patch_size": 16,
+        "decoder_embed_dim": 512,
+        "decoder_num_heads": 16,
+    },
+    "vitl": {
+        "encoder_embed_dim": 1024,
+        "encoder_depth": 24,
+        "patch_size": 16,
+        "decoder_embed_dim": 512,
+        "decoder_num_heads": 16,
+    },
+    "vith": {
+        "encoder_embed_dim": 1280,
+        "encoder_depth": 32,
+        "patch_size": 14,
+        "decoder_embed_dim": 512,
+        "decoder_num_heads": 16,
+    },
+}
+
+
+def is_crossmae_model_name(name: str) -> bool:
+    """Return True if ``name`` matches a released CrossMAE checkpoint key."""
+    return name.lower().startswith("imagenet-mae-cross-")
+
+
+def _crossmae_size_tag(name: str) -> str:
+    """Extract the size tag (``vits``/``vitb``/``vitl``/``vith``) from a CrossMAE model name."""
+    n = name.lower()
+    for tag in ("vits", "vitb", "vitl", "vith"):
+        if f"-{tag}-" in n or n.startswith(tag):
+            return tag
+    raise ValueError(f"Could not infer CrossMAE size tag from '{name}'")
+
+
+def _crossmae_parse_mask_ratios(name: str):
+    """Parse ``mr<x>`` and ``kmr<y>`` from the CrossMAE checkpoint filename.
+
+    Returns (mask_ratio, kept_mask_ratio). Falls back to (0.75, 0.75) when the
+    name is missing one of the tags — matches the most common pretrain recipe.
+    """
+    n = name.lower()
+    mr = 0.75
+    kmr = 0.75
+    for piece in n.replace(".pth", "").split("-"):
+        if piece.startswith("mr"):
+            try:
+                mr = float(piece[2:])
+            except ValueError:
+                pass
+        elif piece.startswith("kmr"):
+            try:
+                kmr = float(piece[3:])
+            except ValueError:
+                pass
+    return mr, kmr
+
+
+def load_pretrained_crossmae_decoder(
+    encoder_name: str,
+    img_size: int = 224,
+    pretrained_dir: str = DEFAULT_CACHE,
+    download: bool = True,
+    device=None,
+):
+    """Load CrossMAE's cross-attention pixel decoder + WFM for a given encoder.
+
+    The CrossMAE pretrain checkpoint already contains both encoder and decoder
+    weights (unlike Meta MAE, which ships separate ``_full`` files). This loader
+    extracts only the decoder-side parameters (``mask_token``, ``decoder_pos_embed``,
+    ``decoder_blocks.*``, ``decoder_norm.*``, ``decoder_pred.*``, ``wfm.*``,
+    ``dec_norms.*``) and assembles a :class:`CrossMAEDecoder`.
+
+    Parameters
+    ----------
+    encoder_name : str
+        A CrossMAE model name registered in :data:`model_name_to_url`, e.g.
+        ``"imagenet-mae-cross-vits-pretrain-wfm-mr0.75-kmr0.75-dd12-ep800-ui"``.
+    img_size : int
+        Input resolution. Affects ``num_patches`` and the decoder positional
+        embedding length.
+    pretrained_dir, download, device :
+        Same meaning as :func:`load_pretrained_model`.
+
+    Returns
+    -------
+    (CrossMAEDecoder, dict)
+        Decoder with weights loaded, plus a config dict containing
+        ``encoder_embed_dim``, ``encoder_depth``, ``patch_size``, ``num_patches``,
+        ``decoder_embed_dim``, ``decoder_depth``, ``mask_ratio``,
+        ``kept_mask_ratio``, ``use_input``, ``self_attn``.
+    """
+    if not is_crossmae_model_name(encoder_name):
+        raise ValueError(f"'{encoder_name}' is not a CrossMAE model name (expected 'imagenet-mae-cross-...')")
+    if encoder_name not in model_name_to_url:
+        raise ValueError(
+            f"Unknown CrossMAE checkpoint '{encoder_name}'. Available: "
+            f"{[n for n in model_name_to_url if is_crossmae_model_name(n)]}"
+        )
+
+    size_tag = _crossmae_size_tag(encoder_name)
+    spec = _CROSSMAE_SPECS[size_tag]
+    encoder_embed_dim = spec["encoder_embed_dim"]
+    encoder_depth = spec["encoder_depth"]
+    patch_size = spec["patch_size"]
+    decoder_embed_dim = spec["decoder_embed_dim"]
+    decoder_num_heads = spec["decoder_num_heads"]
+    decoder_depth = 12  # all released CrossMAE checkpoints use --decoder_depth 12 (the "-dd12-" tag)
+    use_input = True  # all released CrossMAE checkpoints use --use_input (the trailing "-ui")
+    self_attn = False  # not enabled in any released checkpoint
+
+    if img_size % patch_size != 0:
+        raise ValueError(f"img_size={img_size} not divisible by patch_size={patch_size}")
+    num_patches = (img_size // patch_size) ** 2
+
+    is_distributed = torch.distributed.is_initialized()
+    rank = torch.distributed.get_rank() if is_distributed else 0
+    weight_path = os.path.join(pretrained_dir, model_name_to_weights[encoder_name])
+
+    if not os.path.isfile(weight_path) and download:
+        if rank == 0:
+            print(
+                f"Downloading CrossMAE decoder weights from\n\t{model_name_to_url[encoder_name]}"
+                f"\n\tto {weight_path}"
+            )
+            os.makedirs(pretrained_dir, exist_ok=True)
+            urllib.request.urlretrieve(model_name_to_url[encoder_name], weight_path)
+        if is_distributed:
+            torch.distributed.barrier()
+
+    if not os.path.isfile(weight_path):
+        raise FileNotFoundError(f"CrossMAE weight file not found: {weight_path}")
+
+    print(f"=> loading CrossMAE decoder from '{weight_path}'")
+    checkpoint = torch.load(weight_path, weights_only=False, map_location="cpu")
+    state_dict = checkpoint["model"]
+
+    # Decoder portion: decoder_*, mask_token, wfm.*, dec_norms.*. The encoder
+    # portion (cls_token, pos_embed, patch_embed.*, blocks.*) is loaded
+    # separately by load_pretrained_model and is intentionally excluded here.
+    decoder_sd = {
+        k: v
+        for k, v in state_dict.items()
+        if k.startswith("decoder_") or k == "mask_token" or k.startswith("wfm.") or k.startswith("dec_norms.")
+    }
+    if not decoder_sd:
+        raise RuntimeError(f"Checkpoint at {weight_path} has no decoder keys — is this really a CrossMAE checkpoint?")
+
+    decoder = CrossMAEDecoder(
+        encoder_embed_dim=encoder_embed_dim,
+        encoder_depth=encoder_depth,
+        patch_size=patch_size,
+        num_patches=num_patches,
+        decoder_embed_dim=decoder_embed_dim,
+        decoder_depth=decoder_depth,
+        decoder_num_heads=decoder_num_heads,
+        use_input=use_input,
+        self_attn=self_attn,
+    )
+
+    # If img_size differs from pretraining (224), the stored decoder_pos_embed has the
+    # wrong length. We rebuild sincos inside CrossMAEDecoder.__init__, then overwrite
+    # only if shapes match.
+    if "decoder_pos_embed" in decoder_sd and decoder_sd["decoder_pos_embed"].shape != decoder.decoder_pos_embed.shape:
+        print(
+            f"  decoder_pos_embed shape mismatch "
+            f"{tuple(decoder_sd['decoder_pos_embed'].shape)} vs "
+            f"{tuple(decoder.decoder_pos_embed.shape)} — keeping rebuilt sincos"
+        )
+        decoder_sd.pop("decoder_pos_embed")
+
+    missing, unexpected = decoder.load_state_dict(decoder_sd, strict=False)
+    missing = [k for k in missing if k != "decoder_pos_embed"]
+    if missing or unexpected:
+        raise RuntimeError(
+            f"Unexpected CrossMAE decoder load mismatch: missing={missing}, unexpected={list(unexpected)}"
+        )
+
+    mask_ratio, kept_mask_ratio = _crossmae_parse_mask_ratios(encoder_name)
+
+    config = {
+        "model_name": encoder_name,
+        "encoder_embed_dim": encoder_embed_dim,
+        "encoder_depth": encoder_depth,
+        "patch_size": patch_size,
+        "num_patches": num_patches,
+        "decoder_embed_dim": decoder_embed_dim,
+        "decoder_depth": decoder_depth,
+        "decoder_num_heads": decoder_num_heads,
+        "use_input": use_input,
+        "self_attn": self_attn,
+        "mask_ratio": mask_ratio,
+        "kept_mask_ratio": kept_mask_ratio,
+    }
+    if device is not None:
+        decoder = decoder.to(device)
     return decoder, config
