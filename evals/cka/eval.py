@@ -31,6 +31,7 @@ import torch
 import torch.multiprocessing as mp
 import torchvision.transforms as transforms
 
+from evals._common.alignment import linear_cka
 from evals._common.helper import init_model
 from evals._common.third_party import load_pretrained_model as load_third_party_model
 from src.datasets.image_dataset import make_image_dataloader
@@ -519,27 +520,6 @@ def extract_embeddings(
         embeddings[layer_name] = torch.cat(embeddings[layer_name], dim=0)
     logger.info(f"Extracted embeddings for {samples_collected} samples")
     return embeddings
-
-
-def linear_cka(X, Y):
-    """Linear CKA between two (N, D) representation matrices.
-
-    Computed via the Gram-trace identity to avoid materialising N×N kernels.
-    Returns a Python float in [0, 1].
-    """
-    X = X - X.mean(dim=0, keepdim=True)
-    Y = Y - Y.mean(dim=0, keepdim=True)
-
-    XtX = X.T @ X
-    YtY = Y.T @ Y
-    YtX = Y.T @ X
-
-    hsic_xy = (YtX * YtX).sum()
-    hsic_xx = (XtX * XtX).sum()
-    hsic_yy = (YtY * YtY).sum()
-
-    cka = hsic_xy / (torch.sqrt(hsic_xx * hsic_yy) + 1e-10)
-    return cka.item()
 
 
 def compute_cka_matrix(embeddings_a, layers_a, embeddings_b=None, layers_b=None, symmetric=True):
