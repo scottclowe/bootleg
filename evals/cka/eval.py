@@ -1,13 +1,22 @@
 """
 CKA (Centered Kernel Alignment) evaluation.
 
-Computes linear CKA between representations from different hidden layers
-of the encoder, producing a layer-vs-layer similarity matrix. This is
-useful for understanding how hidden self-distillation (Bootleg) reshapes
-the representation geometry compared to I-JEPA or MAE.
+Computes linear CKA between representations from different layers of one or
+two encoders, producing a similarity matrix.
 
-Follows the feature-extraction-only eval pattern (like embedding_correlation):
-no probe classifiers, just encoder -> features -> CKA matrix.
+Single-model mode (default): pass `pretrain` only. The result is a square
+symmetric layer-vs-layer matrix from one encoder, useful for understanding
+how hidden self-distillation (Bootleg) reshapes the representation geometry
+compared to I-JEPA or MAE.
+
+Cross-model mode: also pass `pretrain_b` (and optionally `cka.target_layers_b`)
+in the YAML. The result is a (len(target_layers), len(target_layers_b))
+matrix; the symmetry shortcut is disabled and the diagonal-=-1 sanity check
+is skipped.
+
+Layer extraction uses each encoder's `forward_layers` (in-house ViT and
+third-party wrappers in `evals/_common/` both expose it), so any
+combination of in-house / timm / torchvision encoders works.
 """
 
 import json
@@ -38,127 +47,51 @@ pp = pprint.PrettyPrinter(indent=4)
 DEFAULT_NORMALIZATION = ((0.485, 0.456, 0.406), (0.229, 0.224, 0.225))
 
 
-def main(
-    args_eval,
-    resume_preempt=False,
-    timeout=None,
-    pretrained_checkpoint=None,
-    third_party_checkpoint=None,
-) -> dict:
+def _load_encoder(args_pretrain, third_party_override, device, resolution):
+    """Build an encoder from a `pretrain` config block.
+
+    Returns
+    -------
+    encoder : nn.Module
+    info : dict (pretraining_info from the loader)
+    num_prefix_tokens : int
+    model_name, patch_size : str, int (resolved from checkpoint config if needed)
+    pretrain_folder : str (used for output paths and run identifier)
+    third_party_kind : str or None (e.g. "dinov2", "supervised", or None for in-house)
     """
-    Main entry point for CKA evaluation.
-
-    Computes linear CKA between all pairs of hidden layers, producing
-    a symmetric similarity matrix.
-    """
-    t_start = time.time()
-
-    if third_party_checkpoint is not None:
-        logger.info(
-            f"Using third-party checkpoint override: {third_party_checkpoint} with checkpoint {pretrained_checkpoint}"
-        )
-        args_eval["pretrain"]["folder"] = os.path.join(str(third_party_checkpoint), pretrained_checkpoint)
-        args_eval["pretrain"]["checkpoint"] = pretrained_checkpoint
-    elif pretrained_checkpoint is not None:
-        logger.info(f"Using pretrained checkpoint override: {pretrained_checkpoint}")
-        pretrain_folder, ckp_fname = os.path.split(pretrained_checkpoint)
-        args_eval["pretrain"]["folder"] = pretrain_folder
-        args_eval["pretrain"]["checkpoint"] = ckp_fname
-
-    # ----------------------------------------------------------------------- #
-    #  PASSED IN PARAMS FROM CONFIG FILE
-    # ----------------------------------------------------------------------- #
-
-    # -- PRETRAIN
-    args_pretrain = args_eval["pretrain"]
-    checkpoint_key = args_pretrain["checkpoint_key"] = args_pretrain.get("checkpoint_key", "target_encoder")
+    third_party_kind = third_party_override or args_pretrain.get("third_party")
+    checkpoint_key = args_pretrain.get("checkpoint_key", "target_encoder")
+    pretrain_folder = args_pretrain.get("folder", "")
+    ckp_fname = args_pretrain.get("checkpoint", "")
+    use_sdpa = args_pretrain.get("use_sdpa", True)
     model_name = args_pretrain.get("model_name", None)
     patch_size = args_pretrain.get("patch_size", None)
     cls_tokens = args_pretrain.get("cls_tokens", None)
     reg_tokens = args_pretrain.get("reg_tokens", None)
-    pretrain_folder = args_pretrain["folder"]
-    ckp_fname = args_pretrain["checkpoint"]
-    use_sdpa = args_pretrain["use_sdpa"] = args_pretrain.get("use_sdpa", True)
-    pretrained_path = os.path.join(pretrain_folder, ckp_fname)
 
-    # -- DATA
-    args_data = args_eval["data"]
-    num_workers = args_data["num_workers"] = args_data.get("num_workers", 8)
-    root_path = args_data["root_path"]
-    image_folder = args_data.get("image_folder", "imagenet/")
-    resolution = args_data["resolution"] = args_data.get("resolution", 224)
-    batch_size = args_data["batch_size"] = args_data.get("batch_size", 64)
-    num_samples = args_data["num_samples"] = args_data.get("num_samples", 10000)
-    normalization = args_data["normalization"] = args_data.get("normalization", None)
-    persistent_workers = args_data["persistent_workers"] = args_data.get("persistent_workers", True)
+    if third_party_kind is not None:
+        if str(third_party_kind).lower() == "supervised":
+            from evals._common.supervised import (
+                load_pretrained_model as load_supervised_model,
+            )
 
-    # -- CKA
-    args_cka = args_eval["cka"] = args_eval.get("cka", {})
-    target_layers = args_cka["target_layers"] = args_cka.get(
-        "target_layers",
-        ["block0.out", "block3.out", "block6.out", "block9.out", "block11.out", "final"],
-    )
-    standardization = args_cka["standardization"] = args_cka.get("standardization", "noop")
-    include_prefix_tokens = args_cka["include_prefix_tokens"] = args_cka.get("include_prefix_tokens", False)
-    save_matrices = args_cka["save_matrices"] = args_cka.get("save_matrices", True)
-
-    # -- OPTIMIZATION
-    args_opt = args_eval["optimization"] = args_eval.get("optimization", {})
-    use_bfloat16 = args_opt["use_bfloat16"] = args_opt.get("use_bfloat16", True)
-    if use_bfloat16:
-        amp_dtype = torch.bfloat16
+            encoder, info = load_supervised_model(
+                model_name=ckp_fname or "vit_base_patch16_224.augreg_in21k_ft_in1k",
+                img_size=resolution,
+                drop_path=0.0,
+                device=device,
+            )
+        else:
+            encoder, info = load_third_party_model(
+                model_type=third_party_kind,
+                model_name=ckp_fname,
+                img_size=resolution,
+                device=device,
+                checkpoint_key=checkpoint_key,
+            )
     else:
-        amp_dtype = None
-
-    # -- LOGGING
-    args_logging = args_eval["logging"] = args_eval.get("logging", {})
-    eval_tag = args_logging["tag"] = args_logging.get("tag", None)
-    use_wandb = args_logging["use_wandb"] = args_logging.get("use_wandb", False)
-
-    if eval_tag is None and args_eval.get("config_file") is not None:
-        config_filename = os.path.splitext(os.path.basename(args_eval["config_file"]))[0]
-        eval_tag = args_logging["tag"] = config_filename
-
-    # Seed
-    global_seed = args_eval.get("seed", 0)
-    random.seed(global_seed)
-    np.random.seed(global_seed)
-    torch.manual_seed(global_seed)
-    torch.backends.cudnn.benchmark = True
-
-    # ----------------------------------------------------------------------- #
-
-    try:
-        mp.set_start_method("spawn")
-    except Exception:
-        pass
-
-    if not torch.cuda.is_available():
-        device = torch.device("cpu")
-    else:
-        device = torch.device("cuda:0")
-        torch.cuda.set_device(device)
-
-    world_size, rank = init_distributed()
-    logger.info(f"Initialized (rank/world-size) {rank}/{world_size}")
-    if rank > 0:
-        logger.setLevel(logging.WARNING)
-        use_wandb = False
-
-    # ----------------------------------------------------------------------- #
-    # Initialize model
-    # ----------------------------------------------------------------------- #
-
-    if third_party_checkpoint is not None:
-        encoder, pretraining_info = load_third_party_model(
-            model_type=third_party_checkpoint,
-            model_name=pretrained_checkpoint,
-            img_size=resolution,
-            device=device,
-            checkpoint_key=checkpoint_key,
-        )
-    else:
-        encoder, pretraining_info = init_model(
+        pretrained_path = os.path.join(pretrain_folder, ckp_fname) if pretrain_folder and ckp_fname else None
+        encoder, info = init_model(
             crop_size=resolution,
             device=device,
             pretrained=pretrained_path,
@@ -169,54 +102,196 @@ def main(
             checkpoint_key=checkpoint_key,
             use_sdpa=use_sdpa,
         )
+
     encoder.eval()
     for p in encoder.parameters():
         p.requires_grad = False
 
-    # Update config from checkpoint if not specified
+    cfg = (info or {}).get("config", {}) if isinstance(info, dict) else {}
     if model_name is None:
-        model_name = args_eval["pretrain"]["model_name"] = pretraining_info["config"]["meta"]["model_name"]
+        model_name = cfg.get("meta", {}).get("model_name", model_name)
     if patch_size is None:
-        patch_size = args_eval["pretrain"]["patch_size"] = pretraining_info["config"]["mask"]["patch_size"]
+        patch_size = cfg.get("mask", {}).get("patch_size", patch_size)
     if cls_tokens is None:
-        cls_tokens = args_eval["pretrain"]["cls_tokens"] = pretraining_info["config"]["meta"].get("cls_tokens", 0)
+        cls_tokens = cfg.get("meta", {}).get("cls_tokens", 0) or 0
     if reg_tokens is None:
-        reg_tokens = args_eval["pretrain"]["reg_tokens"] = pretraining_info["config"]["meta"].get("reg_tokens", 0)
+        reg_tokens = cfg.get("meta", {}).get("reg_tokens", 0) or 0
+    num_prefix_tokens = (cls_tokens or 0) + (reg_tokens or 0)
 
-    num_prefix_tokens = cls_tokens + reg_tokens
+    return encoder, info, num_prefix_tokens, model_name, patch_size, pretrain_folder, third_party_kind
 
-    grid_size = resolution // patch_size
-    num_patches = grid_size * grid_size
-    logger.info(f"Grid size: {grid_size}x{grid_size}, num_patches: {num_patches}")
+
+def _run_identifier(pretrain_folder, third_party_kind, ckp_fname):
+    """Short identifier for use in wandb run names."""
+    if third_party_kind is not None:
+        base = ckp_fname or pretrain_folder or str(third_party_kind)
+    else:
+        base = pretrain_folder or ckp_fname
+    return os.path.basename(str(base).rstrip("/")) or str(third_party_kind or "model")
+
+
+def main(
+    args_eval,
+    resume_preempt=False,
+    timeout=None,
+    pretrained_checkpoint=None,
+    third_party_checkpoint=None,
+) -> dict:
+    """
+    Main entry point for CKA evaluation. Single-model when ``pretrain_b`` is
+    absent from the config, cross-model when it's present.
+    """
+    t_start = time.time()
+
+    # CLI override applies to model A only; model B is YAML-only.
+    if third_party_checkpoint is not None:
+        logger.info(
+            f"Using third-party checkpoint override (model A): "
+            f"{third_party_checkpoint} with checkpoint {pretrained_checkpoint}"
+        )
+        args_eval.setdefault("pretrain", {})
+        args_eval["pretrain"]["folder"] = os.path.join(str(third_party_checkpoint), pretrained_checkpoint or "")
+        args_eval["pretrain"]["checkpoint"] = pretrained_checkpoint or ""
+    elif pretrained_checkpoint is not None:
+        logger.info(f"Using pretrained checkpoint override (model A): {pretrained_checkpoint}")
+        pretrain_folder, ckp_fname = os.path.split(pretrained_checkpoint)
+        args_eval.setdefault("pretrain", {})
+        args_eval["pretrain"]["folder"] = pretrain_folder
+        args_eval["pretrain"]["checkpoint"] = ckp_fname
 
     # ----------------------------------------------------------------------- #
-    # Setup output directory
+    # Config
     # ----------------------------------------------------------------------- #
+    args_pretrain_a = args_eval["pretrain"]
+    args_pretrain_b = args_eval.get("pretrain_b")  # optional
 
-    folder = os.path.join(pretrain_folder, "cka/")
+    args_data = args_eval["data"]
+    num_workers = args_data["num_workers"] = args_data.get("num_workers", 8)
+    root_path = args_data["root_path"]
+    image_folder = args_data.get("image_folder", "imagenet/")
+    resolution = args_data["resolution"] = args_data.get("resolution", 224)
+    batch_size = args_data["batch_size"] = args_data.get("batch_size", 64)
+    num_samples = args_data["num_samples"] = args_data.get("num_samples", 10000)
+    normalization = args_data["normalization"] = args_data.get("normalization", None)
+    persistent_workers = args_data["persistent_workers"] = args_data.get("persistent_workers", True)
+
+    args_cka = args_eval["cka"] = args_eval.get("cka", {})
+    target_layers_a = args_cka["target_layers"] = args_cka.get(
+        "target_layers",
+        ["block0.out", "block3.out", "block6.out", "block9.out", "block11.out", "final"],
+    )
+    target_layers_b = args_cka.get("target_layers_b", None)
+    standardization = args_cka["standardization"] = args_cka.get("standardization", "noop")
+    include_prefix_tokens = args_cka["include_prefix_tokens"] = args_cka.get("include_prefix_tokens", False)
+    save_matrices = args_cka["save_matrices"] = args_cka.get("save_matrices", True)
+
+    args_opt = args_eval["optimization"] = args_eval.get("optimization", {})
+    use_bfloat16 = args_opt["use_bfloat16"] = args_opt.get("use_bfloat16", True)
+    amp_dtype = torch.bfloat16 if use_bfloat16 else None
+
+    args_logging = args_eval["logging"] = args_eval.get("logging", {})
+    eval_tag = args_logging["tag"] = args_logging.get("tag", None)
+    use_wandb = args_logging["use_wandb"] = args_logging.get("use_wandb", False)
+    if eval_tag is None and args_eval.get("config_file") is not None:
+        config_filename = os.path.splitext(os.path.basename(args_eval["config_file"]))[0]
+        eval_tag = args_logging["tag"] = config_filename
+
+    global_seed = args_eval.get("seed", 0)
+    random.seed(global_seed)
+    np.random.seed(global_seed)
+    torch.manual_seed(global_seed)
+    torch.backends.cudnn.benchmark = True
+
+    try:
+        mp.set_start_method("spawn")
+    except Exception:
+        pass
+
+    if torch.cuda.is_available():
+        device = torch.device("cuda:0")
+        torch.cuda.set_device(device)
+    else:
+        device = torch.device("cpu")
+
+    world_size, rank = init_distributed()
+    logger.info(f"Initialized (rank/world-size) {rank}/{world_size}")
+    if rank > 0:
+        logger.setLevel(logging.WARNING)
+        use_wandb = False
+
+    # ----------------------------------------------------------------------- #
+    # Encoders (one or two)
+    # ----------------------------------------------------------------------- #
+    encoder_a, info_a, prefix_a, model_name_a, patch_a, folder_a, tp_a = _load_encoder(
+        args_pretrain_a, third_party_checkpoint, device, resolution
+    )
+    args_eval["pretrain"]["model_name"] = model_name_a
+    args_eval["pretrain"]["patch_size"] = patch_a
+
+    cross_model = args_pretrain_b is not None
+    if cross_model:
+        encoder_b, info_b, prefix_b, model_name_b, patch_b, folder_b, tp_b = _load_encoder(
+            args_pretrain_b, None, device, resolution
+        )
+        args_eval["pretrain_b"]["model_name"] = model_name_b
+        args_eval["pretrain_b"]["patch_size"] = patch_b
+        if target_layers_b is None:
+            target_layers_b = target_layers_a
+            args_cka["target_layers_b"] = target_layers_b
+    else:
+        encoder_b = encoder_a
+        info_b = info_a
+        prefix_b = prefix_a
+        model_name_b = model_name_a
+        patch_b = patch_a
+        folder_b = folder_a
+        tp_b = tp_a
+        target_layers_b = target_layers_a
+
+    grid_size_a = resolution // (patch_a or 16)
+    logger.info(f"Model A: {model_name_a} ({grid_size_a}x{grid_size_a} grid, prefix tokens={prefix_a})")
+    if cross_model:
+        grid_size_b = resolution // (patch_b or 16)
+        logger.info(f"Model B: {model_name_b} ({grid_size_b}x{grid_size_b} grid, prefix tokens={prefix_b})")
+    logger.info(f"Cross-model={cross_model}")
+
+    # ----------------------------------------------------------------------- #
+    # Output directory & wandb
+    # ----------------------------------------------------------------------- #
+    folder = os.path.join(folder_a, "cka/") if folder_a else "cka/"
     if eval_tag is not None:
         folder = os.path.join(folder, eval_tag)
     if rank == 0:
         os.makedirs(folder, exist_ok=True)
 
-    # ----------------------------------------------------------------------- #
-    # Initialize wandb
-    # ----------------------------------------------------------------------- #
-
     if use_wandb:
         import wandb
 
-        wandb_run_name = f"{eval_tag}__" + os.path.basename(pretrain_folder.strip("/"))
+        ckp_a = args_pretrain_a.get("checkpoint", "")
+        id_a = _run_identifier(folder_a, tp_a, ckp_a)
+        if cross_model:
+            ckp_b = args_pretrain_b.get("checkpoint", "")
+            id_b = _run_identifier(folder_b, tp_b, ckp_b)
+            wandb_run_name = f"{eval_tag}__{id_a}__vs__{id_b}"
+        else:
+            wandb_run_name = f"{eval_tag}__{id_a}"
         wandb_run_id = os.environ.get("SLURM_JOB_ID", None)
         if wandb_run_id is not None and os.environ.get("SLURM_CLUSTER_NAME", "") != "":
             wandb_run_id = os.environ["SLURM_CLUSTER_NAME"] + "." + wandb_run_id
         tags = ["eval", "cka", eval_tag] if eval_tag else ["eval", "cka"]
+        if cross_model:
+            tags.append("cross_model")
         extra_config = {"slurm_cluster": os.environ.get("SLURM_CLUSTER_NAME", "")}
-        if pretraining_info is not None:
-            if "run_id" in pretraining_info:
-                extra_config["pretrain_id"] = pretraining_info["run_id"]
-            if "epoch" in pretraining_info:
-                extra_config["pretrain_epoch"] = pretraining_info["epoch"]
+        if isinstance(info_a, dict):
+            if "run_id" in info_a:
+                extra_config["pretrain_id"] = info_a["run_id"]
+            if "epoch" in info_a:
+                extra_config["pretrain_epoch"] = info_a["epoch"]
+        if cross_model and isinstance(info_b, dict):
+            if "run_id" in info_b:
+                extra_config["pretrain_id_b"] = info_b["run_id"]
+            if "epoch" in info_b:
+                extra_config["pretrain_epoch_b"] = info_b["epoch"]
         wandb_args = {
             "project": "bootleg",
             "name": wandb_run_name,
@@ -237,9 +312,8 @@ def main(
             log_gpu_diagnostics()
 
     # ----------------------------------------------------------------------- #
-    # Create dataloader
+    # Dataloader (shared across models — same images for both encoders)
     # ----------------------------------------------------------------------- #
-
     dataloader = make_dataloader(
         root_path=root_path,
         image_folder=image_folder,
@@ -255,102 +329,123 @@ def main(
     # ----------------------------------------------------------------------- #
     # Extract embeddings
     # ----------------------------------------------------------------------- #
-
-    logger.info(f"Extracting embeddings from {len(target_layers)} layers...")
-    embeddings = extract_embeddings(
-        encoder=encoder,
+    logger.info(f"Extracting embeddings from model A ({len(target_layers_a)} layers)...")
+    embeddings_a = extract_embeddings(
+        encoder=encoder_a,
         dataloader=dataloader,
-        target_layers=target_layers,
+        target_layers=target_layers_a,
         device=device,
         amp_dtype=amp_dtype,
         num_samples=num_samples,
         include_prefix_tokens=include_prefix_tokens,
-        num_prefix_tokens=num_prefix_tokens,
+        num_prefix_tokens=prefix_a,
         standardization=standardization,
     )
 
-    # ----------------------------------------------------------------------- #
-    # Compute CKA matrix
-    # ----------------------------------------------------------------------- #
+    if cross_model:
+        logger.info(f"Extracting embeddings from model B ({len(target_layers_b)} layers)...")
+        embeddings_b = extract_embeddings(
+            encoder=encoder_b,
+            dataloader=dataloader,
+            target_layers=target_layers_b,
+            device=device,
+            amp_dtype=amp_dtype,
+            num_samples=num_samples,
+            include_prefix_tokens=include_prefix_tokens,
+            num_prefix_tokens=prefix_b,
+            standardization=standardization,
+        )
+    else:
+        embeddings_b = embeddings_a
 
+    # ----------------------------------------------------------------------- #
+    # CKA matrix (symmetry shortcut only when both sides are the same model+layers)
+    # ----------------------------------------------------------------------- #
     logger.info("Computing CKA matrix...")
-    cka_matrix = compute_cka_matrix(embeddings, target_layers)
+    cka_matrix = compute_cka_matrix(
+        embeddings_a,
+        target_layers_a,
+        embeddings_b,
+        target_layers_b,
+        symmetric=(not cross_model and target_layers_a == target_layers_b),
+    )
 
-    # ----------------------------------------------------------------------- #
-    # Verification
-    # ----------------------------------------------------------------------- #
-
-    diag = torch.diag(cka_matrix)
-    if not torch.allclose(diag, torch.ones_like(diag), atol=1e-4):
-        logger.warning(f"CKA diagonal is not all 1.0: {diag}")
-
+    # Sanity checks (diagonal-=-1 only meaningful in single-model mode)
+    if not cross_model:
+        diag = torch.diag(cka_matrix)
+        if not torch.allclose(diag, torch.ones_like(diag), atol=1e-4):
+            logger.warning(f"CKA diagonal is not all 1.0: {diag}")
     min_val, max_val = cka_matrix.min().item(), cka_matrix.max().item()
     if min_val < -1e-5 or max_val > 1.0 + 1e-5:
         logger.warning(f"CKA values out of expected range [0, 1]: [{min_val}, {max_val}]")
 
     # ----------------------------------------------------------------------- #
-    # Compute summary statistics
+    # Summary statistics
     # ----------------------------------------------------------------------- #
-
+    n_samples_used = embeddings_a[target_layers_a[0]].shape[0]
     results = {
         "cka_matrix": cka_matrix,
-        "target_layers": target_layers,
-        "num_samples": embeddings[target_layers[0]].shape[0],
+        "target_layers_a": target_layers_a,
+        "target_layers_b": target_layers_b,
+        "cross_model": cross_model,
+        "num_samples": n_samples_used,
     }
 
-    summary_stats = {}
-    n_layers = len(target_layers)
-    off_diag_mask = ~torch.eye(n_layers, dtype=torch.bool)
-    summary_stats["mean_off_diagonal"] = cka_matrix[off_diag_mask].mean().item()
-
-    # Adjacent layer similarity (average CKA between consecutive layers)
-    if n_layers > 1:
-        adjacent_cka = [cka_matrix[i, i + 1].item() for i in range(n_layers - 1)]
-        summary_stats["mean_adjacent"] = sum(adjacent_cka) / len(adjacent_cka)
-
-    # First-last similarity
-    summary_stats["first_last"] = cka_matrix[0, -1].item()
-
-    summary_stats["num_samples"] = results["num_samples"]
-    summary_stats["processing_time"] = time.time() - t_start
+    summary_stats = {"num_samples": n_samples_used, "processing_time": time.time() - t_start}
+    if cross_model:
+        # For asymmetric layer×layer: mean, max, and the argmax pair (most aligned layer pair).
+        flat = cka_matrix.flatten()
+        argmax = int(flat.argmax().item())
+        i, j = argmax // cka_matrix.shape[1], argmax % cka_matrix.shape[1]
+        summary_stats["mean"] = cka_matrix.mean().item()
+        summary_stats["max"] = cka_matrix.max().item()
+        summary_stats["argmax_layer_a"] = target_layers_a[i]
+        summary_stats["argmax_layer_b"] = target_layers_b[j]
+        # Per-row (per-A-layer) best match in B — gives a "best B-layer for each A-layer".
+        best_b_per_a = cka_matrix.argmax(dim=1)
+        summary_stats["best_layer_b_per_a"] = {
+            target_layers_a[i]: target_layers_b[int(best_b_per_a[i].item())] for i in range(len(target_layers_a))
+        }
+    else:
+        n_layers = len(target_layers_a)
+        off_diag_mask = ~torch.eye(n_layers, dtype=torch.bool)
+        summary_stats["mean_off_diagonal"] = cka_matrix[off_diag_mask].mean().item()
+        if n_layers > 1:
+            adjacent_cka = [cka_matrix[i, i + 1].item() for i in range(n_layers - 1)]
+            summary_stats["mean_adjacent"] = sum(adjacent_cka) / len(adjacent_cka)
+        summary_stats["first_last"] = cka_matrix[0, -1].item()
 
     results["summary_stats"] = summary_stats
 
     # ----------------------------------------------------------------------- #
-    # Logging to wandb
+    # Logging + save
     # ----------------------------------------------------------------------- #
-
     if use_wandb:
         log_to_wandb(
             cka_matrix=cka_matrix,
-            target_layers=target_layers,
+            target_layers_a=target_layers_a,
+            target_layers_b=target_layers_b,
             summary_stats=summary_stats,
+            cross_model=cross_model,
         )
-
-    # ----------------------------------------------------------------------- #
-    # Save results
-    # ----------------------------------------------------------------------- #
 
     if rank == 0 and save_matrices:
         npz_path = os.path.join(folder, "results.npz")
         save_dict = {
             "cka_matrix": cka_matrix.cpu().numpy(),
-            "target_layers": target_layers,
-            "num_samples": results["num_samples"],
+            "target_layers_a": target_layers_a,
+            "target_layers_b": target_layers_b,
+            "cross_model": cross_model,
+            "num_samples": n_samples_used,
         }
         np.savez(npz_path, **save_dict)
         logger.info(f"Saved CKA matrix to {npz_path}")
 
         json_path = os.path.join(folder, "results.json")
-        json_dict = {
-            "summary_stats": summary_stats,
-            "config": args_eval,
-        }
         with open(json_path, "w") as f:
-            json.dump(json_dict, f, indent=2)
+            json.dump({"summary_stats": summary_stats, "config": args_eval}, f, indent=2)
         logger.info(f"Saved summary to {json_path}")
 
-    # Finish wandb
     if use_wandb:
         import wandb
 
@@ -370,11 +465,10 @@ def extract_embeddings(
     num_prefix_tokens,
     standardization,
 ):
-    """
-    Extract embeddings from the encoder for all target layers.
+    """Extract per-layer embeddings.
 
-    Returns:
-        Dictionary mapping layer names to tensors of shape (num_samples, num_tokens, embed_dim)
+    Uses ``forward_layers``, which is supported by both the in-house ViT and
+    the third-party wrappers under ``evals/_common/``.
     """
     embeddings = {layer: [] for layer in target_layers}
     samples_collected = 0
@@ -383,10 +477,12 @@ def extract_embeddings(
     if not use_amp:
         amp_dtype = torch.float32
 
-    encoder_kwargs = {}
-    if hasattr(encoder, "reg_tokens") or (hasattr(encoder, "module") and hasattr(encoder.module, "reg_tokens")):
-        encoder_kwargs["remove_reg_tokens"] = False
-        encoder_kwargs["remove_cls_tokens"] = False
+    base = encoder.module if hasattr(encoder, "module") else encoder
+    if not hasattr(base, "forward_layers"):
+        raise RuntimeError(
+            f"Encoder {type(base).__name__} does not implement forward_layers(); "
+            "cross-model CKA needs the unified forward_layers API."
+        )
 
     with torch.no_grad():
         for batch_idx, data in enumerate(dataloader):
@@ -394,126 +490,110 @@ def extract_embeddings(
                 break
 
             imgs = data[0].to(device, non_blocking=True)
-            batch_size = imgs.shape[0]
-
+            bsz = imgs.shape[0]
             if num_samples is not None:
                 remaining = num_samples - samples_collected
-                if batch_size > remaining:
+                if bsz > remaining:
                     imgs = imgs[:remaining]
-                    batch_size = remaining
+                    bsz = remaining
 
             with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
-                outputs = encoder.forward_targets(
-                    imgs,
-                    target_names=set(target_layers),
-                    **encoder_kwargs,
-                )
+                outputs = base.forward_layers(imgs, layers=set(target_layers))
 
             for layer_name in target_layers:
+                if layer_name not in outputs:
+                    raise KeyError(
+                        f"Layer '{layer_name}' not produced by forward_layers; " f"available: {sorted(outputs.keys())}"
+                    )
                 emb = outputs[layer_name]
-
-                if not include_prefix_tokens and num_prefix_tokens > 0:
+                if emb.dim() == 3 and not include_prefix_tokens and num_prefix_tokens > 0:
                     emb = emb[:, num_prefix_tokens:]
-
                 [emb] = apply_standardization([emb], standardization)
-
                 embeddings[layer_name].append(emb.cpu())
 
-            samples_collected += batch_size
-
+            samples_collected += bsz
             if batch_idx % 50 == 0:
                 logger.info(f"Processed {samples_collected} samples...")
 
     for layer_name in target_layers:
         embeddings[layer_name] = torch.cat(embeddings[layer_name], dim=0)
-
     logger.info(f"Extracted embeddings for {samples_collected} samples")
     return embeddings
 
 
 def linear_cka(X, Y):
-    """
-    Compute linear CKA between two representation matrices.
+    """Linear CKA between two (N, D) representation matrices.
 
-    Args:
-        X: Tensor of shape (N, D1) - N samples, D1 features
-        Y: Tensor of shape (N, D2) - N samples, D2 features
-
-    Returns:
-        Scalar CKA value in [0, 1]
+    Computed via the Gram-trace identity to avoid materialising N×N kernels.
+    Returns a Python float in [0, 1].
     """
-    # Center the representations
     X = X - X.mean(dim=0, keepdim=True)
     Y = Y - Y.mean(dim=0, keepdim=True)
 
-    # Compute CKA = ||Y^T X||_F^2 / (||X^T X||_F * ||Y^T Y||_F)
-    # Use the trick: ||Y^T X||_F^2 = trace((X^T X)(Y^T Y))
-    # which avoids materializing the full N x N kernel matrices
+    XtX = X.T @ X
+    YtY = Y.T @ Y
+    YtX = Y.T @ X
 
-    XtX = X.T @ X  # (D1, D1)
-    YtY = Y.T @ Y  # (D2, D2)
-    YtX = Y.T @ X  # (D2, D1)
-
-    hsic_xy = (YtX * YtX).sum()  # ||Y^T X||_F^2
-    hsic_xx = (XtX * XtX).sum()  # ||X^T X||_F^2
-    hsic_yy = (YtY * YtY).sum()  # ||Y^T Y||_F^2
+    hsic_xy = (YtX * YtX).sum()
+    hsic_xx = (XtX * XtX).sum()
+    hsic_yy = (YtY * YtY).sum()
 
     cka = hsic_xy / (torch.sqrt(hsic_xx * hsic_yy) + 1e-10)
     return cka.item()
 
 
-def compute_cka_matrix(embeddings, layer_names):
+def compute_cka_matrix(embeddings_a, layers_a, embeddings_b=None, layers_b=None, symmetric=True):
+    """Pairwise linear CKA between layer embeddings.
+
+    When ``embeddings_b is None`` (or matches ``embeddings_a`` and layers
+    match), produces a square symmetric matrix. Otherwise returns a
+    rectangular (len(layers_a), len(layers_b)) matrix with no symmetry
+    shortcut.
     """
-    Compute CKA matrix between all pairs of layers.
+    if embeddings_b is None:
+        embeddings_b = embeddings_a
+        layers_b = layers_a
+    if layers_b is None:
+        layers_b = layers_a
 
-    Args:
-        embeddings: Dictionary mapping layer names to tensors of shape
-                   (num_samples, num_tokens, embed_dim)
-        layer_names: List of layer names in order
+    flat_a = {name: embeddings_a[name].reshape(-1, embeddings_a[name].shape[-1]).float() for name in layers_a}
+    flat_b = {name: embeddings_b[name].reshape(-1, embeddings_b[name].shape[-1]).float() for name in layers_b}
 
-    Returns:
-        Tensor of shape (num_layers, num_layers) containing pairwise CKA values
-    """
-    num_layers = len(layer_names)
-    cka_matrix = torch.zeros(num_layers, num_layers, dtype=torch.float32)
+    n_a, n_b = len(layers_a), len(layers_b)
+    cka = torch.zeros(n_a, n_b, dtype=torch.float32)
 
-    # Flatten each layer's embeddings to (N * T, D)
-    flat = {}
-    for name in layer_names:
-        emb = embeddings[name]
-        flat[name] = emb.reshape(-1, emb.shape[-1]).float()
-
-    for i, name_i in enumerate(layer_names):
-        logger.info(f"  CKA row {i + 1}/{num_layers}: {name_i}")
-        for j, name_j in enumerate(layer_names):
-            if j < i:
-                cka_matrix[i, j] = cka_matrix[j, i]
+    for i, name_i in enumerate(layers_a):
+        logger.info(f"  CKA row {i + 1}/{n_a}: {name_i}")
+        for j, name_j in enumerate(layers_b):
+            if symmetric and j < i:
+                cka[i, j] = cka[j, i]
             else:
-                cka_matrix[i, j] = linear_cka(flat[name_i], flat[name_j])
+                cka[i, j] = linear_cka(flat_a[name_i], flat_b[name_j])
+    return cka
 
-    return cka_matrix
 
-
-def log_to_wandb(cka_matrix, target_layers, summary_stats):
+def log_to_wandb(cka_matrix, target_layers_a, target_layers_b, summary_stats, cross_model):
     """Log CKA matrix and statistics to wandb."""
     import matplotlib.pyplot as plt
     import wandb
 
     cka_np = cka_matrix.cpu().numpy()
 
-    # Table
-    table_data = [[target_layers[i]] + cka_np[i].tolist() for i in range(len(target_layers))]
-    table = wandb.Table(columns=["layer"] + target_layers, data=table_data)
+    # Table — one row per A-layer, columns = B-layers (plus the row-label column).
+    table_data = [[target_layers_a[i]] + cka_np[i].tolist() for i in range(len(target_layers_a))]
+    table = wandb.Table(columns=["layer_a"] + list(target_layers_b), data=table_data)
     wandb.log({"CKA/matrix/table": table})
 
     # Heatmap
-    fig, ax = plt.subplots(figsize=(8, 8))
-    im = ax.imshow(cka_np, cmap="viridis", vmin=0, vmax=1)
-    ax.set_xticks(range(len(target_layers)))
-    ax.set_yticks(range(len(target_layers)))
-    ax.set_xticklabels(target_layers, rotation=45, ha="right")
-    ax.set_yticklabels(target_layers)
-    ax.set_title("Linear CKA")
+    fig, ax = plt.subplots(figsize=(max(6, 0.5 * len(target_layers_b) + 4), max(6, 0.5 * len(target_layers_a) + 4)))
+    im = ax.imshow(cka_np, cmap="viridis", vmin=0, vmax=1, aspect="auto")
+    ax.set_xticks(range(len(target_layers_b)))
+    ax.set_yticks(range(len(target_layers_a)))
+    ax.set_xticklabels(target_layers_b, rotation=45, ha="right")
+    ax.set_yticklabels(target_layers_a)
+    ax.set_xlabel("model B layer" if cross_model else "layer")
+    ax.set_ylabel("model A layer" if cross_model else "layer")
+    ax.set_title("Linear CKA" + (" (cross-model)" if cross_model else ""))
     plt.colorbar(im)
     plt.tight_layout()
     try:
@@ -522,9 +602,9 @@ def log_to_wandb(cka_matrix, target_layers, summary_stats):
         logger.warning("Failed to log CKA heatmap (disk full?)")
     plt.close(fig)
 
-    # Summary statistics
     for key, value in summary_stats.items():
-        wandb.log({f"CKA/{key}": value})
+        if isinstance(value, (int, float)):
+            wandb.log({f"CKA/{key}": value})
 
 
 def make_dataloader(
