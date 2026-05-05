@@ -32,7 +32,7 @@ classifiers:
     lr_final: 0.0
     lr_ref: 0.0001
     lr_start: 0.0
-    warmup: 5.0
+    warmup: 1.0
     wd_final: 0.05
     wd_ref: 0.05
   - classifier_type: MaskTransformer
@@ -44,7 +44,7 @@ classifiers:
     lr_final: 0.0
     lr_ref: 0.0003
     lr_start: 0.0
-    warmup: 5.0
+    warmup: 1.0
     wd_final: 0.05
     wd_ref: 0.05
   - classifier_type: MaskTransformer
@@ -56,7 +56,7 @@ classifiers:
     lr_final: 0.0
     lr_ref: 0.001
     lr_start: 0.0
-    warmup: 5.0
+    warmup: 1.0
     wd_final: 0.05
     wd_ref: 0.05
   - classifier_type: MaskTransformer
@@ -68,7 +68,7 @@ classifiers:
     lr_final: 0.0
     lr_ref: 0.003
     lr_start: 0.0
-    warmup: 5.0
+    warmup: 1.0
     wd_final: 0.05
     wd_ref: 0.05
 pretrain:
