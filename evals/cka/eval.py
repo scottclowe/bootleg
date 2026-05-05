@@ -1,18 +1,23 @@
 """
-CKA (Centered Kernel Alignment) evaluation.
+Representation similarity evaluation: linear CKA + RSA jointly.
 
-Computes linear CKA between representations from different layers of one or
-two encoders, producing a similarity matrix.
+Computes both a linear CKA matrix and a Spearman-of-RDMs RSA matrix between
+representations from different layers of one or two encoders. Both are
+basis-invariant on each side, so cross-architecture / cross-method
+comparisons work without alignment. Reporting both is the standard
+practice (e.g. Kornblith et al. 2019) since CKA and RSA disagree for some
+network pairs — CKA captures second-order kernel structure, RSA captures
+the rank order of pairwise distances.
 
-Single-model mode (default): pass `pretrain` only. The result is a square
-symmetric layer-vs-layer matrix from one encoder, useful for understanding
-how hidden self-distillation (Bootleg) reshapes the representation geometry
-compared to I-JEPA or MAE.
+Single-model mode (default): pass `pretrain` only. Results are square
+symmetric layer-vs-layer matrices from one encoder, useful for
+understanding how hidden self-distillation (Bootleg) reshapes the
+representation geometry compared to I-JEPA or MAE.
 
-Cross-model mode: also pass `pretrain_b` (and optionally `cka.target_layers_b`)
-in the YAML. The result is a (len(target_layers), len(target_layers_b))
-matrix; the symmetry shortcut is disabled and the diagonal-=-1 sanity check
-is skipped.
+Cross-model mode: also pass `pretrain_b` (and optionally
+`cka.target_layers_b`) in the YAML. Results are (len(target_layers),
+len(target_layers_b)) matrices; the symmetry shortcut is disabled and the
+diagonal-=-1 sanity check is skipped.
 
 Layer extraction uses each encoder's `forward_layers` (in-house ViT and
 third-party wrappers in `evals/_common/` both expose it), so any
@@ -31,7 +36,7 @@ import torch
 import torch.multiprocessing as mp
 import torchvision.transforms as transforms
 
-from evals._common.alignment import linear_cka
+from evals._common.alignment import compute_rdm, linear_cka, rsa_from_rdms
 from evals._common.helper import init_model
 from evals._common.third_party import load_pretrained_model as load_third_party_model
 from src.datasets.image_dataset import make_image_dataloader
@@ -185,6 +190,7 @@ def main(
     standardization = args_cka["standardization"] = args_cka.get("standardization", "noop")
     include_prefix_tokens = args_cka["include_prefix_tokens"] = args_cka.get("include_prefix_tokens", False)
     save_matrices = args_cka["save_matrices"] = args_cka.get("save_matrices", True)
+    rsa_max_stimuli = args_cka["rsa_max_stimuli"] = args_cka.get("rsa_max_stimuli", 2000)
 
     args_opt = args_eval["optimization"] = args_eval.get("optimization", {})
     use_bfloat16 = args_opt["use_bfloat16"] = args_opt.get("use_bfloat16", True)
@@ -360,87 +366,79 @@ def main(
         embeddings_b = embeddings_a
 
     # ----------------------------------------------------------------------- #
-    # CKA matrix (symmetry shortcut only when both sides are the same model+layers)
+    # Similarity matrices (CKA + RSA). Symmetry shortcut only when both
+    # sides are the same model with the same layer list.
     # ----------------------------------------------------------------------- #
+    symmetric = (not cross_model) and target_layers_a == target_layers_b
     logger.info("Computing CKA matrix...")
-    cka_matrix = compute_cka_matrix(
+    cka_matrix = compute_cka_matrix(embeddings_a, target_layers_a, embeddings_b, target_layers_b, symmetric=symmetric)
+    logger.info("Computing RSA matrix...")
+    rsa_matrix = compute_rsa_matrix(
         embeddings_a,
         target_layers_a,
         embeddings_b,
         target_layers_b,
-        symmetric=(not cross_model and target_layers_a == target_layers_b),
+        symmetric=symmetric,
+        max_stimuli=rsa_max_stimuli,
+        seed=global_seed,
     )
 
     # Sanity checks (diagonal-=-1 only meaningful in single-model mode)
     if not cross_model:
-        diag = torch.diag(cka_matrix)
-        if not torch.allclose(diag, torch.ones_like(diag), atol=1e-4):
-            logger.warning(f"CKA diagonal is not all 1.0: {diag}")
-    min_val, max_val = cka_matrix.min().item(), cka_matrix.max().item()
-    if min_val < -1e-5 or max_val > 1.0 + 1e-5:
-        logger.warning(f"CKA values out of expected range [0, 1]: [{min_val}, {max_val}]")
+        for name, mat in (("CKA", cka_matrix), ("RSA", rsa_matrix)):
+            diag = torch.diag(mat)
+            if not torch.allclose(diag, torch.ones_like(diag), atol=1e-4):
+                logger.warning(f"{name} diagonal is not all 1.0: {diag}")
+    cka_min, cka_max = cka_matrix.min().item(), cka_matrix.max().item()
+    if cka_min < -1e-5 or cka_max > 1.0 + 1e-5:
+        logger.warning(f"CKA values out of expected range [0, 1]: [{cka_min}, {cka_max}]")
+    rsa_min, rsa_max = rsa_matrix.min().item(), rsa_matrix.max().item()
+    if rsa_min < -1.0 - 1e-5 or rsa_max > 1.0 + 1e-5:
+        logger.warning(f"RSA values out of expected range [-1, 1]: [{rsa_min}, {rsa_max}]")
 
     # ----------------------------------------------------------------------- #
-    # Summary statistics
+    # Summary statistics (parallel for CKA and RSA)
     # ----------------------------------------------------------------------- #
     n_samples_used = embeddings_a[target_layers_a[0]].shape[0]
+    cka_stats = _summarize_matrix(cka_matrix, target_layers_a, target_layers_b, cross_model)
+    rsa_stats = _summarize_matrix(rsa_matrix, target_layers_a, target_layers_b, cross_model)
+    summary_stats = {
+        "num_samples": n_samples_used,
+        "processing_time": time.time() - t_start,
+        "cka": cka_stats,
+        "rsa": rsa_stats,
+    }
     results = {
         "cka_matrix": cka_matrix,
+        "rsa_matrix": rsa_matrix,
         "target_layers_a": target_layers_a,
         "target_layers_b": target_layers_b,
         "cross_model": cross_model,
         "num_samples": n_samples_used,
+        "summary_stats": summary_stats,
     }
-
-    summary_stats = {"num_samples": n_samples_used, "processing_time": time.time() - t_start}
-    if cross_model:
-        # For asymmetric layer×layer: mean, max, and the argmax pair (most aligned layer pair).
-        flat = cka_matrix.flatten()
-        argmax = int(flat.argmax().item())
-        i, j = argmax // cka_matrix.shape[1], argmax % cka_matrix.shape[1]
-        summary_stats["mean"] = cka_matrix.mean().item()
-        summary_stats["max"] = cka_matrix.max().item()
-        summary_stats["argmax_layer_a"] = target_layers_a[i]
-        summary_stats["argmax_layer_b"] = target_layers_b[j]
-        # Per-row (per-A-layer) best match in B — gives a "best B-layer for each A-layer".
-        best_b_per_a = cka_matrix.argmax(dim=1)
-        summary_stats["best_layer_b_per_a"] = {
-            target_layers_a[i]: target_layers_b[int(best_b_per_a[i].item())] for i in range(len(target_layers_a))
-        }
-    else:
-        n_layers = len(target_layers_a)
-        off_diag_mask = ~torch.eye(n_layers, dtype=torch.bool)
-        summary_stats["mean_off_diagonal"] = cka_matrix[off_diag_mask].mean().item()
-        if n_layers > 1:
-            adjacent_cka = [cka_matrix[i, i + 1].item() for i in range(n_layers - 1)]
-            summary_stats["mean_adjacent"] = sum(adjacent_cka) / len(adjacent_cka)
-        summary_stats["first_last"] = cka_matrix[0, -1].item()
-
-    results["summary_stats"] = summary_stats
 
     # ----------------------------------------------------------------------- #
     # Logging + save
     # ----------------------------------------------------------------------- #
     if use_wandb:
-        log_to_wandb(
-            cka_matrix=cka_matrix,
-            target_layers_a=target_layers_a,
-            target_layers_b=target_layers_b,
-            summary_stats=summary_stats,
-            cross_model=cross_model,
+        log_matrix_to_wandb(cka_matrix, target_layers_a, target_layers_b, cka_stats, cross_model, "CKA", "Linear CKA")
+        log_matrix_to_wandb(
+            rsa_matrix, target_layers_a, target_layers_b, rsa_stats, cross_model, "RSA", "RSA (Spearman)"
         )
 
     if rank == 0 and save_matrices:
         npz_path = os.path.join(folder, "results.npz")
-        save_dict = {
-            "cka_matrix": cka_matrix.cpu().numpy(),
-            "target_layers_a": target_layers_a,
-            "target_layers_b": target_layers_b,
-            "cross_model": cross_model,
-            "num_samples": n_samples_used,
-        }
-        np.savez(npz_path, **save_dict)
-        logger.info(f"Saved CKA matrix to {npz_path}")
+        np.savez(
+            npz_path,
+            cka_matrix=cka_matrix.cpu().numpy(),
+            rsa_matrix=rsa_matrix.cpu().numpy(),
+            target_layers_a=target_layers_a,
+            target_layers_b=target_layers_b,
+            cross_model=cross_model,
+            num_samples=n_samples_used,
+        )
+        logger.info(f"Saved CKA + RSA matrices to {npz_path}")
 
         json_path = os.path.join(folder, "results.json")
         with open(json_path, "w") as f:
@@ -529,6 +527,9 @@ def compute_cka_matrix(embeddings_a, layers_a, embeddings_b=None, layers_b=None,
     match), produces a square symmetric matrix. Otherwise returns a
     rectangular (len(layers_a), len(layers_b)) matrix with no symmetry
     shortcut.
+
+    Token-as-sample flatten: ``(N, T, D) -> (N*T, D)``. CKA's basis
+    invariance means the per-token kernel structure is what we compare.
     """
     if embeddings_b is None:
         embeddings_b = embeddings_a
@@ -552,39 +553,133 @@ def compute_cka_matrix(embeddings_a, layers_a, embeddings_b=None, layers_b=None,
     return cka
 
 
-def log_to_wandb(cka_matrix, target_layers_a, target_layers_b, summary_stats, cross_model):
-    """Log CKA matrix and statistics to wandb."""
+def compute_rsa_matrix(
+    embeddings_a,
+    layers_a,
+    embeddings_b=None,
+    layers_b=None,
+    symmetric=True,
+    max_stimuli=2000,
+    seed=0,
+):
+    """Pairwise RSA (Spearman of (1-Pearson) RDMs) between layer embeddings.
+
+    Stimulus-as-sample flatten: ``(N, T, D) -> (N, T*D)``. RSA compares
+    the geometry of pairwise *stimulus* distances, so each row of the
+    flattened matrix must be one stimulus.
+
+    Pre-builds one RDM per (side, layer) over a shared subsample of
+    stimuli, then takes Spearman on each pair — O(L_a + L_b) RDMs instead
+    of O(L_a * L_b).
+    """
+    if embeddings_b is None:
+        embeddings_b = embeddings_a
+        layers_b = layers_a
+    if layers_b is None:
+        layers_b = layers_a
+
+    n_stim = embeddings_a[layers_a[0]].shape[0]
+    if embeddings_b[layers_b[0]].shape[0] != n_stim:
+        raise ValueError(
+            f"RSA requires matching stimulus counts on both sides: " f"{n_stim} vs {embeddings_b[layers_b[0]].shape[0]}"
+        )
+
+    if n_stim > max_stimuli:
+        rng = np.random.default_rng(seed)
+        idx = rng.choice(n_stim, size=max_stimuli, replace=False)
+    else:
+        idx = np.arange(n_stim)
+
+    def _stim_flatten(emb):
+        return emb[idx].reshape(idx.shape[0], -1).float().numpy()
+
+    rdm_a = {name: compute_rdm(_stim_flatten(embeddings_a[name])) for name in layers_a}
+    if symmetric and embeddings_b is embeddings_a and layers_b == layers_a:
+        rdm_b = rdm_a
+    else:
+        rdm_b = {name: compute_rdm(_stim_flatten(embeddings_b[name])) for name in layers_b}
+
+    n_a, n_b = len(layers_a), len(layers_b)
+    rsa = torch.zeros(n_a, n_b, dtype=torch.float32)
+
+    for i, name_i in enumerate(layers_a):
+        logger.info(f"  RSA row {i + 1}/{n_a}: {name_i}")
+        for j, name_j in enumerate(layers_b):
+            if symmetric and j < i:
+                rsa[i, j] = rsa[j, i]
+            elif symmetric and i == j:
+                rsa[i, j] = 1.0
+            else:
+                rsa[i, j] = rsa_from_rdms(rdm_a[name_i], rdm_b[name_j])
+    return rsa
+
+
+def _summarize_matrix(matrix, layers_a, layers_b, cross_model):
+    """Compute scalar summary statistics for a similarity matrix.
+
+    Returns the same keys regardless of the metric (CKA / RSA) so the
+    downstream wandb logger can iterate uniformly. Cross-model and
+    single-model shapes get different summaries because the off-diagonal
+    notion only makes sense for square symmetric matrices.
+    """
+    mat = matrix.cpu().numpy()
+    stats = {
+        "matrix_mean": float(np.mean(mat)),
+        "matrix_std": float(np.std(mat)),
+    }
+    if cross_model:
+        stats["max"] = float(mat.max())
+        i_max, j_max = np.unravel_index(int(mat.argmax()), mat.shape)
+        stats["argmax_layer_a"] = layers_a[i_max]
+        stats["argmax_layer_b"] = layers_b[j_max]
+        stats["best_layer_b_per_a"] = {layers_a[i]: layers_b[int(mat[i].argmax())] for i in range(mat.shape[0])}
+    else:
+        n = mat.shape[0]
+        if n > 1:
+            mask = ~np.eye(n, dtype=bool)
+            stats["mean_off_diagonal"] = float(mat[mask].mean())
+            stats["mean_adjacent"] = float(np.mean([mat[i, i + 1] for i in range(n - 1)]))
+            stats["first_last"] = float(mat[0, n - 1])
+    return stats
+
+
+def log_matrix_to_wandb(matrix, target_layers_a, target_layers_b, summary_stats, cross_model, prefix, title):
+    """Log a similarity matrix (CKA or RSA) and its scalar stats to wandb.
+
+    ``prefix`` is the wandb namespace ("CKA", "RSA"); ``title`` is the
+    heatmap caption. CKA values live in [0, 1]; RSA in [-1, 1] — we set
+    the colour-scale floor accordingly.
+    """
     import matplotlib.pyplot as plt
     import wandb
 
-    cka_np = cka_matrix.cpu().numpy()
+    mat_np = matrix.cpu().numpy()
 
-    # Table — one row per A-layer, columns = B-layers (plus the row-label column).
-    table_data = [[target_layers_a[i]] + cka_np[i].tolist() for i in range(len(target_layers_a))]
+    table_data = [[target_layers_a[i]] + mat_np[i].tolist() for i in range(len(target_layers_a))]
     table = wandb.Table(columns=["layer_a"] + list(target_layers_b), data=table_data)
-    wandb.log({"CKA/matrix/table": table})
+    wandb.log({f"{prefix}/matrix/table": table})
 
-    # Heatmap
+    vmin = -1.0 if mat_np.min() < 0.0 else 0.0
     fig, ax = plt.subplots(figsize=(max(6, 0.5 * len(target_layers_b) + 4), max(6, 0.5 * len(target_layers_a) + 4)))
-    im = ax.imshow(cka_np, cmap="viridis", vmin=0, vmax=1, aspect="auto")
+    im = ax.imshow(mat_np, cmap="viridis", vmin=vmin, vmax=1, aspect="auto")
     ax.set_xticks(range(len(target_layers_b)))
     ax.set_yticks(range(len(target_layers_a)))
     ax.set_xticklabels(target_layers_b, rotation=45, ha="right")
     ax.set_yticklabels(target_layers_a)
     ax.set_xlabel("model B layer" if cross_model else "layer")
     ax.set_ylabel("model A layer" if cross_model else "layer")
-    ax.set_title("Linear CKA" + (" (cross-model)" if cross_model else ""))
+    ax.set_title(title + (" (cross-model)" if cross_model else ""))
     plt.colorbar(im)
     plt.tight_layout()
     try:
-        wandb.log({"CKA/matrix/heatmap": wandb.Image(fig)})
+        wandb.log({f"{prefix}/matrix/heatmap": wandb.Image(fig)})
     except OSError:
-        logger.warning("Failed to log CKA heatmap (disk full?)")
+        logger.warning(f"Failed to log {prefix} heatmap (disk full?)")
     plt.close(fig)
 
     for key, value in summary_stats.items():
         if isinstance(value, (int, float)):
-            wandb.log({f"CKA/{key}": value})
+            wandb.log({f"{prefix}/{key}": value})
 
 
 def make_dataloader(
