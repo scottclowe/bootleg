@@ -320,6 +320,7 @@ def main(
         nb_knn=nb_knn,
         temperature=temperature,
         use_bfloat16=use_bfloat16,
+        classify_chunk_size=batch_size,
     )
 
     # -- Print summary

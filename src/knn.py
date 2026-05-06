@@ -416,37 +416,69 @@ class KnnModule(torch.nn.Module):
         return probas_for_k
 
 
-def _compute_knn_single_gpu(train_features, train_labels, test_features, test_labels, nb_knn, T, num_classes, device):
-    """Single-GPU kNN classification (no distributed communication)."""
+def _compute_knn_single_gpu(
+    train_features, train_labels, test_features, test_labels, nb_knn, T, num_classes, device, chunk_size=1024
+):
+    """Single-GPU kNN classification, chunked over test features.
+
+    Building the full ``(test_size, train_size)`` similarity matrix at once is
+    infeasible at ImageNet scale (50k × 1.28M × 4 bytes ≈ 256 GB). We process
+    test queries in chunks of ``chunk_size`` so the per-step similarity matrix
+    is ``(chunk_size, train_size)``. Train features remain resident on GPU.
+
+    With chunk_size=1024 and ViT-B (D=768) on full IN-1k:
+      train_features_T:                          ~3.9 GB
+      per-chunk similarity (1024 × 1.28M × 4B):  ~5.2 GB
+    """
     train_features_T = train_features.T.to(device)
-    train_labels_dev = train_labels.view(1, -1).to(device)
-    test_features_dev = test_features.to(device)
+    train_labels_dev = train_labels.to(device)
+    test_labels_dev = test_labels.to(device)
 
     max_k = max(nb_knn)
-    similarity = torch.mm(test_features_dev, train_features_T)
-    topk_sims, indices = similarity.topk(max_k, largest=True, sorted=True)
-    neighbors_labels = torch.gather(train_labels_dev.expand(len(test_features_dev), -1), 1, indices)
+    n_test = test_features.shape[0]
+    correct_top1 = dict.fromkeys(nb_knn, 0.0)
+    correct_top5 = dict.fromkeys(nb_knn, 0.0)
 
-    batch_size = neighbors_labels.shape[0]
-    topk_sims_transform = softmax(topk_sims / T, 1)
-    matmul = torch.mul(
-        one_hot(neighbors_labels, num_classes=num_classes),
-        topk_sims_transform.view(batch_size, -1, 1),
-    )
+    for start in range(0, n_test, chunk_size):
+        end = min(start + chunk_size, n_test)
+        test_chunk = test_features[start:end].to(device)
+        labels_chunk = test_labels_dev[start:end]
 
-    test_labels_dev = test_labels.to(device)
-    results = {}
-    for k in nb_knn:
-        probas = torch.sum(matmul[:, :k, :], 1)
-        _, preds = probas.topk(5, dim=1, largest=True, sorted=True)
-        correct_top1 = (preds[:, 0] == test_labels_dev).float().mean().item() * 100.0
-        correct_top5 = (preds == test_labels_dev.unsqueeze(1)).any(dim=1).float().mean().item() * 100.0
-        results[k] = {"top1": correct_top1, "top5": correct_top5}
-    return results
+        similarity = torch.mm(test_chunk, train_features_T)
+        topk_sims, indices = similarity.topk(max_k, largest=True, sorted=True)
+        neighbors_labels = train_labels_dev[indices]  # (chunk, max_k)
+
+        chunk_bs = neighbors_labels.shape[0]
+        topk_sims_transform = softmax(topk_sims / T, 1)
+        matmul = torch.mul(
+            one_hot(neighbors_labels, num_classes=num_classes),
+            topk_sims_transform.view(chunk_bs, -1, 1),
+        )
+
+        for k in nb_knn:
+            probas = torch.sum(matmul[:, :k, :], 1)
+            _, preds = probas.topk(5, dim=1, largest=True, sorted=True)
+            correct_top1[k] += (preds[:, 0] == labels_chunk).float().sum().item()
+            correct_top5[k] += (preds == labels_chunk.unsqueeze(1)).any(dim=1).float().sum().item()
+
+    return {
+        k: {
+            "top1": correct_top1[k] / n_test * 100.0,
+            "top5": correct_top5[k] / n_test * 100.0,
+        }
+        for k in nb_knn
+    }
 
 
-def knn_classify(train_features, train_labels, test_features, test_labels, nb_knn, T, device):
+def knn_classify(train_features, train_labels, test_features, test_labels, nb_knn, T, device, chunk_size=1024):
     """Run kNN classification given pre-extracted features.
+
+    Parameters
+    ----------
+    chunk_size : int
+        Test-query chunk size for the single-GPU path. Bounds peak GPU memory
+        of the similarity matrix (``chunk_size × train_size × 4B``). Ignored
+        in the multi-GPU path (which chunks per-rank instead).
 
     Returns
     -------
@@ -458,7 +490,15 @@ def knn_classify(train_features, train_labels, test_features, test_labels, nb_kn
 
     if world_size == 1:
         return _compute_knn_single_gpu(
-            train_features, train_labels, test_features, test_labels, nb_knn, T, num_classes, device
+            train_features,
+            train_labels,
+            test_features,
+            test_labels,
+            nb_knn,
+            T,
+            num_classes,
+            device,
+            chunk_size=chunk_size,
         )
 
     # Distributed kNN using KnnModule
@@ -510,6 +550,7 @@ def run_knn_probe(
     temperature=0.07,
     use_bfloat16=True,
     return_features=False,
+    classify_chunk_size=1024,
 ):
     """Run kNN probe using pre-built dataloaders.
 
@@ -538,6 +579,9 @@ def run_knn_probe(
         Whether to use bfloat16 autocast for feature extraction.
     return_features : bool
         If True, return train features as a third element.
+    classify_chunk_size : int
+        Single-GPU classification chunk size (passed to ``knn_classify``).
+        Bounds peak GPU memory of the (chunk × train_size) similarity matrix.
 
     Returns
     -------
@@ -589,6 +633,7 @@ def run_knn_probe(
             nb_knn=nb_knn,
             T=temperature,
             device=device,
+            chunk_size=classify_chunk_size,
         )
         results[pool_name] = pool_results
 
