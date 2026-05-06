@@ -148,6 +148,7 @@ def main(
     # -- ENCODER OVERWRITE ARGS
     args_encoder = args_eval.setdefault("encoder", {})
     drop_path_rate = args_encoder["drop_path_rate"] = args_encoder.get("drop_path_rate", 0.0)
+    remove_final_norm = args_encoder["remove_final_norm"] = args_encoder.get("remove_final_norm", True)
 
     # -- LOGGING
     args_logging = args_eval.setdefault("logging", {})
@@ -203,6 +204,19 @@ def main(
             device=device,
             checkpoint_key=checkpoint_key,
         )
+        # Apply remove_final_norm (same as init_model does for native models)
+        if remove_final_norm:
+            # For POST-norm models (e.g. data2vec2), self.norm is the INITIAL norm
+            # (applied before blocks), not a final norm. Removing it would corrupt
+            # the input to the first transformer block.
+            is_post_norm = getattr(encoder, "layer_norm_first", True) is False
+            if is_post_norm:
+                logger.warning(
+                    "Skipping remove_final_norm for POST-norm model: "
+                    "self.norm is the initial norm, not a final norm."
+                )
+            else:
+                encoder.norm = torch.nn.Identity()
     else:
         encoder, pretraining_info = init_model(
             crop_size=resolution,
@@ -213,6 +227,7 @@ def main(
             cls_tokens=cls_tokens,
             reg_tokens=reg_tokens,
             drop_path_rate=drop_path_rate,
+            remove_final_norm=remove_final_norm,
             checkpoint_key=checkpoint_key,
             use_sdpa=use_sdpa,
         )
