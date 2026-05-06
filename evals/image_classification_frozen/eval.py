@@ -184,6 +184,9 @@ def main(
     args_eval.setdefault("encoder", {})
     drop_path_rate = args_eval["encoder"]["drop_path_rate"] = args_eval["encoder"].get("drop_path_rate", 0.0)
     remove_final_norm = args_eval["encoder"]["remove_final_norm"] = args_eval["encoder"].get("remove_final_norm", False)
+    use_block = args_eval["encoder"].get("use_block", None)
+    if use_block is not None:
+        use_block = args_eval["encoder"]["use_block"] = int(use_block)
 
     # seed each GPU worker with the same seed, so we generate the same initial parameters (reseeded later)
     global_seed = args_eval.get("seed", 0)
@@ -273,6 +276,27 @@ def main(
             in_chans=eval_in_chans,
             adapt_patch_embed=adapt_patch_embed,
         )
+    if use_block is not None:
+        if not hasattr(encoder, "blocks"):
+            raise ValueError(f"encoder.use_block={use_block} requested, but encoder has no .blocks attribute")
+        n_total = len(encoder.blocks)
+        if use_block < 0 or use_block >= n_total:
+            raise ValueError(
+                f"encoder.use_block={use_block} is out of range; encoder has {n_total} blocks"
+                f" (valid: 0..{n_total - 1})"
+            )
+        if use_block != n_total - 1 and not remove_final_norm:
+            raise ValueError(
+                f"encoder.use_block={use_block} selects an interior block (final block is {n_total - 1}),"
+                " but encoder.remove_final_norm is false. The pretrained final LayerNorm would be applied"
+                " to an interior representation it was not trained for. Set encoder.remove_final_norm: true"
+                " to probe interior blocks."
+            )
+        logger.info(
+            f"Truncating encoder to use output of block {use_block}"
+            f" (dropping blocks {use_block + 1}..{n_total - 1} of {n_total})"
+        )
+        encoder.blocks = torch.nn.ModuleList(list(encoder.blocks)[: use_block + 1])
     encoder.eval()
     # Ensure encoder is frozen
     for p in encoder.parameters():
