@@ -40,6 +40,7 @@ import torch.multiprocessing as mp
 
 from evals._common.helper import init_model
 from evals._common.third_party import load_pretrained_model as load_third_party_model
+from evals.ood_detection.feature_extraction import get_layer_names_for_model
 from evals.scaffold import check_time_and_requeue
 from src.datasets.image_dataset import make_image_dataloader
 from src.knn import extract_features, knn_classify, make_knn_eval_transform
@@ -106,9 +107,16 @@ def main(
     nb_knn = args_knn["nb_knn"] = args_knn.get("nb_knn", [1, 5, 10, 20, 50, 100, 200, 500])
     temperature = args_knn["temperature"] = args_knn.get("temperature", 0.07)
     # target_layers: list of encoder layer names to extract (e.g.
-    # ["block5.out", "block11.out", "final"]). Default ["final"] keeps
-    # backward compat with single-layer kNN runs.
-    target_layers = args_knn["target_layers"] = list(args_knn.get("target_layers", ["final"]))
+    # ["block5.out", "block11.out", "final"]) or a string sentinel
+    # ("all", "quartiles", "final_only") that resolves at runtime against
+    # the loaded encoder's depth — lets one config cover ViT-S/B/L/H without
+    # per-arch duplication. Default ["final"] keeps backward compat with
+    # single-layer kNN runs.
+    target_layers_raw = args_knn.get("target_layers", ["final"])
+    if isinstance(target_layers_raw, str):
+        target_layers = args_knn["target_layers"] = target_layers_raw
+    else:
+        target_layers = args_knn["target_layers"] = list(target_layers_raw)
 
     # -- OPTIMIZATION (batch size for feature extraction, AMP)
     args_opt = args_eval.setdefault("optimization", {})
@@ -192,6 +200,13 @@ def main(
     encoder.eval()
     for p in encoder.parameters():
         p.requires_grad = False
+
+    # Resolve target_layers sentinel against the loaded encoder's depth so a
+    # single config (e.g. target_layers: "all") works for ViT-S/B/L/H.
+    if isinstance(target_layers, str):
+        resolved = get_layer_names_for_model(encoder, selection=target_layers)
+        logger.info(f"Resolved target_layers={target_layers!r} -> {resolved}")
+        target_layers = args_knn["target_layers"] = resolved
 
     # -- Create data loaders (full train and val sets, no subsetting)
     transform = make_knn_eval_transform(resolution, normalization)
