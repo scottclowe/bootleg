@@ -105,6 +105,10 @@ def main(
     args_knn = args_eval.setdefault("knn", {})
     nb_knn = args_knn["nb_knn"] = args_knn.get("nb_knn", [1, 5, 10, 20, 50, 100, 200, 500])
     temperature = args_knn["temperature"] = args_knn.get("temperature", 0.07)
+    # target_layers: list of encoder layer names to extract (e.g.
+    # ["block5.out", "block11.out", "final"]). Default ["final"] keeps
+    # backward compat with single-layer kNN runs.
+    target_layers = args_knn["target_layers"] = list(args_knn.get("target_layers", ["final"]))
 
     # -- OPTIMIZATION (batch size for feature extraction, AMP)
     args_opt = args_eval.setdefault("optimization", {})
@@ -257,9 +261,12 @@ def main(
             completed.append("train")
         if saved_state.get("val_features_dict") is not None:
             completed.append("val")
-        completed_pools = sorted(saved_state.get("results", {}).keys())
+        # results is nested {layer: {pool: {...}}} so flatten for the log line.
+        completed_units = sorted(
+            f"{layer}/{pool}" for layer, pools in saved_state.get("results", {}).items() for pool in pools.keys()
+        )
         logger.info(f"  Completed extraction phases: {completed}")
-        logger.info(f"  Completed classify pools: {completed_pools}")
+        logger.info(f"  Completed classify (layer, pool) units: {completed_units}")
 
     # Synchronize all ranks before wandb.init to prevent timeout issues.
     if dist.is_initialized():
@@ -336,12 +343,14 @@ def main(
         safe_torch_save(state, progress_pretrained_checkpoint)
         logger.info(f"Progress checkpoint saved to {progress_pretrained_checkpoint}")
 
-    # -- Phase 1: extract train (gallery) features
+    # -- Phase 1: extract train (gallery) features for all target layers
     if train_features_dict is None:
         t_phase = time.time()
-        logger.info(f"Phase 1/3: extracting train features ({train_size} samples)...")
+        logger.info(f"Phase 1/3: extracting train features ({train_size} samples) " f"from layers = {target_layers}...")
         with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bfloat16):
-            train_features_dict, dur = extract_features(encoder, train_loader, device, total_size=train_size)
+            train_features_dict, dur = extract_features(
+                encoder, train_loader, device, total_size=train_size, target_layers=target_layers
+            )
         durations["dataloader"] += dur["dataloader"]
         durations["encoder"] += dur["encoder"]
         save_progress()
@@ -352,12 +361,14 @@ def main(
     else:
         logger.info("Phase 1/3: skipping train extraction (loaded from checkpoint)")
 
-    # -- Phase 2: extract val (query) features
+    # -- Phase 2: extract val (query) features for all target layers
     if val_features_dict is None:
         t_phase = time.time()
-        logger.info(f"Phase 2/3: extracting val features ({val_size} samples)...")
+        logger.info(f"Phase 2/3: extracting val features ({val_size} samples) " f"from layers = {target_layers}...")
         with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bfloat16):
-            val_features_dict, dur = extract_features(encoder, val_loader, device, total_size=val_size)
+            val_features_dict, dur = extract_features(
+                encoder, val_loader, device, total_size=val_size, target_layers=target_layers
+            )
         durations["dataloader"] += dur["dataloader"]
         durations["encoder"] += dur["encoder"]
         save_progress()
@@ -368,48 +379,71 @@ def main(
     else:
         logger.info("Phase 2/3: skipping val extraction (loaded from checkpoint)")
 
-    # -- Phase 3: kNN classification per pool
-    pool_names = sorted(train_features_dict.keys())
-    logger.info(f"Phase 3/3: classifying with pools = {pool_names}")
+    # -- Phase 3: kNN classification per (layer, pool)
+    # Note: layer order follows config; pool order follows extractor's auto-detected pools.
+    layer_names = [layer for layer in target_layers if layer in train_features_dict]
+    missing_layers = sorted(set(target_layers) - set(layer_names))
+    if missing_layers:
+        logger.warning(f"Layers not produced by extractor: {missing_layers}")
+    logger.info(f"Phase 3/3: classifying layers = {layer_names}")
 
-    for pool_name in pool_names:
-        if pool_name in results:
-            logger.info(f"  Skipping pool '{pool_name}' (loaded from checkpoint)")
-            continue
-        t_phase = time.time()
-        train_features, train_labels = train_features_dict[pool_name]
-        test_features, test_labels = val_features_dict[pool_name]
-        logger.info(f"  Pool [{pool_name}]: train {train_features.shape}, test {test_features.shape}")
+    for layer_name in layer_names:
+        train_pools = train_features_dict[layer_name]
+        val_pools = val_features_dict[layer_name]
+        pool_names = sorted(train_pools.keys())
+        results.setdefault(layer_name, {})
 
-        pool_results = knn_classify(
-            train_features=train_features,
-            train_labels=train_labels,
-            test_features=test_features,
-            test_labels=test_labels,
-            nb_knn=nb_knn,
-            T=temperature,
-            device=device,
-            chunk_size=batch_size,
-        )
-        # Best over all k values
-        pool_results["best"] = {
-            "top1": max(m["top1"] for m in pool_results.values()),
-            "top5": max(m["top5"] for m in pool_results.values()),
-        }
-        results[pool_name] = pool_results
-        durations["classify"] += time.time() - t_phase
+        for pool_name in pool_names:
+            if pool_name in results[layer_name]:
+                logger.info(f"  Skipping ({layer_name}, {pool_name}) — loaded from checkpoint")
+                continue
+            t_phase = time.time()
+            train_features, train_labels = train_pools[pool_name]
+            test_features, test_labels = val_pools[pool_name]
+            logger.info(
+                f"  [{layer_name}/{pool_name}]: train {tuple(train_features.shape)}, "
+                f"test {tuple(test_features.shape)}"
+            )
 
-        if rank == 0:
-            for k, metrics in sorted((k, m) for k, m in pool_results.items() if k != "best"):
-                logger.info(f"    [{pool_name}] k={k:3d}: top1={metrics['top1']:.2f}%, top5={metrics['top5']:.2f}%")
-            best = pool_results["best"]
-            logger.info(f"    [{pool_name}] best: top1={best['top1']:.2f}%, top5={best['top5']:.2f}%")
+            pool_results = knn_classify(
+                train_features=train_features,
+                train_labels=train_labels,
+                test_features=test_features,
+                test_labels=test_labels,
+                nb_knn=nb_knn,
+                T=temperature,
+                device=device,
+                chunk_size=batch_size,
+            )
+            # Best over all k values
+            pool_results["best"] = {
+                "top1": max(m["top1"] for m in pool_results.values()),
+                "top5": max(m["top5"] for m in pool_results.values()),
+            }
+            results[layer_name][pool_name] = pool_results
+            durations["classify"] += time.time() - t_phase
 
-        save_progress()
-        if dist.is_initialized():
-            dist.barrier()
-        if check_time_and_requeue(timeout, time.time() - t_phase, use_wandb, rank, logger):
-            return
+            if rank == 0:
+                for k, metrics in sorted((k, m) for k, m in pool_results.items() if k != "best"):
+                    logger.info(
+                        f"    [{layer_name}/{pool_name}] k={k:3d}: "
+                        f"top1={metrics['top1']:.2f}%, top5={metrics['top5']:.2f}%"
+                    )
+                best = pool_results["best"]
+                logger.info(
+                    f"    [{layer_name}/{pool_name}] best: " f"top1={best['top1']:.2f}%, top5={best['top5']:.2f}%"
+                )
+
+            # Free the consumed (layer, pool) tensors before checkpoint to bound
+            # peak RAM and shrink the resume payload.
+            del train_pools[pool_name]
+            del val_pools[pool_name]
+
+            save_progress()
+            if dist.is_initialized():
+                dist.barrier()
+            if check_time_and_requeue(timeout, time.time() - t_phase, use_wandb, rank, logger):
+                return
 
     durations["total"] = durations["dataloader"] + durations["encoder"] + durations["classify"]
 
@@ -418,24 +452,30 @@ def main(
         logger.info("=" * 80)
         logger.info("kNN Results Summary")
         logger.info("=" * 80)
-        for pool_name, pool_results in results.items():
-            for k, metrics in sorted((k, m) for k, m in pool_results.items() if k != "best"):
-                logger.info(f"  {pool_name} k={k}: top1={metrics['top1']:.2f}%, top5={metrics['top5']:.2f}%")
-            best = pool_results["best"]
-            logger.info(f"  {pool_name} best: top1={best['top1']:.2f}%, top5={best['top5']:.2f}%")
+        for layer_name, layer_results in results.items():
+            for pool_name, pool_results in layer_results.items():
+                for k, metrics in sorted((k, m) for k, m in pool_results.items() if k != "best"):
+                    logger.info(
+                        f"  {layer_name}/{pool_name} k={k}: "
+                        f"top1={metrics['top1']:.2f}%, top5={metrics['top5']:.2f}%"
+                    )
+                best = pool_results["best"]
+                logger.info(f"  {layer_name}/{pool_name} best: " f"top1={best['top1']:.2f}%, top5={best['top5']:.2f}%")
 
     # -- Write CSV results
     if rank == 0:
         csv_file = os.path.join(folder, "knn_results.csv")
         with open(csv_file, "w") as f:
-            f.write("pool,k,top1,top5\n")
-            for pool_name, pool_results in results.items():
-                for k, metrics in sorted((k, m) for k, m in pool_results.items() if k != "best"):
-                    f.write(f"{pool_name},{k},{metrics['top1']:.4f},{metrics['top5']:.4f}\n")
-                f.write(f"{pool_name},best,{pool_results['best']['top1']:.4f},{pool_results['best']['top5']:.4f}\n")
+            f.write("layer,pool,k,top1,top5\n")
+            for layer_name, layer_results in results.items():
+                for pool_name, pool_results in layer_results.items():
+                    for k, metrics in sorted((k, m) for k, m in pool_results.items() if k != "best"):
+                        f.write(f"{layer_name},{pool_name},{k}," f"{metrics['top1']:.4f},{metrics['top5']:.4f}\n")
+                    best = pool_results["best"]
+                    f.write(f"{layer_name},{pool_name},best,{best['top1']:.4f},{best['top5']:.4f}\n")
         logger.info(f"Results written to {csv_file}")
 
-    # -- Log to wandb
+    # -- Log to wandb. Keys: kNN/{layer}/{pool}/{k_str}/{top1,top5}.
     if use_wandb:
         log_dict = {
             "kNN/duration": durations["total"],
@@ -443,11 +483,12 @@ def main(
             "kNN/duration/encoder": durations["encoder"],
             "kNN/duration/classify": durations["classify"],
         }
-        for pool_name, pool_results in results.items():
-            for k_val, metrics in pool_results.items():
-                k_str = f"k{k_val}" if isinstance(k_val, int) else k_val
-                log_dict[f"kNN/{pool_name}/{k_str}/top1"] = metrics["top1"]
-                log_dict[f"kNN/{pool_name}/{k_str}/top5"] = metrics["top5"]
+        for layer_name, layer_results in results.items():
+            for pool_name, pool_results in layer_results.items():
+                for k_val, metrics in pool_results.items():
+                    k_str = f"k{k_val}" if isinstance(k_val, int) else k_val
+                    log_dict[f"kNN/{layer_name}/{pool_name}/{k_str}/top1"] = metrics["top1"]
+                    log_dict[f"kNN/{layer_name}/{pool_name}/{k_str}/top5"] = metrics["top5"]
         wandb.log(log_dict)
         wandb.finish()
 
