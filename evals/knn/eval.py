@@ -26,6 +26,8 @@ except Exception:
 import logging
 import pprint
 import random
+import subprocess
+import threading
 
 import numpy as np
 import torch
@@ -44,6 +46,46 @@ logger = logging.getLogger()
 logger.setLevel(logging.INFO)
 
 pp = pprint.PrettyPrinter(indent=4)
+
+
+def _arm_walltime_kill(timeout_minutes, rank, use_wandb, margin_seconds=120):
+    """Schedule a scancel + hard exit shortly before the SLURM wall-time elapses.
+
+    The kNN eval has no progress checkpoint, so a job killed by SLURM at the
+    wall-time will be auto-requeued and re-run from scratch — which then hits
+    the wall-time again, etc. We pre-empt that by scancelling ourselves a
+    couple of minutes before wall-time, which prevents the auto-requeue.
+
+    Returns the Timer (so the caller can cancel it on a clean finish).
+    """
+    if timeout_minutes is None:
+        return None
+    fire_at = max(timeout_minutes * 60 - margin_seconds, 60)
+
+    def _kill():
+        logger.error(
+            f"kNN eval walltime ({timeout_minutes} min) is about to elapse and there is no "
+            f"progress checkpoint. Cancelling SLURM job to prevent automatic requeue from "
+            f"running this indefinitely."
+        )
+        if rank == 0 and use_wandb:
+            import wandb
+
+            try:
+                wandb.finish(exit_code=1)
+            except Exception:
+                pass
+        slurm_job_id = os.environ.get("SLURM_JOB_ID")
+        if slurm_job_id:
+            subprocess.run(["scancel", slurm_job_id], check=False)
+        # Hard-exit so we don't depend on the main thread cooperating.
+        os._exit(1)
+
+    timer = threading.Timer(fire_at, _kill)
+    timer.daemon = True
+    timer.start()
+    logger.info(f"Armed walltime watchdog: will scancel job in {fire_at:.0f}s if eval has not finished.")
+    return timer
 
 
 def main(
@@ -149,6 +191,8 @@ def main(
     if rank > 0:
         logger.setLevel(logging.WARNING)
         use_wandb = False
+
+    walltime_timer = _arm_walltime_kill(timeout, rank=rank, use_wandb=use_wandb)
 
     # -- Initialize encoder
     if third_party_checkpoint is not None:
@@ -315,3 +359,7 @@ def main(
                 log_dict[f"kNN/{pool_name}/{k_str}/top5"] = metrics["top5"]
         wandb.log(log_dict)
         wandb.finish()
+
+    # Eval finished cleanly — disarm the walltime watchdog.
+    if walltime_timer is not None:
+        walltime_timer.cancel()
