@@ -146,38 +146,113 @@ def _pool_features(out, model):
     return pooled
 
 
-def _forward_pre_norm(model, imgs):
-    """Extract pre-LayerNorm features from the encoder.
+def _resolve_forward_layers(model):
+    """Return a callable ``forward_layers(imgs, layers=set)`` if available, else None.
 
-    For native VisionTransformer and timm/torchvision wrappers (which have a
-    ``blocks`` attribute), uses ``forward_layers()`` to get the output of the
-    last block *before* the final LayerNorm.
-
-    For models without ``blocks`` (DINOv2, CaPI, Franca wrappers), falls back
-    to ``model(imgs)`` which returns post-norm features.
-
-    Parameters
-    ----------
-    model : nn.Module
-        Encoder model in eval mode.
-    imgs : torch.Tensor
-        Input images of shape (B, C, H, W).
-
-    Returns
-    -------
-    out : torch.Tensor
-        Features of shape (B, L, D) or (B, D).
+    Checks the encoder itself first, then a wrapped ``model.model`` (used by
+    third-party wrappers that delegate to a held inner module).
     """
-    if hasattr(model, "blocks"):
-        last_block_key = f"block{len(model.blocks) - 1}.out"
-        reps = model.forward_layers(imgs, layers=[last_block_key])
-        return reps[last_block_key]
-    return model(imgs)
+    if hasattr(model, "forward_layers"):
+        return model.forward_layers
+    inner = getattr(model, "model", None)
+    if inner is not None and hasattr(inner, "forward_layers"):
+        return inner.forward_layers
+    return None
+
+
+def _extract_layers_with_hooks(model, imgs, target_layers):
+    """Extract per-layer outputs via forward hooks, for models without ``forward_layers``.
+
+    Mirrors ``evals/ood_detection/feature_extraction._extract_with_hooks`` but
+    returns the *full* ``(B, N, D)`` tensor per layer so the caller can apply
+    its own pooling.
+
+    Supported layer name formats:
+        - ``"final"``: hook on ``encoder.norm`` (or ``encoder.model.norm``).
+        - ``"blockN.out"``: hook on the N-th transformer block. Handles flat
+          ``ModuleList`` and DINOv2-style nested chunks.
+    """
+    features = {}
+    hooks = []
+
+    def make_hook(name):
+        def hook(_module, _input, output):
+            if isinstance(output, tuple):
+                output = output[0]
+            features[name] = output
+
+        return hook
+
+    inner = getattr(model, "model", model)
+    blocks = getattr(inner, "blocks", None)
+    norm = getattr(inner, "norm", None)
+
+    for layer in target_layers:
+        if layer == "final":
+            if norm is not None:
+                hooks.append(norm.register_forward_hook(make_hook(layer)))
+        elif layer.startswith("block"):
+            try:
+                block_idx = int(layer.split(".")[0].replace("block", ""))
+            except ValueError:
+                continue
+            if blocks is None:
+                continue
+            if isinstance(blocks, torch.nn.ModuleList):
+                if 0 <= block_idx < len(blocks):
+                    hooks.append(blocks[block_idx].register_forward_hook(make_hook(layer)))
+            else:
+                # Nested chunks (DINOv2 style)
+                flat = 0
+                done = False
+                for chunk in blocks:
+                    for blk in chunk:
+                        if flat == block_idx:
+                            hooks.append(blk.register_forward_hook(make_hook(layer)))
+                            done = True
+                            break
+                        flat += 1
+                    if done:
+                        break
+
+    try:
+        _ = model(imgs)
+    finally:
+        for h in hooks:
+            h.remove()
+    return features
+
+
+def _pool_and_normalize(out, model):
+    """Pool a layer's output and L2-normalize each pool variant.
+
+    Returns ``dict[pool_name -> (B, D) tensor]``. Falls back to a single
+    ``"pooled"`` entry when the layer already returns 2D features.
+    """
+    if out.ndim == 2:
+        feats = torch.nn.functional.normalize(out, dim=-1, p=2)
+        return {"pooled": feats}
+    pooled = _pool_features(out, model)
+    return {name: torch.nn.functional.normalize(feats, dim=-1, p=2) for name, feats in pooled.items()}
 
 
 @torch.inference_mode()
-def extract_features(model, data_loader, device, total_size=None):
-    """Extract pre-norm features with auto-detected pooling types.
+def extract_features(model, data_loader, device, total_size=None, target_layers=None):
+    """Extract features with auto-detected pooling types, optionally from many layers.
+
+    When ``target_layers is None`` (default), behaves like the original
+    single-layer extractor: returns pre-norm features from the last block
+    (via ``forward_layers([block{N-1}.out])`` if the model has ``blocks``,
+    else ``model(imgs)``) as a flat ``{pool_name: (features, labels)}``
+    dict. Used by ``run_knn_probe`` and in-training kNN.
+
+    When ``target_layers`` is a list of layer names (e.g.
+    ``["block5.out", "block11.out", "final"]``), extracts each requested
+    layer in a single forward pass via ``forward_layers`` (preferred) or
+    forward hooks (fallback for DINOv2/CaPI/Franca wrappers without
+    ``forward_layers``). Each layer is pooled with all auto-detected pool
+    types. Returns a nested ``{layer_name: {pool_name: (features, labels)}}``
+    dict.
 
     When running distributed, gathers across ranks at the end of extraction
     and removes ``DistributedSampler`` padding via
@@ -201,16 +276,34 @@ def extract_features(model, data_loader, device, total_size=None):
         Original dataset size before DistributedSampler padding.
         If provided and running distributed, gathers across ranks and
         deduplicates.
+    target_layers : list[str], optional
+        Layer names to extract. ``None`` selects single-layer pre-norm
+        legacy behavior. Otherwise extracts each named layer.
 
     Returns
     -------
-    features_dict : dict[str, tuple[Tensor, Tensor]]
-        {pool_name: (features, labels)} where features are L2-normalized,
-        on CPU.
+    features : dict
+        Single-layer (``target_layers is None``):
+            ``{pool_name: (features, labels)}``.
+        Multi-layer:
+            ``{layer_name: {pool_name: (features, labels)}}``.
+        Features are L2-normalized and on CPU.
     durations : dict[str, float]
-        {"dataloader": float, "encoder": float} in seconds.
+        ``{"dataloader": float, "encoder": float}`` in seconds.
     """
-    all_pooled = {}  # pool_name -> list of per-batch (B, D) tensors on CPU
+    multi_layer = target_layers is not None
+
+    forward_layers_fn = _resolve_forward_layers(model)
+    if multi_layer:
+        layers = list(target_layers)
+    elif forward_layers_fn is not None and hasattr(model, "blocks"):
+        # Legacy: single-layer pre-norm extraction from the last block.
+        layers = [f"block{len(model.blocks) - 1}.out"]
+    else:
+        layers = None  # plain model(imgs) call (third-party post-norm fallback)
+
+    # nested layer -> pool -> list of per-batch (B, D) tensors on CPU
+    all_pooled = {layer: {} for layer in layers} if layers is not None else {None: {}}
     all_labels = []
     time_dataloader = 0.0
     time_encoder = 0.0
@@ -221,17 +314,24 @@ def extract_features(model, data_loader, device, total_size=None):
         time_dataloader += t_enc - t_batch_start
 
         imgs = imgs.to(device, non_blocking=True)
-        out = _forward_pre_norm(model, imgs)
 
-        if out.ndim == 2:
-            # Model returns (B, D) — already pooled (e.g. third-party with global_pool=True)
-            pooled = {"pooled": out}
+        if layers is None:
+            out = model(imgs)
+            pooled = _pool_and_normalize(out, model)
+            for name, feats in pooled.items():
+                all_pooled[None].setdefault(name, []).append(feats.cpu())
         else:
-            pooled = _pool_features(out, model)
+            if forward_layers_fn is not None:
+                reps = forward_layers_fn(imgs, layers=set(layers))
+            else:
+                reps = _extract_layers_with_hooks(model, imgs, layers)
+            for layer in layers:
+                if layer not in reps:
+                    continue
+                pooled = _pool_and_normalize(reps[layer], model)
+                for name, feats in pooled.items():
+                    all_pooled[layer].setdefault(name, []).append(feats.cpu())
 
-        for name, feats in pooled.items():
-            normed = torch.nn.functional.normalize(feats, dim=-1, p=2)
-            all_pooled.setdefault(name, []).append(normed.cpu())
         all_labels.append(labs)
         time_encoder += time.time() - t_enc
 
@@ -241,18 +341,33 @@ def extract_features(model, data_loader, device, total_size=None):
 
     # Concatenate local-rank tensors
     labels = torch.cat(all_labels, dim=0)
-    features_dict = {name: torch.cat(feat_list, dim=0) for name, feat_list in all_pooled.items()}
+    features_nested = {
+        layer: {name: torch.cat(feat_list, dim=0) for name, feat_list in pool_lists.items()}
+        for layer, pool_lists in all_pooled.items()
+    }
 
     world_size = dist.get_world_size() if dist.is_available() and dist.is_initialized() else 1
     if world_size > 1 and total_size is not None:
         labels = trim_distributed_sampler_padding(concat_all_gather(labels.to(device)), total_size, world_size).cpu()
-        features_dict = {
-            name: trim_distributed_sampler_padding(concat_all_gather(feats.to(device)), total_size, world_size).cpu()
-            for name, feats in features_dict.items()
-        }
+        for layer in features_nested:
+            features_nested[layer] = {
+                name: trim_distributed_sampler_padding(
+                    concat_all_gather(feats.to(device)), total_size, world_size
+                ).cpu()
+                for name, feats in features_nested[layer].items()
+            }
 
-    # Pair each pool's features with the (shared) labels
-    return {name: (feats, labels) for name, feats in features_dict.items()}, durations
+    if multi_layer:
+        return (
+            {
+                layer: {name: (feats, labels) for name, feats in pools.items()}
+                for layer, pools in features_nested.items()
+            },
+            durations,
+        )
+    # Legacy flat shape for backward compat
+    flat = next(iter(features_nested.values()))
+    return {name: (feats, labels) for name, feats in flat.items()}, durations
 
 
 def make_knn_dataloaders(dataset, train_per_class, test_per_class, batch_size, seed=0, num_workers=4, cache=False):
