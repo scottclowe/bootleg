@@ -276,10 +276,15 @@ class COCOStuff(Dataset):
 
         hf_split = "train2017" if split == "train" else "val2017"
 
-        # Ensure dataset exists on the network path before attempting scratch copy
+        # Ensure dataset exists on the network path before attempting scratch copy.
+        # The scratch-copy pipeline only needs {split}.tar.gz, so accept those as
+        # sufficient evidence of availability even when the extracted dirs are absent.
         img_dir_net = os.path.join(root_path, "images", hf_split)
         ann_dir_net = os.path.join(root_path, "annotations", hf_split)
-        if not os.path.isdir(img_dir_net) or not os.path.isdir(ann_dir_net):
+        tar_path_net = os.path.join(root_path, f"{hf_split}.tar.gz")
+        have_extracted = os.path.isdir(img_dir_net) and os.path.isdir(ann_dir_net)
+        have_tar = os.path.isfile(tar_path_net)
+        if not have_extracted and not have_tar:
             _download_cocostuff(root_path)
 
         if copy_data is None:
