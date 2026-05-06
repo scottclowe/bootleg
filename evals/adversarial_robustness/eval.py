@@ -50,7 +50,11 @@ from src.datasets.image_dataset import make_image_dataloader
 from src.models.classifiers import make_classifier_head
 from src.utils.checkpoint import safe_torch_save
 from src.utils.diagnostics import log_gpu_diagnostics
-from src.utils.distributed import init_distributed
+from src.utils.distributed import (
+    concat_all_gather,
+    init_distributed,
+    trim_distributed_sampler_padding,
+)
 
 logging.basicConfig()
 logger = logging.getLogger()
@@ -281,8 +285,6 @@ def evaluate_clean(
                 preds = output.max(dim=1).indices
 
                 if world_size > 1:
-                    from src.utils.distributed import concat_all_gather
-
                     all_preds = concat_all_gather(preds.unsqueeze(0), dim=1).squeeze(0)
                     all_labels = concat_all_gather(labels)
                 else:
@@ -290,12 +292,11 @@ def evaluate_clean(
                     all_labels = labels
 
                 real_samples = min(len(all_labels), dataset_length - running_total_samples)
-                all_preds = all_preds[:real_samples]
-                all_labels = all_labels[:real_samples]
+                all_preds = trim_distributed_sampler_padding(all_preds, real_samples, world_size)
+                all_labels = trim_distributed_sampler_padding(all_labels, real_samples, world_size)
 
                 total_correct[ci] += int(all_preds.eq(all_labels).sum())
 
-            real_samples = min(len(all_labels), dataset_length - running_total_samples)
             running_total_samples += real_samples
             total_seen += real_samples
 
@@ -363,8 +364,6 @@ def run_attack(
         adv_preds = adv_logits.max(dim=1).indices
 
         if world_size > 1:
-            from src.utils.distributed import concat_all_gather
-
             all_clean_preds = concat_all_gather(clean_preds.unsqueeze(0), dim=1).squeeze(0)
             all_adv_preds = concat_all_gather(adv_preds.unsqueeze(0), dim=1).squeeze(0)
             all_labels = concat_all_gather(labels)
@@ -374,9 +373,9 @@ def run_attack(
             all_labels = labels
 
         real_samples = min(len(all_labels), dataset_length - running_total_samples)
-        all_clean_preds = all_clean_preds[:real_samples]
-        all_adv_preds = all_adv_preds[:real_samples]
-        all_labels = all_labels[:real_samples]
+        all_clean_preds = trim_distributed_sampler_padding(all_clean_preds, real_samples, world_size)
+        all_adv_preds = trim_distributed_sampler_padding(all_adv_preds, real_samples, world_size)
+        all_labels = trim_distributed_sampler_padding(all_labels, real_samples, world_size)
 
         total_correct_clean += int(all_clean_preds.eq(all_labels).sum())
         total_correct_robust += int(all_adv_preds.eq(all_labels).sum())

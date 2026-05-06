@@ -62,7 +62,11 @@ from src.datasets.image_dataset import make_image_dataloader
 from src.models.classifiers import make_classifier_head
 from src.utils.checkpoint import safe_torch_save
 from src.utils.diagnostics import log_gpu_diagnostics
-from src.utils.distributed import concat_all_gather, init_distributed
+from src.utils.distributed import (
+    concat_all_gather,
+    init_distributed,
+    trim_distributed_sampler_padding,
+)
 
 logging.basicConfig()
 logger = logging.getLogger()
@@ -323,11 +327,10 @@ def evaluate_baseline(
                     all_labels = labels
 
                 real_samples = min(len(all_labels), dataset_length - running_total_samples)
-                all_preds = all_preds[:real_samples]
-                lbl = all_labels[:real_samples]
+                all_preds = trim_distributed_sampler_padding(all_preds, real_samples, world_size)
+                lbl = trim_distributed_sampler_padding(all_labels, real_samples, world_size)
                 baseline_correct[ci] += int(all_preds.eq(lbl).sum())
 
-            real_samples = min(len(all_labels), dataset_length - running_total_samples)
             running_total_samples += real_samples
             total_seen += real_samples
 
@@ -556,8 +559,8 @@ def run_sar_adaptation(
             all_labels = labels
 
         real_samples = min(len(all_labels), dataset_length - running_total_samples)
-        all_preds = all_preds[:real_samples]
-        lbl = all_labels[:real_samples]
+        all_preds = trim_distributed_sampler_padding(all_preds, real_samples, world_size)
+        lbl = trim_distributed_sampler_padding(all_labels, real_samples, world_size)
         total_correct += int(all_preds.eq(lbl).sum())
         running_total_samples += real_samples
         total_seen += real_samples

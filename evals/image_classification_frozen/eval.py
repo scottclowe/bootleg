@@ -51,7 +51,12 @@ from src.datasets.image_dataset import make_image_dataloader
 from src.models.classifiers import make_classifier_head
 from src.utils.checkpoint import safe_torch_save
 from src.utils.diagnostics import log_gpu_diagnostics
-from src.utils.distributed import AllReduce, concat_all_gather, init_distributed
+from src.utils.distributed import (
+    AllReduce,
+    concat_all_gather,
+    init_distributed,
+    trim_distributed_sampler_padding,
+)
 from src.utils.logging import AverageMeter, CSVLogger
 
 logging.basicConfig()
@@ -1005,8 +1010,8 @@ def run_one_epoch(
 
                     # Determine how many samples are real (not padding) in this batch
                     real_samples = min(len(all_labels), dataset_length - running_total_samples)
-                    all_preds = all_preds[:, :real_samples]
-                    all_labels = all_labels[:real_samples]
+                    all_preds = trim_distributed_sampler_padding(all_preds, real_samples, world_size, dim=1)
+                    all_labels = trim_distributed_sampler_padding(all_labels, real_samples, world_size)
 
                     # Update running totals
                     running_total_samples += real_samples

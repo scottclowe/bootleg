@@ -58,7 +58,11 @@ from src.models.attentive_pooler import AttentiveClassifier
 from src.models.classifiers import CLSClassifier, make_classifier_head
 from src.utils.checkpoint import safe_torch_save
 from src.utils.diagnostics import log_gpu_diagnostics
-from src.utils.distributed import concat_all_gather, init_distributed
+from src.utils.distributed import (
+    concat_all_gather,
+    init_distributed,
+    trim_distributed_sampler_padding,
+)
 
 logging.basicConfig()
 logger = logging.getLogger()
@@ -392,8 +396,8 @@ def evaluate_with_t3a(
                     all_labels = labels
 
                 real_samples = min(len(all_labels), dataset_length - running_total_samples)
-                all_b_preds = all_b_preds[:real_samples]
-                lbl = all_labels[:real_samples]
+                all_b_preds = trim_distributed_sampler_padding(all_b_preds, real_samples, world_size)
+                lbl = trim_distributed_sampler_padding(all_labels, real_samples, world_size)
                 baseline_correct[ci] += int(all_b_preds.eq(lbl).sum())
 
                 if t3a_outputs[ci] is not None:
@@ -405,10 +409,9 @@ def evaluate_with_t3a(
                         all_t_preds = concat_all_gather(t_preds.unsqueeze(0), dim=1).squeeze(0)
                     else:
                         all_t_preds = t_preds
-                    all_t_preds = all_t_preds[:real_samples]
+                    all_t_preds = trim_distributed_sampler_padding(all_t_preds, real_samples, world_size)
                     t3a_correct[ci] += int(all_t_preds.eq(lbl).sum())
 
-            real_samples = min(len(all_labels), dataset_length - running_total_samples)
             running_total_samples += real_samples
             total_seen += real_samples
 

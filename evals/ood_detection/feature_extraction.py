@@ -12,7 +12,7 @@ import torch
 import torch.nn as nn
 from tqdm import tqdm
 
-from src.utils.distributed import concat_all_gather
+from src.utils.distributed import concat_all_gather, trim_distributed_sampler_padding
 
 logger = logging.getLogger(__name__)
 
@@ -186,10 +186,11 @@ def extract_features_single_layer(
                 all_feats = features
                 all_labs = labels
 
-            # Trim duplicates from DistributedSampler padding
+            # Drop DistributedSampler padding (lives at interior positions for
+            # the last batch when total_pad > 0; see trim_distributed_sampler_padding).
             real_samples = min(len(all_labs), dataset_length - running_total_samples)
-            all_feats = all_feats[:real_samples]
-            all_labs = all_labs[:real_samples]
+            all_feats = trim_distributed_sampler_padding(all_feats, real_samples, world_size)
+            all_labs = trim_distributed_sampler_padding(all_labs, real_samples, world_size)
 
             all_features.append(all_feats.cpu())
             all_labels.append(all_labs.cpu())
@@ -321,15 +322,15 @@ def extract_features_multilayer(
             else:
                 all_labs = labels
 
-            # Trim duplicates from DistributedSampler padding
+            # Drop DistributedSampler padding from this batch's contributions.
             real_samples = min(len(all_labs), dataset_length - running_total_samples)
-
-            # Trim features for each layer
             for layer in layers:
                 if layer_features[layer]:
-                    layer_features[layer][-1] = layer_features[layer][-1][:real_samples]
+                    layer_features[layer][-1] = trim_distributed_sampler_padding(
+                        layer_features[layer][-1], real_samples, world_size
+                    )
 
-            all_labels.append(all_labs[:real_samples].cpu())
+            all_labels.append(trim_distributed_sampler_padding(all_labs, real_samples, world_size).cpu())
             running_total_samples += real_samples
 
             if running_total_samples >= dataset_length:

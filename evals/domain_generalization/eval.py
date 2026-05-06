@@ -43,7 +43,11 @@ from src.datasets.api import DOMAINBED_DATASETS, fetch_domainbed_datasets
 from src.models.classifiers import make_classifier_head
 from src.utils.checkpoint import safe_torch_save
 from src.utils.diagnostics import log_gpu_diagnostics
-from src.utils.distributed import concat_all_gather, init_distributed
+from src.utils.distributed import (
+    concat_all_gather,
+    init_distributed,
+    trim_distributed_sampler_padding,
+)
 
 logging.basicConfig()
 logger = logging.getLogger()
@@ -245,12 +249,11 @@ def train_and_evaluate_split(
                     all_labels = labels
 
                 real_samples = min(len(all_labels), dataset_length - running_total_samples)
-                all_preds = all_preds[:real_samples]
-                all_labels = all_labels[:real_samples]
+                all_preds = trim_distributed_sampler_padding(all_preds, real_samples, world_size)
+                all_labels = trim_distributed_sampler_padding(all_labels, real_samples, world_size)
 
                 total_correct[ci] += int(all_preds.eq(all_labels).sum())
 
-            real_samples = min(len(all_labels), dataset_length - running_total_samples)
             running_total_samples += real_samples
             total_seen += real_samples
 

@@ -157,7 +157,11 @@ from src.models.classifiers import make_classifier_head
 from src.models.convolutional_decoder import conv_predictor_2d
 from src.utils.checkpoint import safe_torch_save
 from src.utils.diagnostics import log_gpu_diagnostics
-from src.utils.distributed import concat_all_gather, init_distributed
+from src.utils.distributed import (
+    concat_all_gather,
+    init_distributed,
+    trim_distributed_sampler_padding,
+)
 from src.utils.standardization import apply_standardization
 from src.utils.tensors import repeat_interleave_batch
 
@@ -1782,11 +1786,10 @@ def evaluate_baseline(
                     all_labels = labels
 
                 real_samples = min(len(all_labels), dataset_length - running_total_samples)
-                all_preds = all_preds[:real_samples]
-                lbl = all_labels[:real_samples]
+                all_preds = trim_distributed_sampler_padding(all_preds, real_samples, world_size)
+                lbl = trim_distributed_sampler_padding(all_labels, real_samples, world_size)
                 baseline_correct[ci] += int(all_preds.eq(lbl).sum())
 
-            real_samples = min(len(all_labels), dataset_length - running_total_samples)
             running_total_samples += real_samples
             total_seen += real_samples
 

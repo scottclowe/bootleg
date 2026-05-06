@@ -16,6 +16,8 @@ import torch.distributed as dist
 from torch.nn.functional import one_hot, softmax
 from torchvision import transforms
 
+from src.utils.distributed import concat_all_gather, trim_distributed_sampler_padding
+
 logger = logging.getLogger(__name__)
 
 
@@ -173,42 +175,19 @@ def _forward_pre_norm(model, imgs):
     return model(imgs)
 
 
-def _padding_keep_mask(num_per_rank, world_size, total_size, device):
-    """Build a boolean mask over a rank-major-concatenated gather to drop
-    DistributedSampler padding.
-
-    Assumes ``shuffle=False, drop_last=False`` (so padding wraps around once)
-    and that all ranks contribute the same ``num_per_rank`` samples (the
-    standard DistributedSampler invariant). Padding samples live at the
-    *last* position of ranks ``[total_size % W, W)``: those ranks each have
-    one duplicate sample as their final entry. Other ranks are entirely real.
-    """
-    W = world_size
-    N = total_size
-    rem = N % W
-    keep = torch.ones(W * num_per_rank, dtype=torch.bool, device=device)
-    if rem != 0:
-        for r in range(rem, W):
-            keep[(r + 1) * num_per_rank - 1] = False
-    # Sanity check: kept count must equal N
-    assert keep.sum().item() == N, (
-        f"Padding mask kept {keep.sum().item()} samples, expected {N} " f"(num_per_rank={num_per_rank}, world_size={W})"
-    )
-    return keep
-
-
 @torch.inference_mode()
 def extract_features(model, data_loader, device, total_size=None):
     """Extract pre-norm features with auto-detected pooling types.
 
     When running distributed, gathers across ranks at the end of extraction
-    and removes ``DistributedSampler`` padding via an explicit per-rank mask
-    (see ``_padding_keep_mask``). The previous post-hoc
-    ``gathered[:total_size]`` strategy was incorrect: under ``shuffle=False``,
-    padding ends up at the *last* position of the highest-index ranks, not
-    at the global tail of the rank-major concatenation, so naive truncation
-    drops real items from the last rank and keeps duplicates from earlier
-    ranks (any time ``total_size % world_size > 1``).
+    and removes ``DistributedSampler`` padding via
+    :func:`src.utils.distributed.trim_distributed_sampler_padding`. The
+    previous post-hoc ``gathered[:total_size]`` strategy was incorrect:
+    under ``shuffle=False``, padding ends up at the *last* position of the
+    highest-index ranks, not at the global tail of the rank-major
+    concatenation, so naive truncation drops real items from the last rank
+    and keeps duplicates from earlier ranks (any time
+    ``total_size % world_size > 1``).
 
     Parameters
     ----------
@@ -266,22 +245,11 @@ def extract_features(model, data_loader, device, total_size=None):
 
     world_size = dist.get_world_size() if dist.is_available() and dist.is_initialized() else 1
     if world_size > 1 and total_size is not None:
-        num_per_rank = labels.shape[0]
-        keep = _padding_keep_mask(num_per_rank, world_size, total_size, device)
-
-        # Gather to GPU rank-major, mask, return to CPU
-        labels_gpu = labels.to(device)
-        gathered_labels = [torch.zeros_like(labels_gpu) for _ in range(world_size)]
-        dist.all_gather(gathered_labels, labels_gpu)
-        labels = torch.cat(gathered_labels, dim=0)[keep].cpu()
-
-        new_features = {}
-        for name, feats in features_dict.items():
-            feats_gpu = feats.to(device)
-            gathered = [torch.zeros_like(feats_gpu) for _ in range(world_size)]
-            dist.all_gather(gathered, feats_gpu)
-            new_features[name] = torch.cat(gathered, dim=0)[keep].cpu()
-        features_dict = new_features
+        labels = trim_distributed_sampler_padding(concat_all_gather(labels.to(device)), total_size, world_size).cpu()
+        features_dict = {
+            name: trim_distributed_sampler_padding(concat_all_gather(feats.to(device)), total_size, world_size).cpu()
+            for name, feats in features_dict.items()
+        }
 
     # Pair each pool's features with the (shared) labels
     return {name: (feats, labels) for name, feats in features_dict.items()}, durations

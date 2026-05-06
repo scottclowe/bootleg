@@ -45,7 +45,12 @@ from evals._common.helper import init_model, load_checkpoint
 from evals._common.third_party import load_pretrained_model as load_third_party_model
 from src.utils.checkpoint import safe_torch_save
 from src.utils.diagnostics import log_gpu_diagnostics
-from src.utils.distributed import AllReduce, concat_all_gather, init_distributed
+from src.utils.distributed import (
+    AllReduce,
+    concat_all_gather,
+    init_distributed,
+    trim_distributed_sampler_padding,
+)
 from src.utils.logging import AverageMeter, CSVLogger
 from src.utils.schedulers import CosineWDSchedule, WarmupCosineSchedule
 
@@ -953,8 +958,8 @@ def run_one_epoch(
 
                 # Determine how many samples are real (not padding) in this batch
                 real_samples = min(all_labels.shape[0], dataset_length - running_total_samples)
-                all_preds = all_preds[:, :real_samples]
-                all_labels = all_labels[:real_samples]
+                all_preds = trim_distributed_sampler_padding(all_preds, real_samples, world_size, dim=1)
+                all_labels = trim_distributed_sampler_padding(all_labels, real_samples, world_size)
                 running_total_samples += real_samples
 
                 # Calculate accuracy on real samples only
