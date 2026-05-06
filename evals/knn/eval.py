@@ -6,7 +6,12 @@ strategies (CLS token, patch average), and runs kNN classification at
 several k values.
 
 Follows the feature-extraction-only eval pattern (like OOD detection):
-no probe classifiers, just encoder → features → kNN.
+no probe classifiers, just encoder -> features -> kNN.
+
+Long-running phases (train extraction, val extraction, classification)
+are checkpointed so a SLURM preemption can resume without re-running the
+encoder over 1.28M images. Pre-empt is triggered via
+``check_time_and_requeue`` after each phase boundary.
 """
 
 import os
@@ -26,8 +31,7 @@ except Exception:
 import logging
 import pprint
 import random
-import subprocess
-import threading
+import time
 
 import numpy as np
 import torch
@@ -36,8 +40,10 @@ import torch.multiprocessing as mp
 
 from evals._common.helper import init_model
 from evals._common.third_party import load_pretrained_model as load_third_party_model
+from evals.scaffold import check_time_and_requeue
 from src.datasets.image_dataset import make_image_dataloader
-from src.knn import make_knn_eval_transform, run_knn_probe
+from src.knn import extract_features, knn_classify, make_knn_eval_transform
+from src.utils.checkpoint import safe_torch_save
 from src.utils.diagnostics import log_gpu_diagnostics
 from src.utils.distributed import init_distributed
 
@@ -46,46 +52,6 @@ logger = logging.getLogger()
 logger.setLevel(logging.INFO)
 
 pp = pprint.PrettyPrinter(indent=4)
-
-
-def _arm_walltime_kill(timeout_minutes, rank, use_wandb, margin_seconds=120):
-    """Schedule a scancel + hard exit shortly before the SLURM wall-time elapses.
-
-    The kNN eval has no progress checkpoint, so a job killed by SLURM at the
-    wall-time will be auto-requeued and re-run from scratch — which then hits
-    the wall-time again, etc. We pre-empt that by scancelling ourselves a
-    couple of minutes before wall-time, which prevents the auto-requeue.
-
-    Returns the Timer (so the caller can cancel it on a clean finish).
-    """
-    if timeout_minutes is None:
-        return None
-    fire_at = max(timeout_minutes * 60 - margin_seconds, 60)
-
-    def _kill():
-        logger.error(
-            f"kNN eval walltime ({timeout_minutes} min) is about to elapse and there is no "
-            f"progress checkpoint. Cancelling SLURM job to prevent automatic requeue from "
-            f"running this indefinitely."
-        )
-        if rank == 0 and use_wandb:
-            import wandb
-
-            try:
-                wandb.finish(exit_code=1)
-            except Exception:
-                pass
-        slurm_job_id = os.environ.get("SLURM_JOB_ID")
-        if slurm_job_id:
-            subprocess.run(["scancel", slurm_job_id], check=False)
-        # Hard-exit so we don't depend on the main thread cooperating.
-        os._exit(1)
-
-    timer = threading.Timer(fire_at, _kill)
-    timer.daemon = True
-    timer.start()
-    logger.info(f"Armed walltime watchdog: will scancel job in {fire_at:.0f}s if eval has not finished.")
-    return timer
 
 
 def main(
@@ -154,6 +120,7 @@ def main(
     args_logging = args_eval.setdefault("logging", {})
     eval_tag = args_logging["tag"] = args_logging.get("tag", args_eval.get("tag", None))
     use_wandb = args_logging["use_wandb"] = args_logging.get("use_wandb", False)
+    keep_checkpoint = args_logging["keep_checkpoint"] = args_logging.get("keep_checkpoint", False)
 
     if eval_tag is None and args_eval.get("config_file") is not None:
         config_filename = os.path.splitext(os.path.basename(args_eval["config_file"]))[0]
@@ -192,8 +159,6 @@ def main(
     if rank > 0:
         logger.setLevel(logging.WARNING)
         use_wandb = False
-
-    walltime_timer = _arm_walltime_kill(timeout, rank=rank, use_wandb=use_wandb)
 
     # -- Initialize encoder
     if third_party_checkpoint is not None:
@@ -280,11 +245,28 @@ def main(
         folder = os.path.join(folder, eval_tag)
     os.makedirs(folder, exist_ok=True)
 
+    # -- Progress checkpoint for resume across SLURM requeues
+    progress_pretrained_checkpoint = os.path.join(folder, "knn-checkpoint.pth.tar")
+    resume_checkpoint = resume_preempt or args_eval.get("resume_checkpoint", False)
+    saved_state = None
+    if resume_checkpoint and os.path.exists(progress_pretrained_checkpoint):
+        logger.info(f"Loading progress checkpoint from {progress_pretrained_checkpoint}")
+        saved_state = torch.load(progress_pretrained_checkpoint, map_location="cpu")
+        completed = []
+        if saved_state.get("train_features_dict") is not None:
+            completed.append("train")
+        if saved_state.get("val_features_dict") is not None:
+            completed.append("val")
+        completed_pools = sorted(saved_state.get("results", {}).keys())
+        logger.info(f"  Completed extraction phases: {completed}")
+        logger.info(f"  Completed classify pools: {completed_pools}")
+
     # Synchronize all ranks before wandb.init to prevent timeout issues.
     if dist.is_initialized():
         dist.barrier()
 
     # -- wandb
+    wandb_run_id = None
     if use_wandb:
         import wandb
 
@@ -299,9 +281,13 @@ def main(
             wandb_run_name = f"{eval_tag}__{pretrain_id}"
         else:
             wandb_run_name = eval_tag or "knn"
-        wandb_run_id = os.environ.get("SLURM_JOB_ID", None)
-        if wandb_run_id is not None and os.environ.get("SLURM_CLUSTER_NAME", "") != "":
-            wandb_run_id = os.environ["SLURM_CLUSTER_NAME"] + "." + wandb_run_id
+        # Reuse wandb run ID from progress checkpoint if available (allows
+        # resuming the same wandb run across different SLURM job IDs).
+        wandb_run_id = saved_state.get("run_id", None) if saved_state else None
+        if wandb_run_id is None:
+            wandb_run_id = os.environ.get("SLURM_JOB_ID", None)
+            if wandb_run_id is not None and os.environ.get("SLURM_CLUSTER_NAME", "") != "":
+                wandb_run_id = os.environ["SLURM_CLUSTER_NAME"] + "." + wandb_run_id
         tags = ["eval", "knn", eval_tag] if eval_tag else ["eval", "knn"]
         wandb_args = {
             "project": "bootleg",
@@ -311,7 +297,7 @@ def main(
             "dir": folder,
             "job_type": "knn",
             "tags": tags,
-            "resume": "allow" if resume_preempt else "never",
+            "resume": "allow" if resume_checkpoint else "never",
             "settings": wandb.Settings(init_timeout=120),
         }
         wandb.init(**wandb_args)
@@ -325,18 +311,107 @@ def main(
     logger.info("Starting kNN evaluation")
     logger.info("=" * 60)
 
-    results, durations = run_knn_probe(
-        target_encoder=encoder,
-        train_loader=train_loader,
-        test_loader=val_loader,
-        train_size=train_size,
-        test_size=val_size,
-        device=device,
-        nb_knn=nb_knn,
-        temperature=temperature,
-        use_bfloat16=use_bfloat16,
-        classify_chunk_size=batch_size,
-    )
+    # Restore phase state from checkpoint (or start fresh)
+    train_features_dict = saved_state.get("train_features_dict") if saved_state else None
+    val_features_dict = saved_state.get("val_features_dict") if saved_state else None
+    results = saved_state.get("results", {}) if saved_state else {}
+    durations = (saved_state.get("durations", None) if saved_state else None) or {
+        "dataloader": 0.0,
+        "encoder": 0.0,
+        "classify": 0.0,
+    }
+
+    def save_progress(extra=None):
+        if rank != 0:
+            return
+        state = {
+            "train_features_dict": train_features_dict,
+            "val_features_dict": val_features_dict,
+            "results": results,
+            "durations": durations,
+            "run_id": wandb_run_id,
+        }
+        if extra:
+            state.update(extra)
+        safe_torch_save(state, progress_pretrained_checkpoint)
+        logger.info(f"Progress checkpoint saved to {progress_pretrained_checkpoint}")
+
+    # -- Phase 1: extract train (gallery) features
+    if train_features_dict is None:
+        t_phase = time.time()
+        logger.info(f"Phase 1/3: extracting train features ({train_size} samples)...")
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bfloat16):
+            train_features_dict, dur = extract_features(encoder, train_loader, device, total_size=train_size)
+        durations["dataloader"] += dur["dataloader"]
+        durations["encoder"] += dur["encoder"]
+        save_progress()
+        if dist.is_initialized():
+            dist.barrier()
+        if check_time_and_requeue(timeout, time.time() - t_phase, use_wandb, rank, logger):
+            return
+    else:
+        logger.info("Phase 1/3: skipping train extraction (loaded from checkpoint)")
+
+    # -- Phase 2: extract val (query) features
+    if val_features_dict is None:
+        t_phase = time.time()
+        logger.info(f"Phase 2/3: extracting val features ({val_size} samples)...")
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bfloat16):
+            val_features_dict, dur = extract_features(encoder, val_loader, device, total_size=val_size)
+        durations["dataloader"] += dur["dataloader"]
+        durations["encoder"] += dur["encoder"]
+        save_progress()
+        if dist.is_initialized():
+            dist.barrier()
+        if check_time_and_requeue(timeout, time.time() - t_phase, use_wandb, rank, logger):
+            return
+    else:
+        logger.info("Phase 2/3: skipping val extraction (loaded from checkpoint)")
+
+    # -- Phase 3: kNN classification per pool
+    pool_names = sorted(train_features_dict.keys())
+    logger.info(f"Phase 3/3: classifying with pools = {pool_names}")
+
+    for pool_name in pool_names:
+        if pool_name in results:
+            logger.info(f"  Skipping pool '{pool_name}' (loaded from checkpoint)")
+            continue
+        t_phase = time.time()
+        train_features, train_labels = train_features_dict[pool_name]
+        test_features, test_labels = val_features_dict[pool_name]
+        logger.info(f"  Pool [{pool_name}]: train {train_features.shape}, test {test_features.shape}")
+
+        pool_results = knn_classify(
+            train_features=train_features,
+            train_labels=train_labels,
+            test_features=test_features,
+            test_labels=test_labels,
+            nb_knn=nb_knn,
+            T=temperature,
+            device=device,
+            chunk_size=batch_size,
+        )
+        # Best over all k values
+        pool_results["best"] = {
+            "top1": max(m["top1"] for m in pool_results.values()),
+            "top5": max(m["top5"] for m in pool_results.values()),
+        }
+        results[pool_name] = pool_results
+        durations["classify"] += time.time() - t_phase
+
+        if rank == 0:
+            for k, metrics in sorted((k, m) for k, m in pool_results.items() if k != "best"):
+                logger.info(f"    [{pool_name}] k={k:3d}: top1={metrics['top1']:.2f}%, top5={metrics['top5']:.2f}%")
+            best = pool_results["best"]
+            logger.info(f"    [{pool_name}] best: top1={best['top1']:.2f}%, top5={best['top5']:.2f}%")
+
+        save_progress()
+        if dist.is_initialized():
+            dist.barrier()
+        if check_time_and_requeue(timeout, time.time() - t_phase, use_wandb, rank, logger):
+            return
+
+    durations["total"] = durations["dataloader"] + durations["encoder"] + durations["classify"]
 
     # -- Print summary
     if rank == 0:
@@ -376,6 +451,10 @@ def main(
         wandb.log(log_dict)
         wandb.finish()
 
-    # Eval finished cleanly — disarm the walltime watchdog.
-    if walltime_timer is not None:
-        walltime_timer.cancel()
+    # -- Clean up progress checkpoint on successful completion
+    if rank == 0 and os.path.exists(progress_pretrained_checkpoint):
+        if keep_checkpoint:
+            logger.info(f"Keeping progress checkpoint: {progress_pretrained_checkpoint}")
+        else:
+            os.remove(progress_pretrained_checkpoint)
+            logger.info(f"Removed progress checkpoint: {progress_pretrained_checkpoint}")
