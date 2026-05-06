@@ -44,9 +44,11 @@ from torch import Tensor, nn
 from evals._common.helper import init_model
 from evals._common.third_party import load_pretrained_model as load_third_party_model
 from evals._common.utils import resample_abs_pos_embed
+from evals.ood_detection.feature_extraction import get_layer_names_for_model
 from evals.semantic_segmentation_finetune.ade20k import IGNORE_CLASS_INDEX, get_ADE
 from evals.semantic_segmentation_finetune.cityscapes import get_cityscapes
 from evals.semantic_segmentation_finetune.cocostuff import get_cocostuff
+from src.knn import _extract_layers_with_hooks, _resolve_forward_layers
 from src.utils.checkpoint import safe_torch_save
 from src.utils.diagnostics import log_gpu_diagnostics
 from src.utils.distributed import init_distributed
@@ -496,8 +498,19 @@ def extract_features(
     amp_dtype=None,
     gather_on_cpu: bool = True,
     encoder_resolution: int | None = None,
+    target_layer: str | None = None,
 ) -> tuple[Tensor, Tensor]:
     """Extract patch-level features from the model.
+
+    Parameters
+    ----------
+    target_layer : str, optional
+        Name of an intermediate encoder layer to extract from (e.g.
+        ``"block11.out"`` for pre-norm last block, ``"final"`` for post-norm).
+        Uses ``model.forward_layers(...)`` when available, otherwise forward
+        hooks. The returned tensor is full-sequence (with prefix tokens) and
+        prefix tokens are stripped via grid-size detection. Default ``None``
+        falls back to the legacy ``model(imgs)`` call.
 
     Returns:
         features: Tensor of shape [len(dataset), ih, iw, d]
@@ -511,9 +524,13 @@ def extract_features(
 
     use_amp = amp_dtype is not None and amp_dtype != torch.float32
 
-    for itr, (samples, labels_batch) in enumerate(
-        MetricLogger().log_every(data_loader, 10, header="Extracting features")
-    ):
+    forward_layers_fn = _resolve_forward_layers(model) if target_layer is not None else None
+
+    header = "Extracting features"
+    if target_layer is not None:
+        header = f"Extracting features [{target_layer}]"
+
+    for itr, (samples, labels_batch) in enumerate(MetricLogger().log_every(data_loader, 10, header=header)):
         samples = samples.to(device, non_blocking=True)
 
         # Downsample images to encoder resolution if different from data pipeline resolution.
@@ -527,13 +544,25 @@ def extract_features(
             effective_ps = patch_size
 
         with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
-            # Get features from encoder
-            # Try to call with remove_cls_tokens and remove_reg_tokens if supported
-            try:
-                output = model(samples, remove_cls_tokens=True, remove_reg_tokens=True)
-            except TypeError:
-                # Model doesn't support these kwargs, call normally
-                output = model(samples)
+            if target_layer is None:
+                # Legacy single-output model() call. Try with prefix-token-removal kwargs first.
+                try:
+                    output = model(samples, remove_cls_tokens=True, remove_reg_tokens=True)
+                except TypeError:
+                    # Model doesn't support these kwargs, call normally
+                    output = model(samples)
+            else:
+                # Multi-layer mode: pull a named intermediate. Output is full-sequence
+                # (with prefix tokens) — the grid-size check below strips them.
+                if forward_layers_fn is not None:
+                    reps = forward_layers_fn(samples, layers={target_layer})
+                else:
+                    reps = _extract_layers_with_hooks(model, samples, [target_layer])
+                if target_layer not in reps:
+                    raise RuntimeError(
+                        f"Layer {target_layer!r} not produced by encoder " f"(available: {sorted(reps.keys())})"
+                    )
+                output = reps[target_layer]
 
             # Handle different output formats (in case forward returns tuple even with kwargs)
             if isinstance(output, tuple):
@@ -662,6 +691,7 @@ def eval_model(
     val_indices: list[int] | None = None,
     hparam_checkpoint_folder: str | None = None,
     encoder_resolution: int | None = None,
+    target_layers: Sequence[str] | None = None,
 ) -> dict[str, float]:
     """Evaluate model on semantic segmentation using CAPI methodology.
 
@@ -671,7 +701,8 @@ def eval_model(
         Encoder model. Can be None if loading features from disk.
     features_path : str, optional
         Path to save/load features. If the file exists and extract_features_only=False,
-        features will be loaded from disk instead of extracted.
+        features will be loaded from disk instead of extracted. In multi-layer mode
+        a per-layer suffix is inserted before the extension.
     extract_features_only : bool, default=False
         If True, extract features, save to features_path, and return early.
         Useful for splitting GPU feature extraction from CPU classifier fitting.
@@ -679,139 +710,185 @@ def eval_model(
         Indices used for train/val split, saved with features for reproducibility.
     hparam_checkpoint_folder : str, optional
         Folder to save hyperparameter search checkpoints. Enables resumption after
-        preemption. Checkpoint files are saved as `{classifier}_hparam_checkpoint.pt`.
+        preemption. Checkpoint files are saved as `{classifier}_hparam_checkpoint.pt`
+        (or under a per-layer subfolder in multi-layer mode).
+    target_layers : list[str], optional
+        Encoder layer names to evaluate (e.g. ``["block11.out", "final"]``).
+        When provided, the function loops over layers — extracting,
+        standardizing, and classifying one layer at a time so peak RAM is
+        bounded to a single layer's features. Result keys are prefixed with
+        the layer name. ``None`` keeps legacy single-output behavior.
     """
-    features = {}
-    labels = {}
+    rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
+    layer_iter: list[str | None] = list(target_layers) if target_layers is not None else [None]
 
-    # Check if we should load features from disk
-    if features_path is not None and os.path.exists(features_path) and not extract_features_only:
-        features, labels = load_features(features_path)
-        features_train = features["train"]
-        labels_train = labels["train"]
-        features_val = features["val"]
-        labels_val = labels["val"]
-        features_test = features["test"]
-        labels_test = labels["test"]
-    else:
-        # Extract features from model
-        if model is None:
-            raise ValueError("Model must be provided for feature extraction")
-
-        logger.info("Extracting features from train set...")
-        features_train, labels_train = extract_features(
-            model,
-            train_loader,
-            device,
-            patch_size=patch_size,
-            amp_dtype=autocast_dtype,
-            gather_on_cpu=True,
-            encoder_resolution=encoder_resolution,
-        )
-        features_train = features_train.flatten(0, -2)
-        labels_train = labels_train.flatten(0, -2)
-
-        logger.info("Extracting features from validation set...")
-        features_val, labels_val = extract_features(
-            model,
-            val_loader,
-            device,
-            patch_size=patch_size,
-            amp_dtype=autocast_dtype,
-            gather_on_cpu=True,
-            encoder_resolution=encoder_resolution,
-        )
-        features_val = features_val.flatten(0, -2)
-        labels_val = labels_val.flatten(0, -2)
-
-        logger.info("Extracting features from test set...")
-        features_test, labels_test = extract_features(
-            model,
-            test_loader,
-            device,
-            patch_size=patch_size,
-            amp_dtype=autocast_dtype,
-            gather_on_cpu=True,
-            encoder_resolution=encoder_resolution,
-        )
-        features_test = features_test.flatten(0, -2)
-        labels_test = labels_test.flatten(0, -2)
-
-        # Save features if path provided
+    def _layer_paths(target_layer: str | None) -> tuple[str | None, str | None]:
+        """Return (per-layer features_path, per-layer hparam_checkpoint_folder)."""
+        if target_layer is None:
+            return features_path, hparam_checkpoint_folder
+        layer_safe = target_layer.replace(".", "_")
+        layer_features_path = features_path
         if features_path is not None:
-            rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
+            base, ext = os.path.splitext(features_path)
+            layer_features_path = f"{base}_{layer_safe}{ext}"
+        layer_hparam_folder = hparam_checkpoint_folder
+        if hparam_checkpoint_folder is not None:
+            layer_hparam_folder = os.path.join(hparam_checkpoint_folder, layer_safe)
             if rank == 0:
-                features = {"train": features_train, "val": features_val, "test": features_test}
-                labels = {"train": labels_train, "val": labels_val, "test": labels_test}
-                save_features(features, labels, features_path, train_indices, val_indices)
+                os.makedirs(layer_hparam_folder, exist_ok=True)
+        return layer_features_path, layer_hparam_folder
+
+    results_dict: dict[str, float] = {}
+
+    for target_layer in layer_iter:
+        layer_features_path, layer_hparam_folder = _layer_paths(target_layer)
+        layer_log_tag = f"[{target_layer}] " if target_layer is not None else ""
+
+        features = {}
+        labels = {}
+
+        # Check if we should load features from disk
+        if layer_features_path is not None and os.path.exists(layer_features_path) and not extract_features_only:
+            features, labels = load_features(layer_features_path)
+            features_train = features["train"]
+            labels_train = labels["train"]
+            features_val = features["val"]
+            labels_val = labels["val"]
+            features_test = features["test"]
+            labels_test = labels["test"]
+        else:
+            # Extract features from model
+            if model is None:
+                raise ValueError("Model must be provided for feature extraction")
+
+            logger.info(f"{layer_log_tag}Extracting features from train set...")
+            features_train, labels_train = extract_features(
+                model,
+                train_loader,
+                device,
+                patch_size=patch_size,
+                amp_dtype=autocast_dtype,
+                gather_on_cpu=True,
+                encoder_resolution=encoder_resolution,
+                target_layer=target_layer,
+            )
+            features_train = features_train.flatten(0, -2)
+            labels_train = labels_train.flatten(0, -2)
+
+            logger.info(f"{layer_log_tag}Extracting features from validation set...")
+            features_val, labels_val = extract_features(
+                model,
+                val_loader,
+                device,
+                patch_size=patch_size,
+                amp_dtype=autocast_dtype,
+                gather_on_cpu=True,
+                encoder_resolution=encoder_resolution,
+                target_layer=target_layer,
+            )
+            features_val = features_val.flatten(0, -2)
+            labels_val = labels_val.flatten(0, -2)
+
+            logger.info(f"{layer_log_tag}Extracting features from test set...")
+            features_test, labels_test = extract_features(
+                model,
+                test_loader,
+                device,
+                patch_size=patch_size,
+                amp_dtype=autocast_dtype,
+                gather_on_cpu=True,
+                encoder_resolution=encoder_resolution,
+                target_layer=target_layer,
+            )
+            features_test = features_test.flatten(0, -2)
+            labels_test = labels_test.flatten(0, -2)
+
+            # Save features if path provided
+            if layer_features_path is not None:
+                if rank == 0:
+                    features = {"train": features_train, "val": features_val, "test": features_test}
+                    labels = {"train": labels_train, "val": labels_val, "test": labels_test}
+                    save_features(features, labels, layer_features_path, train_indices, val_indices)
+
+                if torch.distributed.is_initialized():
+                    torch.distributed.barrier()
+
+            gc.collect()
+            torch.cuda.empty_cache()
+
+            # Exit early if only extracting features. In multi-layer mode this
+            # finishes once every layer has been extracted to disk.
+            if extract_features_only:
+                logger.info(f"{layer_log_tag}Feature extraction complete.")
+                continue
+
+        # Standardize features (per-layer; mean/std differ across layers)
+        if standardization is not None:
+            logger.info(f"{layer_log_tag}Standardizing with {standardization}")
+            preproc = StandardScaler()
+            # Don't fit preproc on val/test set
+            preproc.fit(features_train.numpy())
+            features_train = torch.tensor(preproc.transform(features_train.numpy()))
+            features_val = torch.tensor(preproc.transform(features_val.numpy()))
+            features_test = torch.tensor(preproc.transform(features_test.numpy()))
+
+        layer_prefix = "" if target_layer is None else f"{target_layer}/"
+
+        for classifier_name in classifiers:
+            logger.info(f"{layer_log_tag}Training {classifier_name}")
+            kw = {}
+            if classifiers_kwargs is not None:
+                kw = classifiers_kwargs.get(classifier_name, {})
+            classifier = classifiers_dict[classifier_name](ignore_labels=ignore_labels, **kw)
+
+            # Hyperparameter search on validation set
+            hparam_checkpoint_path = None
+            if layer_hparam_folder is not None:
+                hparam_checkpoint_path = os.path.join(layer_hparam_folder, f"{classifier_name}_hparam_checkpoint.pt")
+            hparam_metrics = classifier.select_hparams(
+                features_train,
+                labels_train,
+                features_val,
+                labels_val,
+                checkpoint_path=hparam_checkpoint_path,
+            )
+            for k, v in hparam_metrics.items():
+                results_dict[f"SemSeg/{layer_prefix}{classifier_name}/val/{k}"] = v
+
+            if rank == 0:
+                # Train on train + val, evaluate on test
+                classifier.fit(
+                    torch.cat([features_train, features_val]),
+                    torch.cat([labels_train, labels_val]),
+                )
+                preds = classifier.predict(features_test)
+                logger.info(f"{layer_log_tag}Predictions shape: {preds.shape}")
+
+                for metric_name, metric in metrics_dict.items():
+                    result_name = f"SemSeg/{layer_prefix}{classifier_name}/test/{metric_name}"
+                    results_dict[result_name] = float(metric(labels_test, preds, ignore_labels))
+                    logger.info(f"{result_name}: {results_dict[result_name]:.4f}")
 
             if torch.distributed.is_initialized():
                 torch.distributed.barrier()
+            del classifier
+            gc.collect()
+            torch.cuda.empty_cache()
 
-        # Free up model memory
-        if model is not None:
-            model.cpu()
+        # Free per-layer feature tensors before moving to next layer to bound peak RAM
+        del features_train, features_val, features_test
+        del labels_train, labels_val, labels_test
         gc.collect()
         torch.cuda.empty_cache()
 
-        # Exit early if only extracting features
-        if extract_features_only:
-            logger.info("Feature extraction complete. Exiting.")
-            return {}
+    # All layers done — free model
+    if model is not None:
+        model.cpu()
+    gc.collect()
+    torch.cuda.empty_cache()
 
-    # Standardize features
-    if standardization is not None:
-        logger.info(f"Standardizing with {standardization}")
-        preproc = StandardScaler()
-        # Don't fit preproc on val/test set
-        preproc.fit(features_train.numpy())
-        features_train = torch.tensor(preproc.transform(features_train.numpy()))
-        features_val = torch.tensor(preproc.transform(features_val.numpy()))
-        features_test = torch.tensor(preproc.transform(features_test.numpy()))
-
-    results_dict = {}
-
-    for classifier_name in classifiers:
-        logger.info(f"Training {classifier_name}")
-        kw = {}
-        if classifiers_kwargs is not None:
-            kw = classifiers_kwargs.get(classifier_name, {})
-        classifier = classifiers_dict[classifier_name](ignore_labels=ignore_labels, **kw)
-
-        # Hyperparameter search on validation set
-        hparam_checkpoint_path = None
-        if hparam_checkpoint_folder is not None:
-            hparam_checkpoint_path = os.path.join(hparam_checkpoint_folder, f"{classifier_name}_hparam_checkpoint.pt")
-        hparam_metrics = classifier.select_hparams(
-            features_train,
-            labels_train,
-            features_val,
-            labels_val,
-            checkpoint_path=hparam_checkpoint_path,
-        )
-        for k, v in hparam_metrics.items():
-            results_dict[f"SemSeg/{classifier_name}/val/{k}"] = v
-
-        rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
-        if rank == 0:
-            # Train on train + val, evaluate on test
-            classifier.fit(
-                torch.cat([features_train, features_val]),
-                torch.cat([labels_train, labels_val]),
-            )
-            preds = classifier.predict(features_test)
-            logger.info(f"Predictions shape: {preds.shape}")
-
-            for metric_name, metric in metrics_dict.items():
-                result_name = f"SemSeg/{classifier_name}/test/{metric_name}"
-                results_dict[result_name] = float(metric(labels_test, preds, ignore_labels))
-                logger.info(f"{result_name}: {results_dict[result_name]:.4f}")
-
-        if torch.distributed.is_initialized():
-            torch.distributed.barrier()
-        del classifier
-        gc.collect()
-        torch.cuda.empty_cache()
+    if extract_features_only:
+        return {}
 
     logger.info("Segmentation evaluation done")
     logger.info("Results:\n" + "\n".join([f"{k}: {results_dict[k]:.4g}" for k in sorted(results_dict.keys())]))
@@ -896,6 +973,24 @@ def main(
     encoder_args = args_eval.get("encoder", {})
     drop_path_rate = encoder_args.get("drop_path_rate", 0.0)
     remove_final_norm = encoder_args.get("remove_final_norm", False)
+    # target_layers: list of encoder layer names (e.g. ["block11.out", "final"])
+    # or a string sentinel ("all", "quartiles", "final_only") that is resolved
+    # at runtime against the loaded encoder's depth — lets one config cover
+    # ViT-S/B/L/H without per-arch duplication. ``None`` keeps the legacy
+    # single-output behavior (default ``model(imgs)`` call).
+    target_layers = encoder_args.get("target_layers", None)
+    if target_layers is not None and not isinstance(target_layers, str):
+        target_layers = list(target_layers)
+    if target_layers is not None and remove_final_norm:
+        # The layer-name contract (``"final"`` => post-norm, ``"blockN.out"`` =>
+        # pre-norm) is what target_layers gives us; replacing the encoder norm
+        # with Identity would silently corrupt that contract.
+        logger.warning(
+            "remove_final_norm=True is incompatible with target_layers — "
+            "ignoring remove_final_norm. Use target_layers=['block{N-1}.out'] "
+            "for pre-norm features instead."
+        )
+        remove_final_norm = False
 
     # -- LOGGING
     args_logging = args_eval.get("logging", {})
@@ -949,8 +1044,16 @@ def main(
         pass
     logger.info(f"Features path: {features_path}")
 
-    # Check if we can skip model loading (when loading features from disk)
-    skip_model_loading = features_path is not None and os.path.exists(features_path) and not extract_features_only
+    # Check if we can skip model loading (when loading features from disk).
+    # In multi-layer mode the cache is per-layer and the layer list isn't
+    # resolved until after the encoder loads, so we always load the encoder
+    # there and let eval_model do per-layer cache lookups.
+    skip_model_loading = (
+        target_layers is None
+        and features_path is not None
+        and os.path.exists(features_path)
+        and not extract_features_only
+    )
 
     # Initialize model (skip if loading features from disk)
     encoder = None
@@ -1010,6 +1113,14 @@ def main(
         encoder.eval()
         for p in encoder.parameters():
             p.requires_grad = False
+
+    # Resolve target_layers sentinel against the loaded encoder's depth so a
+    # single config (e.g. target_layers: "all") works for ViT-S/B/L/H.
+    if isinstance(target_layers, str) and encoder is not None:
+        resolved = get_layer_names_for_model(encoder, selection=target_layers)
+        logger.info(f"Resolved target_layers={target_layers!r} -> {resolved}")
+        target_layers = resolved
+        encoder_args["target_layers"] = target_layers
 
     if encoder_resolution is not None:
         assert (
@@ -1178,6 +1289,7 @@ def main(
         val_indices=val_indices,
         hparam_checkpoint_folder=folder,
         encoder_resolution=encoder_resolution,
+        target_layers=target_layers,
     )
     elapsed = time.time() - start_time
     logger.info(f"Total evaluation time: {elapsed:.2f}s")
