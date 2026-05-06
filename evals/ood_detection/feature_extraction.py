@@ -32,7 +32,7 @@ def get_layer_names_for_model(
     selection : str, default="quartiles"
         Selection strategy:
         - "quartiles": Layers at 25%, 50%, 75%, 100% depth + final norm
-        - "all": All block outputs + final
+        - "all": Tokenizer output + all block outputs + final
         - "final_only": Only final normalized output
         - Explicit list like ["block2.out", "block5.out", "final"]
     num_blocks : int, optional
@@ -69,7 +69,11 @@ def get_layer_names_for_model(
     if selection == "final_only":
         return ["final"]
     elif selection == "all":
-        return [f"block{i}.out" for i in range(num_blocks)] + ["final"]
+        # "tokenize.out" is the post-pos-embed, post-prefix-token-concat
+        # representation that feeds into block 0 — the rawest tokenized
+        # input. Wrappers without forward_layers (DINOv2/CaPI/Franca) won't
+        # emit it; downstream callers must skip missing layers.
+        return ["tokenize.out"] + [f"block{i}.out" for i in range(num_blocks)] + ["final"]
     elif selection == "quartiles":
         # Select layers at 25%, 50%, 75%, 100% of depth
         # For ViT-B/12: blocks 2, 5, 8, 11 (0-indexed: 3, 6, 9, 12)

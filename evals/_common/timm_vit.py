@@ -146,6 +146,12 @@ class SupervisedViTWrapper(nn.Module):
         x = x + self.model.pos_embed
         x = self.model.pos_drop(x)
 
+        # Tokenizer output: post-pos-embed, post-prefix-token-concat — the
+        # rawest tokenized input that feeds into block 0. Matches the native
+        # I-JEPA ViT's "tokenize.out" naming.
+        if "tokenize.out" in requested:
+            reps["tokenize.out"] = x
+
         # Process blocks
         for i, block in enumerate(self.model.blocks):
             x = block(x)

@@ -720,6 +720,33 @@ def eval_model(
         the layer name. ``None`` keeps legacy single-output behavior.
     """
     rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
+
+    # Probe-filter target_layers against encoder capability so layers the
+    # encoder can't emit (e.g. "tokenize.out" on DINOv2/CaPI/Franca wrappers
+    # that fall back to forward hooks) get skipped with a warning instead of
+    # raising mid-extraction.
+    if target_layers is not None and model is not None:
+        probe_forward_layers_fn = _resolve_forward_layers(model)
+        producible: set[str]
+        if probe_forward_layers_fn is not None:
+            try:
+                model_device = next(model.parameters()).device
+            except StopIteration:
+                model_device = device
+            with torch.no_grad():
+                dummy = torch.zeros(1, 3, encoder_resolution or 224, encoder_resolution or 224, device=model_device)
+                probe_reps = probe_forward_layers_fn(dummy, layers=set(target_layers))
+            producible = set(probe_reps.keys())
+        else:
+            # Hooks fallback supports "final" and "blockN.*" patterns only.
+            producible = {layer for layer in target_layers if layer == "final" or layer.startswith("block")}
+        missing = [layer for layer in target_layers if layer not in producible]
+        if missing:
+            logger.warning(f"Encoder does not produce layers {missing}; skipping these.")
+            target_layers = [layer for layer in target_layers if layer in producible]
+        if not target_layers:
+            raise RuntimeError("No producible layers remain after capability filter.")
+
     layer_iter: list[str | None] = list(target_layers) if target_layers is not None else [None]
 
     def _layer_paths(target_layer: str | None) -> tuple[str | None, str | None]:

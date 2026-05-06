@@ -140,6 +140,12 @@ class TorchvisionViTWrapper(nn.Module):
         x = x + self.model.encoder.pos_embedding
         x = self.model.encoder.dropout(x)
 
+        # Tokenizer output: post-pos-embed, post-CLS-concat — the rawest
+        # tokenized input that feeds into block 0. Matches the native
+        # I-JEPA ViT's "tokenize.out" naming.
+        if "tokenize.out" in requested:
+            reps["tokenize.out"] = x
+
         # Process blocks
         for i, block in enumerate(self.model.encoder.layers):
             x = block(x)
