@@ -97,11 +97,10 @@ def main(
     args_knn = args_eval.setdefault("knn", {})
     nb_knn = args_knn["nb_knn"] = args_knn.get("nb_knn", [1, 5, 10, 20, 50, 100, 200, 500])
     temperature = args_knn["temperature"] = args_knn.get("temperature", 0.07)
-    knn_batch_size = args_knn["batch_size"] = args_knn.get("batch_size", 256)
 
-    # -- OPTIMIZATION (for AMP)
+    # -- OPTIMIZATION (batch size for feature extraction, AMP)
     args_opt = args_eval.setdefault("optimization", {})
-    args_opt["batch_size"] = args_opt.get("batch_size", 256)
+    total_batch_size = args_opt["batch_size"] = args_opt.get("batch_size", 256)
     use_bfloat16 = args_opt["use_bfloat16"] = args_opt.get("use_bfloat16", True)
 
     # -- ENCODER OVERWRITE ARGS
@@ -143,8 +142,9 @@ def main(
             "DDP requested (world_size > 1) but torch.distributed is not initialized. "
             "Run with torchrun or set up distributed manually."
         )
-    # Use knn-specific batch size for feature extraction
-    batch_size = knn_batch_size
+    if total_batch_size % world_size != 0:
+        raise ValueError(f"Total batch size {total_batch_size} must be divisible by world size {world_size}")
+    batch_size = total_batch_size // world_size
     logger.info(f"Initialized (rank/world-size) {rank}/{world_size}")
     if rank > 0:
         logger.setLevel(logging.WARNING)
