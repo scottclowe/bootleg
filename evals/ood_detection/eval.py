@@ -520,7 +520,7 @@ def main(
     if third_party_checkpoint is not None:
         logger.info(f"Using third-party checkpoint: {third_party_checkpoint}")
         args_eval.setdefault("pretrain", {})
-        args_eval["pretrain"]["folder"] = str(third_party_checkpoint)
+        args_eval["pretrain"]["folder"] = os.path.join(str(third_party_checkpoint), pretrained_checkpoint or "")
         args_eval["pretrain"]["checkpoint"] = pretrained_checkpoint or ""
     elif pretrained_checkpoint is not None:
         logger.info(f"Using pretrained checkpoint: {pretrained_checkpoint}")
