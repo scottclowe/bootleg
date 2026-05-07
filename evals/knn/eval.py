@@ -14,6 +14,15 @@ Features themselves are NOT checkpointed — for all-blocks extraction
 the cached feature set runs to tens of GB, so re-extracting on resume
 is the better trade-off. Pre-empt is triggered via
 ``check_time_and_requeue`` after each (layer, pool) classify unit.
+
+Adaptive layer grouping: when ``target_layers`` spans many layers
+(e.g. ``"all"`` for ViT-L gives 26 layers × ~5 GB each), holding all
+features at once would OOM the per-rank CPU RAM budget. Instead, we
+split layers into groups sized to fit available RAM and iterate Phase
+1/2/3 per group: extract train/val features for the group, classify,
+free, move on. The trade-off is repeated dataloader passes (one pair
+of train+val passes per group). Groups are sized as large as RAM
+allows, balancing dataloader cost against memory pressure.
 """
 
 import os
@@ -30,6 +39,7 @@ try:
 except Exception:
     pass
 
+import gc
 import logging
 import pprint
 import random
@@ -55,6 +65,128 @@ logger = logging.getLogger()
 logger.setLevel(logging.INFO)
 
 pp = pprint.PrettyPrinter(indent=4)
+
+
+def _infer_embed_dim(encoder):
+    """Best-effort lookup of an encoder's embed dim from common attribute names."""
+    inner = getattr(encoder, "model", None)
+    for obj in (encoder, inner):
+        if obj is None:
+            continue
+        for attr in ("embed_dim", "hidden_dim", "num_features", "feature_dim"):
+            v = getattr(obj, attr, None)
+            if isinstance(v, int) and v > 0:
+                return v
+    return None
+
+
+def _expected_pool_names(encoder):
+    """Pool names that ``_pool_features`` will produce for this encoder."""
+    num_cls = getattr(encoder, "num_cls_tokens", 0)
+    if num_cls > 0:
+        return ["patch_avg", "cls"]
+    return ["patch_avg"]
+
+
+def _read_avail_ram_bytes():
+    """Best-effort read of node-level available RAM in bytes."""
+    try:
+        import psutil
+
+        return int(psutil.virtual_memory().available)
+    except Exception:
+        pass
+    try:
+        with open("/proc/meminfo") as f:
+            for line in f:
+                if line.startswith("MemAvailable:"):
+                    return int(line.split()[1]) * 1024  # kB -> B
+    except Exception:
+        pass
+    return None
+
+
+def _ranks_per_node():
+    for var in ("SLURM_NTASKS_PER_NODE", "LOCAL_WORLD_SIZE"):
+        v = os.environ.get(var)
+        if v and v.isdigit() and int(v) > 0:
+            return int(v)
+    return 1
+
+
+def _estimate_layer_groups(
+    encoder,
+    target_layers,
+    train_size,
+    val_size,
+    override=None,
+    safety_factor=0.6,
+    bytes_per_element=2,
+    device=None,
+):
+    """Split ``target_layers`` into groups sized to fit per-rank CPU RAM.
+
+    Each (layer, pool) feature tensor for the *full* train+val set is
+    held in CPU memory simultaneously after ``concat_all_gather`` (which
+    replicates the gathered tensor on every rank, so per-rank RAM equals
+    the full feature-set size). Multiple ranks per node share the same
+    physical RAM, so the per-rank budget is ``avail_node / ranks_per_node``.
+
+    ``safety_factor`` (default 0.6) leaves headroom for transient peaks
+    during all-gather (briefly holds local + gathered + comm buffers).
+
+    All ranks compute the same answer because we ``all_reduce(MIN)`` the
+    available RAM — without this, ranks could disagree on group sizes
+    and call ``extract_features`` with different layer sets, deadlocking.
+    """
+    n_layers = len(target_layers)
+    if n_layers == 0:
+        return [], {"n_per_group": 0, "source": "empty"}
+
+    if override is not None and int(override) > 0:
+        n_per_group = min(int(override), n_layers)
+        groups = [target_layers[i : i + n_per_group] for i in range(0, n_layers, n_per_group)]
+        return groups, {"n_per_group": n_per_group, "source": "override"}
+
+    embed_dim = _infer_embed_dim(encoder)
+    if embed_dim is None:
+        groups = [[layer] for layer in target_layers]
+        return groups, {"n_per_group": 1, "source": "fallback (no embed_dim)"}
+
+    n_pools = len(_expected_pool_names(encoder))
+    bytes_per_layer = int((train_size + val_size) * embed_dim * n_pools * bytes_per_element)
+
+    avail_node = _read_avail_ram_bytes()
+    if avail_node is not None and dist.is_available() and dist.is_initialized():
+        # Take the minimum across ranks so all agree on the budget.
+        red_device = (
+            device
+            if device is not None
+            else (torch.device("cuda") if torch.cuda.is_available() else torch.device("cpu"))
+        )
+        t = torch.tensor([avail_node], dtype=torch.long, device=red_device)
+        dist.all_reduce(t, op=dist.ReduceOp.MIN)
+        avail_node = int(t.item())
+
+    rpn = _ranks_per_node()
+    if avail_node is None or bytes_per_layer <= 0:
+        n_per_group = n_layers
+        avail_per_rank = None
+    else:
+        avail_per_rank = int(safety_factor * avail_node / max(1, rpn))
+        n_per_group = max(1, min(n_layers, avail_per_rank // bytes_per_layer))
+
+    groups = [target_layers[i : i + n_per_group] for i in range(0, n_layers, n_per_group)]
+    return groups, {
+        "n_per_group": n_per_group,
+        "bytes_per_layer": bytes_per_layer,
+        "avail_node_bytes": avail_node,
+        "avail_per_rank_bytes": avail_per_rank,
+        "ranks_per_node": rpn,
+        "embed_dim": embed_dim,
+        "n_pools": n_pools,
+        "source": "auto",
+    }
 
 
 def main(
@@ -119,6 +251,11 @@ def main(
         target_layers = args_knn["target_layers"] = target_layers_raw
     else:
         target_layers = args_knn["target_layers"] = list(target_layers_raw)
+    # Optional manual override for adaptive layer-grouping. ``None`` (default)
+    # means auto-size based on available CPU RAM. Set to a positive int to
+    # force a fixed group size (e.g. 1 for one-layer-per-pass, len(target_layers)
+    # for everything-at-once).
+    layers_per_group_override = args_knn["layers_per_group"] = args_knn.get("layers_per_group", None)
 
     # -- OPTIMIZATION (batch size for feature extraction, AMP)
     args_opt = args_eval.setdefault("optimization", {})
@@ -356,95 +493,153 @@ def main(
         safe_torch_save(state, progress_pretrained_checkpoint)
         logger.info(f"Progress checkpoint saved to {progress_pretrained_checkpoint}")
 
-    # -- Phase 1: extract train (gallery) features for all target layers.
-    # Always runs; features are not checkpointed (would be tens of GB for
-    # all-blocks). Phase 3 below handles per-(layer, pool) resume.
-    logger.info(f"Phase 1/3: extracting train features ({train_size} samples) " f"from layers = {target_layers}...")
-    with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bfloat16):
-        train_features_dict, dur = extract_features(
-            encoder, train_loader, device, total_size=train_size, target_layers=target_layers
+    # -- Plan adaptive layer grouping. Hold all layers' features at once
+    # would OOM the per-rank CPU RAM budget for all-blocks ViT-L (~140 GB).
+    # We split target_layers into groups sized so each group's combined
+    # train+val feature dict fits in available RAM, then iterate Phase
+    # 1/2/3 per group. Cost: one extra pair of dataloader passes per group.
+    expected_pools = _expected_pool_names(encoder)
+    layer_groups, group_info = _estimate_layer_groups(
+        encoder,
+        target_layers,
+        train_size,
+        val_size,
+        override=layers_per_group_override,
+        device=device,
+    )
+    if rank == 0:
+        bpl = group_info.get("bytes_per_layer")
+        avr = group_info.get("avail_per_rank_bytes")
+        logger.info(
+            "Adaptive layer grouping: "
+            f"{len(target_layers)} layers -> {len(layer_groups)} groups "
+            f"(layers/group={group_info.get('n_per_group')}, source={group_info.get('source')})"
         )
-    durations["dataloader"] += dur["dataloader"]
-    durations["encoder"] += dur["encoder"]
-    if dist.is_initialized():
-        dist.barrier()
-
-    # -- Phase 2: extract val (query) features for all target layers.
-    logger.info(f"Phase 2/3: extracting val features ({val_size} samples) " f"from layers = {target_layers}...")
-    with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bfloat16):
-        val_features_dict, dur = extract_features(
-            encoder, val_loader, device, total_size=val_size, target_layers=target_layers
-        )
-    durations["dataloader"] += dur["dataloader"]
-    durations["encoder"] += dur["encoder"]
-    if dist.is_initialized():
-        dist.barrier()
-
-    # -- Phase 3: kNN classification per (layer, pool)
-    # Note: layer order follows config; pool order follows extractor's auto-detected pools.
-    layer_names = [layer for layer in target_layers if layer in train_features_dict]
-    missing_layers = sorted(set(target_layers) - set(layer_names))
-    if missing_layers:
-        logger.warning(f"Layers not produced by extractor: {missing_layers}")
-    logger.info(f"Phase 3/3: classifying layers = {layer_names}")
-
-    for layer_name in layer_names:
-        train_pools = train_features_dict[layer_name]
-        val_pools = val_features_dict[layer_name]
-        pool_names = sorted(train_pools.keys())
-        results.setdefault(layer_name, {})
-
-        for pool_name in pool_names:
-            if pool_name in results[layer_name]:
-                logger.info(f"  Skipping ({layer_name}, {pool_name}) — loaded from checkpoint")
-                continue
-            t_phase = time.time()
-            train_features, train_labels = train_pools[pool_name]
-            test_features, test_labels = val_pools[pool_name]
+        if bpl is not None:
             logger.info(
-                f"  [{layer_name}/{pool_name}]: train {tuple(train_features.shape)}, "
-                f"test {tuple(test_features.shape)}"
+                f"  per-layer feature footprint ~{bpl / 1e9:.2f} GB "
+                f"(train+val={train_size + val_size}, embed_dim={group_info.get('embed_dim')}, "
+                f"n_pools={group_info.get('n_pools')}, bf16)"
+            )
+        if avr is not None:
+            logger.info(
+                f"  per-rank RAM budget ~{avr / 1e9:.2f} GB "
+                f"(node avail={group_info.get('avail_node_bytes', 0) / 1e9:.2f} GB, "
+                f"ranks/node={group_info.get('ranks_per_node')}, safety=60%)"
             )
 
-            pool_results = knn_classify(
-                train_features=train_features,
-                train_labels=train_labels,
-                test_features=test_features,
-                test_labels=test_labels,
-                nb_knn=nb_knn,
-                T=temperature,
-                device=device,
-                chunk_size=batch_size,
+    n_groups = len(layer_groups)
+    for group_idx, group in enumerate(layer_groups):
+        # Skip groups already fully complete in the resume checkpoint.
+        # A (layer, pool) is "done" if it's recorded in ``results``;
+        # a layer is "done" when all expected pool variants are present.
+        all_done = all(layer in results and all(pool in results[layer] for pool in expected_pools) for layer in group)
+        if all_done:
+            logger.info(
+                f"Group {group_idx + 1}/{n_groups} ({group}): all (layer, pool) units already complete, skipping."
             )
-            # Best over all k values
-            pool_results["best"] = {
-                "top1": max(m["top1"] for m in pool_results.values()),
-                "top5": max(m["top5"] for m in pool_results.values()),
-            }
-            results[layer_name][pool_name] = pool_results
-            durations["classify"] += time.time() - t_phase
+            continue
 
-            if rank == 0:
-                for k, metrics in sorted((k, m) for k, m in pool_results.items() if k != "best"):
-                    logger.info(
-                        f"    [{layer_name}/{pool_name}] k={k:3d}: "
-                        f"top1={metrics['top1']:.2f}%, top5={metrics['top5']:.2f}%"
-                    )
-                best = pool_results["best"]
+        # -- Phase 1: extract train (gallery) features for this group.
+        logger.info(
+            f"Group {group_idx + 1}/{n_groups} Phase 1/3: extracting train features "
+            f"({train_size} samples) from layers = {group}..."
+        )
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bfloat16):
+            train_features_dict, dur = extract_features(
+                encoder, train_loader, device, total_size=train_size, target_layers=group
+            )
+        durations["dataloader"] += dur["dataloader"]
+        durations["encoder"] += dur["encoder"]
+        if dist.is_initialized():
+            dist.barrier()
+
+        # -- Phase 2: extract val (query) features for this group.
+        logger.info(
+            f"Group {group_idx + 1}/{n_groups} Phase 2/3: extracting val features "
+            f"({val_size} samples) from layers = {group}..."
+        )
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bfloat16):
+            val_features_dict, dur = extract_features(
+                encoder, val_loader, device, total_size=val_size, target_layers=group
+            )
+        durations["dataloader"] += dur["dataloader"]
+        durations["encoder"] += dur["encoder"]
+        if dist.is_initialized():
+            dist.barrier()
+
+        # -- Phase 3: kNN classification per (layer, pool) for this group.
+        layer_names = [layer for layer in group if layer in train_features_dict]
+        missing_layers = sorted(set(group) - set(layer_names))
+        if missing_layers:
+            logger.warning(f"Layers not produced by extractor: {missing_layers}")
+        logger.info(f"Group {group_idx + 1}/{n_groups} Phase 3/3: classifying layers = {layer_names}")
+
+        for layer_name in layer_names:
+            train_pools = train_features_dict[layer_name]
+            val_pools = val_features_dict[layer_name]
+            pool_names = sorted(train_pools.keys())
+            results.setdefault(layer_name, {})
+
+            for pool_name in pool_names:
+                if pool_name in results[layer_name]:
+                    logger.info(f"  Skipping ({layer_name}, {pool_name}) — loaded from checkpoint")
+                    # Free these tensors anyway since we won't use them.
+                    del train_pools[pool_name]
+                    del val_pools[pool_name]
+                    continue
+                t_phase = time.time()
+                train_features, train_labels = train_pools[pool_name]
+                test_features, test_labels = val_pools[pool_name]
                 logger.info(
-                    f"    [{layer_name}/{pool_name}] best: " f"top1={best['top1']:.2f}%, top5={best['top5']:.2f}%"
+                    f"  [{layer_name}/{pool_name}]: train {tuple(train_features.shape)}, "
+                    f"test {tuple(test_features.shape)}"
                 )
 
-            # Free the consumed (layer, pool) tensors to bound peak RAM
-            # while later layers still wait their turn.
-            del train_pools[pool_name]
-            del val_pools[pool_name]
+                pool_results = knn_classify(
+                    train_features=train_features,
+                    train_labels=train_labels,
+                    test_features=test_features,
+                    test_labels=test_labels,
+                    nb_knn=nb_knn,
+                    T=temperature,
+                    device=device,
+                    chunk_size=batch_size,
+                )
+                # Best over all k values
+                pool_results["best"] = {
+                    "top1": max(m["top1"] for m in pool_results.values()),
+                    "top5": max(m["top5"] for m in pool_results.values()),
+                }
+                results[layer_name][pool_name] = pool_results
+                durations["classify"] += time.time() - t_phase
 
-            save_progress()
-            if dist.is_initialized():
-                dist.barrier()
-            if check_time_and_requeue(timeout, time.time() - t_phase, use_wandb, rank, logger):
-                return
+                if rank == 0:
+                    for k, metrics in sorted((k, m) for k, m in pool_results.items() if k != "best"):
+                        logger.info(
+                            f"    [{layer_name}/{pool_name}] k={k:3d}: "
+                            f"top1={metrics['top1']:.2f}%, top5={metrics['top5']:.2f}%"
+                        )
+                    best = pool_results["best"]
+                    logger.info(
+                        f"    [{layer_name}/{pool_name}] best: " f"top1={best['top1']:.2f}%, top5={best['top5']:.2f}%"
+                    )
+
+                # Free the consumed (layer, pool) tensors to bound peak RAM
+                # while later layers still wait their turn.
+                del train_pools[pool_name]
+                del val_pools[pool_name]
+
+                save_progress()
+                if dist.is_initialized():
+                    dist.barrier()
+                if check_time_and_requeue(timeout, time.time() - t_phase, use_wandb, rank, logger):
+                    return
+
+        # Drop the group's feature dicts before extracting the next group,
+        # so peak RAM is bounded by one group's footprint, not the running sum.
+        del train_features_dict, val_features_dict
+        gc.collect()
 
     durations["total"] = durations["dataloader"] + durations["encoder"] + durations["classify"]
 
