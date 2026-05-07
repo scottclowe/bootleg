@@ -6,6 +6,7 @@
 #
 
 import logging
+import os
 import sys
 
 import torch
@@ -87,6 +88,12 @@ def load_pretrained(
     pretrained, encoder=None, encoder_args=None, checkpoint_key="target_encoder", adapt_patch_embed=None
 ):
     logger.info(f"Loading pretrained model from {pretrained}")
+    ext = os.path.splitext(str(pretrained))[1].lower()
+    if ext in (".yaml", ".yml", ".json", ".txt"):
+        raise ValueError(
+            f"Pretrained checkpoint path '{pretrained}' looks like a {ext} config file, not a checkpoint. "
+            "Pass a .pth/.pth.tar checkpoint file instead."
+        )
     checkpoint = torch.load(pretrained, map_location="cpu")
     pretrained_dict = checkpoint[checkpoint_key]
 
