@@ -8,10 +8,12 @@ several k values.
 Follows the feature-extraction-only eval pattern (like OOD detection):
 no probe classifiers, just encoder -> features -> kNN.
 
-Long-running phases (train extraction, val extraction, classification)
-are checkpointed so a SLURM preemption can resume without re-running the
-encoder over 1.28M images. Pre-empt is triggered via
-``check_time_and_requeue`` after each phase boundary.
+Per-(layer, pool) classification results are checkpointed so a SLURM
+preemption can resume without re-running already-completed kNN units.
+Features themselves are NOT checkpointed — for all-blocks extraction
+the cached feature set runs to tens of GB, so re-extracting on resume
+is the better trade-off. Pre-empt is triggered via
+``check_time_and_requeue`` after each (layer, pool) classify unit.
 """
 
 import os
@@ -252,24 +254,35 @@ def main(
         folder = os.path.join(folder, eval_tag)
     os.makedirs(folder, exist_ok=True)
 
-    # -- Progress checkpoint for resume across SLURM requeues
+    # -- Progress checkpoint for resume across SLURM requeues.
+    # Saves only completed kNN results (per (layer, pool)) plus the wandb
+    # run id. Features are NOT cached: with all-blocks extraction, the
+    # combined train+val feature set runs into tens of GB, so re-extracting
+    # on resume is the right trade-off.
     progress_pretrained_checkpoint = os.path.join(folder, "knn-checkpoint.pth.tar")
     resume_checkpoint = resume_preempt or args_eval.get("resume_checkpoint", False)
     saved_state = None
     if resume_checkpoint and os.path.exists(progress_pretrained_checkpoint):
-        logger.info(f"Loading progress checkpoint from {progress_pretrained_checkpoint}")
-        saved_state = torch.load(progress_pretrained_checkpoint, map_location="cpu")
-        completed = []
-        if saved_state.get("train_features_dict") is not None:
-            completed.append("train")
-        if saved_state.get("val_features_dict") is not None:
-            completed.append("val")
-        # results is nested {layer: {pool: {...}}} so flatten for the log line.
-        completed_units = sorted(
-            f"{layer}/{pool}" for layer, pools in saved_state.get("results", {}).items() for pool in pools.keys()
-        )
-        logger.info(f"  Completed extraction phases: {completed}")
-        logger.info(f"  Completed classify (layer, pool) units: {completed_units}")
+        # Sanity-check size: a results-only checkpoint is at most a few MB.
+        # Anything larger is a stale feature-laden checkpoint from before
+        # we stopped caching features — refuse to load it (would consume
+        # tens of GB of RAM) and start fresh.
+        ckpt_size = os.path.getsize(progress_pretrained_checkpoint)
+        if ckpt_size > 100 * 1024 * 1024:
+            logger.warning(
+                f"Progress checkpoint at {progress_pretrained_checkpoint} is "
+                f"{ckpt_size / 1e9:.1f} GB — likely a stale feature-laden "
+                "checkpoint from a prior code version. Ignoring it and "
+                "starting fresh; delete the file to silence this warning."
+            )
+        else:
+            logger.info(f"Loading progress checkpoint from {progress_pretrained_checkpoint}")
+            saved_state = torch.load(progress_pretrained_checkpoint, map_location="cpu")
+            # results is nested {layer: {pool: {...}}} so flatten for the log line.
+            completed_units = sorted(
+                f"{layer}/{pool}" for layer, pools in saved_state.get("results", {}).items() for pool in pools.keys()
+            )
+            logger.info(f"  Completed classify (layer, pool) units: {completed_units}")
 
     # Synchronize all ranks before wandb.init to prevent timeout issues.
     if dist.is_initialized():
@@ -321,9 +334,8 @@ def main(
     logger.info("Starting kNN evaluation")
     logger.info("=" * 60)
 
-    # Restore phase state from checkpoint (or start fresh)
-    train_features_dict = saved_state.get("train_features_dict") if saved_state else None
-    val_features_dict = saved_state.get("val_features_dict") if saved_state else None
+    # Restore phase state from checkpoint (or start fresh). Only "results"
+    # are cached across requeues — features are re-extracted from scratch.
     results = saved_state.get("results", {}) if saved_state else {}
     durations = (saved_state.get("durations", None) if saved_state else None) or {
         "dataloader": 0.0,
@@ -335,8 +347,6 @@ def main(
         if rank != 0:
             return
         state = {
-            "train_features_dict": train_features_dict,
-            "val_features_dict": val_features_dict,
             "results": results,
             "durations": durations,
             "run_id": wandb_run_id,
@@ -346,41 +356,29 @@ def main(
         safe_torch_save(state, progress_pretrained_checkpoint)
         logger.info(f"Progress checkpoint saved to {progress_pretrained_checkpoint}")
 
-    # -- Phase 1: extract train (gallery) features for all target layers
-    if train_features_dict is None:
-        t_phase = time.time()
-        logger.info(f"Phase 1/3: extracting train features ({train_size} samples) " f"from layers = {target_layers}...")
-        with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bfloat16):
-            train_features_dict, dur = extract_features(
-                encoder, train_loader, device, total_size=train_size, target_layers=target_layers
-            )
-        durations["dataloader"] += dur["dataloader"]
-        durations["encoder"] += dur["encoder"]
-        save_progress()
-        if dist.is_initialized():
-            dist.barrier()
-        if check_time_and_requeue(timeout, time.time() - t_phase, use_wandb, rank, logger):
-            return
-    else:
-        logger.info("Phase 1/3: skipping train extraction (loaded from checkpoint)")
+    # -- Phase 1: extract train (gallery) features for all target layers.
+    # Always runs; features are not checkpointed (would be tens of GB for
+    # all-blocks). Phase 3 below handles per-(layer, pool) resume.
+    logger.info(f"Phase 1/3: extracting train features ({train_size} samples) " f"from layers = {target_layers}...")
+    with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bfloat16):
+        train_features_dict, dur = extract_features(
+            encoder, train_loader, device, total_size=train_size, target_layers=target_layers
+        )
+    durations["dataloader"] += dur["dataloader"]
+    durations["encoder"] += dur["encoder"]
+    if dist.is_initialized():
+        dist.barrier()
 
-    # -- Phase 2: extract val (query) features for all target layers
-    if val_features_dict is None:
-        t_phase = time.time()
-        logger.info(f"Phase 2/3: extracting val features ({val_size} samples) " f"from layers = {target_layers}...")
-        with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bfloat16):
-            val_features_dict, dur = extract_features(
-                encoder, val_loader, device, total_size=val_size, target_layers=target_layers
-            )
-        durations["dataloader"] += dur["dataloader"]
-        durations["encoder"] += dur["encoder"]
-        save_progress()
-        if dist.is_initialized():
-            dist.barrier()
-        if check_time_and_requeue(timeout, time.time() - t_phase, use_wandb, rank, logger):
-            return
-    else:
-        logger.info("Phase 2/3: skipping val extraction (loaded from checkpoint)")
+    # -- Phase 2: extract val (query) features for all target layers.
+    logger.info(f"Phase 2/3: extracting val features ({val_size} samples) " f"from layers = {target_layers}...")
+    with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bfloat16):
+        val_features_dict, dur = extract_features(
+            encoder, val_loader, device, total_size=val_size, target_layers=target_layers
+        )
+    durations["dataloader"] += dur["dataloader"]
+    durations["encoder"] += dur["encoder"]
+    if dist.is_initialized():
+        dist.barrier()
 
     # -- Phase 3: kNN classification per (layer, pool)
     # Note: layer order follows config; pool order follows extractor's auto-detected pools.
@@ -437,8 +435,8 @@ def main(
                     f"    [{layer_name}/{pool_name}] best: " f"top1={best['top1']:.2f}%, top5={best['top5']:.2f}%"
                 )
 
-            # Free the consumed (layer, pool) tensors before checkpoint to bound
-            # peak RAM and shrink the resume payload.
+            # Free the consumed (layer, pool) tensors to bound peak RAM
+            # while later layers still wait their turn.
             del train_pools[pool_name]
             del val_pools[pool_name]
 
