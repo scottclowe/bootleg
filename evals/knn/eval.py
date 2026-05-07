@@ -197,7 +197,7 @@ def _estimate_layer_groups(
     train_size,
     val_size,
     override=None,
-    safety_factor=0.5,
+    safety_factor=0.4,
     per_rank_overhead_bytes=16 * 1024**3,
     bytes_per_element=2,
     device=None,
@@ -220,8 +220,12 @@ def _estimate_layer_groups(
     rank's non-feature consumers — pin_memory buffers (~5 GB at default
     batch+workers), dataloader worker processes (~8 GB across 16
     workers), CUDA allocator scratch, model copy, page cache for tar
-    reads, etc. — and apply ``safety_factor`` (default 0.5) on top for
-    transient torch.cat / all-gather peaks.
+    reads, etc. — and apply ``safety_factor`` (default 0.4) on top for
+    transient torch.cat / all-gather peaks. The cat peak in
+    ``extract_features`` is bounded to one (layer, pool) by the
+    pop-as-we-go pattern in ``src/knn.py``, so 40% of the per-rank
+    feature-only budget reliably accommodates that plus the multi-rank
+    all-gather peak.
 
     All ranks compute the same answer because we ``all_reduce(MIN)`` the
     available RAM — without this, ranks could disagree on group sizes

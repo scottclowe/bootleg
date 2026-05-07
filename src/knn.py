@@ -347,23 +347,39 @@ def extract_features(model, data_loader, device, total_size=None, target_layers=
 
     durations = {"dataloader": time_dataloader, "encoder": time_encoder}
 
-    # Concatenate local-rank tensors
+    # Concatenate local-rank tensors. Pop as we go so per-batch lists are
+    # freed immediately after their cat — a naive dict comprehension keeps
+    # ``all_pooled`` alive while ``features_nested`` is built, doubling
+    # peak CPU memory (e.g. 57 GB → 114 GB for ViT-B all-blocks, OOM in
+    # a 120 GB Slurm allocation).
     labels = torch.cat(all_labels, dim=0)
-    features_nested = {
-        layer: {name: torch.cat(feat_list, dim=0) for name, feat_list in pool_lists.items()}
-        for layer, pool_lists in all_pooled.items()
-    }
+    all_labels.clear()
+    features_nested = {}
+    for layer in list(all_pooled.keys()):
+        pool_lists = all_pooled.pop(layer)
+        pools_done = {}
+        for name in list(pool_lists.keys()):
+            feat_list = pool_lists.pop(name)
+            pools_done[name] = torch.cat(feat_list, dim=0)
+            del feat_list
+        features_nested[layer] = pools_done
 
     world_size = dist.get_world_size() if dist.is_available() and dist.is_initialized() else 1
     if world_size > 1 and total_size is not None:
         labels = trim_distributed_sampler_padding(concat_all_gather(labels.to(device)), total_size, world_size).cpu()
-        for layer in features_nested:
-            features_nested[layer] = {
-                name: trim_distributed_sampler_padding(
+        # Same pop-as-we-go pattern: replace in-place per (layer, pool) so
+        # the pre-gather CPU tensor is freed before the next gather, rather
+        # than keeping the entire pre-gather dict alive while the post-gather
+        # dict is being built.
+        for layer in list(features_nested.keys()):
+            pool_dict = features_nested[layer]
+            for name in list(pool_dict.keys()):
+                feats = pool_dict.pop(name)
+                gathered = trim_distributed_sampler_padding(
                     concat_all_gather(feats.to(device)), total_size, world_size
                 ).cpu()
-                for name, feats in features_nested[layer].items()
-            }
+                del feats
+                pool_dict[name] = gathered
 
     if multi_layer:
         return (
