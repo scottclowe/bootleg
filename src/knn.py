@@ -198,11 +198,19 @@ def _extract_layers_with_hooks(model, imgs, target_layers):
                 continue
             if blocks is None:
                 continue
-            if isinstance(blocks, torch.nn.ModuleList):
+            # Detect layout from the first element. Flat layouts (ModuleList
+            # or Sequential of Blocks — timm/MAE/data2vec) index directly.
+            # DINOv2 wraps blocks in a single-chunk ModuleList[ModuleList[Block]],
+            # so the first element is itself a container.
+            try:
+                first = blocks[0]
+            except (IndexError, TypeError):
+                continue
+            is_nested = isinstance(first, (torch.nn.ModuleList, torch.nn.Sequential))
+            if not is_nested:
                 if 0 <= block_idx < len(blocks):
                     hooks.append(blocks[block_idx].register_forward_hook(make_hook(layer)))
             else:
-                # Nested chunks (DINOv2 style)
                 flat = 0
                 done = False
                 for chunk in blocks:

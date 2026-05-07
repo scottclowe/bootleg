@@ -48,20 +48,23 @@ def get_layer_names_for_model(
 
     # Infer number of blocks
     if num_blocks is None:
+        blocks = None
         if hasattr(encoder, "blocks"):
-            num_blocks = len(encoder.blocks)
+            blocks = encoder.blocks
         elif hasattr(encoder, "model") and hasattr(encoder.model, "blocks"):
-            # For wrapped models (e.g., DINOv2Wrapper)
-            if isinstance(encoder.model.blocks, nn.ModuleList):
-                num_blocks = len(encoder.model.blocks)
-            elif hasattr(encoder.model.blocks, "__len__"):
-                # DINOv2 uses nested blocks structure
-                total = 0
-                for chunk in encoder.model.blocks:
-                    total += len(chunk)
-                num_blocks = total
+            blocks = encoder.model.blocks
+        if blocks is not None:
+            # Detect layout from first element. Flat (ModuleList or Sequential
+            # of Blocks — timm/MAE/data2vec) just uses len(blocks). DINOv2
+            # wraps in ModuleList[ModuleList[Block]] — sum chunk lengths.
+            try:
+                first = blocks[0]
+            except (IndexError, TypeError):
+                first = None
+            if isinstance(first, (nn.ModuleList, nn.Sequential)):
+                num_blocks = sum(len(chunk) for chunk in blocks)
             else:
-                num_blocks = 12  # Default fallback
+                num_blocks = len(blocks)
         else:
             num_blocks = 12  # Default fallback for ViT-B
         logger.info(f"Inferred {num_blocks} blocks in encoder")
@@ -403,21 +406,36 @@ def _extract_with_hooks(
             # Parse block index
             parts = layer.split(".")
             block_idx = int(parts[0].replace("block", ""))
+            blocks = None
             if hasattr(encoder, "blocks"):
-                hooks.append(encoder.blocks[block_idx].register_forward_hook(get_hook(layer)))
+                blocks = encoder.blocks
             elif hasattr(encoder, "model") and hasattr(encoder.model, "blocks"):
                 blocks = encoder.model.blocks
-                if isinstance(blocks, nn.ModuleList):
+            if blocks is None:
+                continue
+            # Detect layout from the first element. Flat layouts (ModuleList
+            # or Sequential of Blocks — timm/MAE/data2vec) index directly.
+            # DINOv2 wraps blocks in ModuleList[ModuleList[Block]].
+            try:
+                first = blocks[0]
+            except (IndexError, TypeError):
+                continue
+            is_nested = isinstance(first, (nn.ModuleList, nn.Sequential))
+            if not is_nested:
+                if 0 <= block_idx < len(blocks):
                     hooks.append(blocks[block_idx].register_forward_hook(get_hook(layer)))
-                else:
-                    # Handle nested blocks (DINOv2 style)
-                    flat_idx = 0
-                    for chunk in blocks:
-                        for block in chunk:
-                            if flat_idx == block_idx:
-                                hooks.append(block.register_forward_hook(get_hook(layer)))
-                                break
-                            flat_idx += 1
+            else:
+                flat_idx = 0
+                done = False
+                for chunk in blocks:
+                    for block in chunk:
+                        if flat_idx == block_idx:
+                            hooks.append(block.register_forward_hook(get_hook(layer)))
+                            done = True
+                            break
+                        flat_idx += 1
+                    if done:
+                        break
 
     try:
         # Forward pass
