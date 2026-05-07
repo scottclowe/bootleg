@@ -39,6 +39,7 @@ try:
 except Exception:
     pass
 
+import ctypes
 import gc
 import logging
 import pprint
@@ -96,12 +97,15 @@ def _slurm_mem_per_node_bytes():
     return None
 
 
-def _cgroup_memory_limit_bytes():
-    """Read this process's cgroup memory limit (v2 then v1).
+def _read_cgroup_value(filename_v2, filename_v1, treat_as_limit=True):
+    """Read a cgroup file value (v2 path then v1 path).
 
-    Inside a Slurm job (or Docker / k8s), the cgroup limit is the real
-    ceiling — the node may have far more total RAM but the kernel will
-    OOM-kill us at this number. ``None`` means no limit set or no cgroup.
+    Walks ``/proc/self/cgroup`` to find this process's cgroup, then opens
+    ``/sys/fs/cgroup<path>/<filename_v2>`` (unified) or
+    ``/sys/fs/cgroup/memory<path>/<filename_v1>`` (v1). Returns the
+    integer in the file, or ``None`` if missing/unreadable. When
+    ``treat_as_limit=True`` the v2 sentinel value ``"max"`` (or any
+    near-maxint) is treated as "no limit" and returns ``None``.
     """
     sentinel_no_limit = 1 << 60
     try:
@@ -115,14 +119,15 @@ def _cgroup_memory_limit_bytes():
         parts = line.strip().split(":", 2)
         if len(parts) == 3 and parts[0] == "0" and parts[1] == "":
             cgpath = parts[2].strip()
-            path = "/sys/fs/cgroup" + cgpath + "/memory.max"
+            path = "/sys/fs/cgroup" + cgpath + "/" + filename_v2
             try:
                 with open(path) as f2:
                     raw = f2.read().strip()
                     if raw.isdigit():
                         n = int(raw)
-                        if 0 < n < sentinel_no_limit:
-                            return n
+                        if treat_as_limit and n >= sentinel_no_limit:
+                            return None
+                        return n
             except Exception:
                 pass
             break  # v2 detected; don't fall through to v1
@@ -132,19 +137,98 @@ def _cgroup_memory_limit_bytes():
         parts = line.strip().split(":", 2)
         if len(parts) == 3 and "memory" in parts[1].split(","):
             cgpath = parts[2].strip()
-            path = "/sys/fs/cgroup/memory" + cgpath + "/memory.limit_in_bytes"
+            path = "/sys/fs/cgroup/memory" + cgpath + "/" + filename_v1
             try:
                 with open(path) as f2:
                     raw = f2.read().strip()
                     if raw.isdigit():
                         n = int(raw)
-                        if 0 < n < sentinel_no_limit:
-                            return n
+                        if treat_as_limit and n >= sentinel_no_limit:
+                            return None
+                        return n
             except Exception:
                 pass
             break
 
     return None
+
+
+def _cgroup_memory_limit_bytes():
+    """Read this process's cgroup memory limit (v2 then v1).
+
+    Inside a Slurm job (or Docker / k8s), the cgroup limit is the real
+    ceiling — the node may have far more total RAM but the kernel will
+    OOM-kill us at this number. ``None`` means no limit set or no cgroup.
+    """
+    return _read_cgroup_value("memory.max", "memory.limit_in_bytes", treat_as_limit=True)
+
+
+def _cgroup_memory_current_bytes():
+    """Read this process's cgroup current memory usage (v2 then v1).
+
+    Reflects ALL memory accounted to the cgroup right now: anonymous
+    pages, dataloader worker RSS, pinned buffers, and reclaimable page
+    cache. ``(limit - current)`` is the actually-available headroom and
+    is far more accurate than ``(limit - constant_overhead)`` because
+    the unaccounted overhead (workers, pin buffer, page cache) is highly
+    runtime-dependent.
+    """
+    return _read_cgroup_value("memory.current", "memory.usage_in_bytes", treat_as_limit=False)
+
+
+def _process_rss_bytes():
+    """Return the current process's resident set size in bytes (own RSS only)."""
+    try:
+        with open("/proc/self/status") as f:
+            for line in f:
+                if line.startswith("VmRSS:"):
+                    return int(line.split()[1]) * 1024  # kB → B
+    except Exception:
+        pass
+    return None
+
+
+def _malloc_trim():
+    """Ask glibc to release free memory back to the OS.
+
+    Python's ``gc.collect()`` only reclaims Python objects — glibc may
+    keep the freed memory in its arenas for reuse, leaving RSS high
+    even though no live tensors remain. ``malloc_trim(0)`` tells glibc
+    to actually release. Best-effort; silently no-ops on platforms
+    without glibc.
+    """
+    try:
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except Exception:
+        pass
+
+
+def _log_memory_state(label, log=None):
+    """Log RSS, cgroup current, and cgroup limit at a checkpoint in the run.
+
+    Cheap to call (a few file reads) so we sprinkle this through the
+    main loop to make memory pressure visible — when the next OOM
+    happens the user can see exactly which phase blew up rather than
+    inferring it from a kernel log line.
+    """
+    if log is None:
+        log = logger
+    rss = _process_rss_bytes()
+    cg_cur = _cgroup_memory_current_bytes()
+    cg_lim = _cgroup_memory_limit_bytes()
+    slurm_lim = _slurm_mem_per_node_bytes()
+    parts = []
+    if rss is not None:
+        parts.append(f"rss={rss / 1e9:.1f}")
+    if cg_cur is not None:
+        parts.append(f"cg.cur={cg_cur / 1e9:.1f}")
+    limit = cg_lim if cg_lim is not None else slurm_lim
+    if limit is not None:
+        if cg_cur is not None:
+            parts.append(f"cg.free={(limit - cg_cur) / 1e9:.1f}")
+        parts.append(f"limit={limit / 1e9:.1f}")
+    if parts:
+        log.info(f"[mem:{label}] " + " ".join(parts) + " GB")
 
 
 def _read_memory_budget_bytes():
@@ -184,10 +268,31 @@ def _read_memory_budget_bytes():
 
 
 def _ranks_per_node():
+    """Number of distributed ranks sharing this node's RAM (best-effort).
+
+    Tries (in order):
+      1. ``SLURM_NTASKS_PER_NODE`` / ``LOCAL_WORLD_SIZE`` — direct.
+      2. ``SLURM_TASKS_PER_NODE`` — Slurm-provided list, may have form
+         ``"8"`` or ``"8(x2),4"``; first count is the local rank's node.
+      3. ``SLURM_NTASKS // SLURM_NNODES`` — uniform fallback.
+      4. distributed world_size — single-node assumption.
+      5. 1.
+    """
     for var in ("SLURM_NTASKS_PER_NODE", "LOCAL_WORLD_SIZE"):
         v = os.environ.get(var)
         if v and v.isdigit() and int(v) > 0:
             return int(v)
+    v = os.environ.get("SLURM_TASKS_PER_NODE")
+    if v:
+        first = v.split(",")[0].split("(")[0].strip()
+        if first.isdigit() and int(first) > 0:
+            return int(first)
+    n_tasks = os.environ.get("SLURM_NTASKS")
+    n_nodes = os.environ.get("SLURM_NNODES")
+    if n_tasks and n_nodes and n_tasks.isdigit() and n_nodes.isdigit() and int(n_nodes) > 0:
+        return max(1, int(n_tasks) // int(n_nodes))
+    if dist.is_available() and dist.is_initialized():
+        return max(1, dist.get_world_size())
     return 1
 
 
@@ -197,8 +302,8 @@ def _estimate_layer_groups(
     train_size,
     val_size,
     override=None,
-    safety_factor=0.4,
-    per_rank_overhead_bytes=16 * 1024**3,
+    safety_factor=0.5,
+    fallback_overhead_bytes=48 * 1024**3,
     bytes_per_element=2,
     device=None,
 ):
@@ -208,27 +313,37 @@ def _estimate_layer_groups(
     held in CPU memory simultaneously after ``concat_all_gather`` (which
     replicates the gathered tensor on every rank, so per-rank RAM equals
     the full feature-set size). Multiple ranks per node share the same
-    physical RAM, so the per-rank budget is ``avail_node / ranks_per_node``.
+    physical RAM, so the per-rank budget is ``free_node / ranks_per_node``.
 
-    Inside Slurm, ``avail_node`` is read from ``SLURM_MEM_PER_NODE`` (the
-    actual job allocation) — *not* ``psutil.virtual_memory().available``,
-    which reports the full node and overestimates by ~4-10x on shared
-    nodes. Cgroup limit is the next-best fallback for non-Slurm cgroup
-    environments.
+    The free budget comes from a runtime measurement: ``free_node =
+    cgroup_limit - cgroup_current``. We read ``memory.current`` to see
+    how much RAM the cgroup is *already* using (anonymous + pinned +
+    page cache + dataloader workers + model + ...) and only count the
+    actually-available headroom toward the feature budget. This is far
+    more reliable than ``(limit - constant_overhead)`` because the
+    overhead is highly runtime-dependent: e.g. the page cache for tar
+    reads can occupy tens of GB on a node with no swap pressure, and
+    DataLoader workers with ``num_workers=16`` can hold ~30 GB across
+    their copy-on-write parent state.
 
-    We subtract ``per_rank_overhead_bytes`` (default 16 GB) for each
-    rank's non-feature consumers — pin_memory buffers (~5 GB at default
-    batch+workers), dataloader worker processes (~8 GB across 16
-    workers), CUDA allocator scratch, model copy, page cache for tar
-    reads, etc. — and apply ``safety_factor`` (default 0.4) on top for
-    transient torch.cat / all-gather peaks. The cat peak in
-    ``extract_features`` is bounded to one (layer, pool) by the
-    pop-as-we-go pattern in ``src/knn.py``, so 40% of the per-rank
-    feature-only budget reliably accommodates that plus the multi-rank
-    all-gather peak.
+    When ``cgroup.current`` is unreadable (no cgroup, or the path
+    layout is unusual), we fall back to ``(limit - fallback_overhead)``
+    using a large 32 GB conservative subtraction.
+
+    On top of the free budget, ``safety_factor`` (default 0.5) accounts
+    for transient peaks: the ``torch.cat`` peak inside
+    ``extract_features`` (bounded to one layer/pool by the pop-as-we-go
+    pattern in ``src/knn.py``) and the multi-rank all-gather peak. The
+    pre-existing limit was 0.4 with a 16 GB constant overhead, which
+    still OOM'd for ViT-B all-blocks at IN-1k inside a 120 GB
+    allocation — the runtime measurement should fit much tighter.
+
+    Re-call this function between groups with ``previous_n_per_group``
+    to shrink subsequent groups if the first group's actual peak was
+    larger than predicted.
 
     All ranks compute the same answer because we ``all_reduce(MIN)`` the
-    available RAM — without this, ranks could disagree on group sizes
+    free budget — without this, ranks could disagree on group sizes
     and call ``extract_features`` with different layer sets, deadlocking.
     """
     n_layers = len(target_layers)
@@ -248,46 +363,72 @@ def _estimate_layer_groups(
     n_pools = len(_expected_pool_names(encoder))
     bytes_per_layer = int((train_size + val_size) * embed_dim * n_pools * bytes_per_element)
 
-    avail_node, budget_source = _read_memory_budget_bytes()
-    if avail_node is not None and dist.is_available() and dist.is_initialized():
+    limit_bytes, limit_source = _read_memory_budget_bytes()
+    cg_current = _cgroup_memory_current_bytes()
+
+    # ``psutil`` and ``meminfo`` already report *available* RAM (post-usage),
+    # so don't double-subtract ``cgroup.current`` from them. Only the hard
+    # ceilings (Slurm allocation, cgroup memory.max) need the subtraction.
+    has_hard_ceiling = limit_source in ("slurm", "cgroup")
+
+    if limit_bytes is not None:
+        if has_hard_ceiling:
+            # Use ``max(cg.current, fallback_overhead)`` for the subtraction:
+            # before dataloader workers spawn, ``cg.current`` is just the
+            # parent process (~2-3 GB) and would over-promise. The static
+            # fallback (~32 GB) covers expected worker + pin_buffer + page
+            # cache headroom. Once workers are up (subsequent re-estimates),
+            # ``cg.current`` is the larger and accurately reflects reality.
+            already_used = cg_current if cg_current is not None else 0
+            sub = max(already_used, fallback_overhead_bytes)
+            free_node = max(0, limit_bytes - sub)
+            free_source = f"{limit_source}-{'cur' if sub == already_used else 'static'}"
+        else:
+            free_node = limit_bytes  # already net-free (psutil/meminfo)
+            free_source = limit_source
+    else:
+        free_node = None
+        free_source = None
+
+    if free_node is not None and dist.is_available() and dist.is_initialized():
         # Take the minimum across ranks so all agree on the budget.
         red_device = (
             device
             if device is not None
             else (torch.device("cuda") if torch.cuda.is_available() else torch.device("cpu"))
         )
-        t = torch.tensor([avail_node], dtype=torch.long, device=red_device)
+        t = torch.tensor([free_node], dtype=torch.long, device=red_device)
         dist.all_reduce(t, op=dist.ReduceOp.MIN)
-        avail_node = int(t.item())
+        free_node = int(t.item())
 
     rpn = _ranks_per_node()
-    if avail_node is None or bytes_per_layer <= 0:
+    if free_node is None or bytes_per_layer <= 0:
         n_per_group = n_layers
-        avail_per_rank = None
-        usable_per_rank = None
+        free_per_rank = None
+        budget_per_rank = None
     else:
-        # Per-rank gross budget = avail_node / ranks_per_node, then subtract
-        # this rank's fixed overhead (dataloader workers, model copy, CUDA
-        # allocator scratch ~ 8 GB), then apply safety factor for transient
-        # peaks during torch.cat / all-gather.
-        avail_per_rank = avail_node // max(1, rpn)
-        usable_per_rank = max(0, avail_per_rank - per_rank_overhead_bytes)
-        budget_per_rank = int(safety_factor * usable_per_rank)
+        # Per-rank free budget = free_node / ranks_per_node, then apply
+        # safety factor for transient peaks during torch.cat / all-gather.
+        free_per_rank = free_node // max(1, rpn)
+        budget_per_rank = int(safety_factor * free_per_rank)
         n_per_group = max(1, min(n_layers, budget_per_rank // bytes_per_layer))
 
     groups = [target_layers[i : i + n_per_group] for i in range(0, n_layers, n_per_group)]
     return groups, {
         "n_per_group": n_per_group,
         "bytes_per_layer": bytes_per_layer,
-        "avail_node_bytes": avail_node,
-        "avail_per_rank_bytes": avail_per_rank,
-        "usable_per_rank_bytes": usable_per_rank,
-        "per_rank_overhead_bytes": per_rank_overhead_bytes,
+        "limit_bytes": limit_bytes,
+        "cgroup_current_bytes": cg_current,
+        "free_node_bytes": free_node,
+        "free_per_rank_bytes": free_per_rank,
+        "budget_per_rank_bytes": budget_per_rank,
+        "fallback_overhead_bytes": fallback_overhead_bytes,
         "safety_factor": safety_factor,
         "ranks_per_node": rpn,
         "embed_dim": embed_dim,
         "n_pools": n_pools,
-        "budget_source": budget_source,
+        "limit_source": limit_source,
+        "budget_source": free_source,
         "source": "auto",
     }
 
@@ -601,58 +742,84 @@ def main(
     # We split target_layers into groups sized so each group's combined
     # train+val feature dict fits in available RAM, then iterate Phase
     # 1/2/3 per group. Cost: one extra pair of dataloader passes per group.
+    #
+    # The plan is *re-estimated before every group* using the current
+    # cgroup memory.current reading: this is the only signal that
+    # accounts for the dataloader workers' RSS, pinned-memory buffers,
+    # and tar page cache that have accumulated since the previous plan.
+    # When the first group's actual overhead is larger than predicted,
+    # the next group naturally shrinks and avoids OOM.
     expected_pools = _expected_pool_names(encoder)
-    layer_groups, group_info = _estimate_layer_groups(
-        encoder,
-        target_layers,
-        train_size,
-        val_size,
-        override=layers_per_group_override,
-        device=device,
-    )
-    if rank == 0:
+
+    def _log_group_plan(group_info, layer_groups, label):
+        if rank != 0:
+            return
         bpl = group_info.get("bytes_per_layer")
-        usable = group_info.get("usable_per_rank_bytes")
-        avr = group_info.get("avail_per_rank_bytes")
+        free_pr = group_info.get("free_per_rank_bytes")
+        budget_pr = group_info.get("budget_per_rank_bytes")
         logger.info(
-            "Adaptive layer grouping: "
-            f"{len(target_layers)} layers -> {len(layer_groups)} groups "
-            f"(layers/group={group_info.get('n_per_group')}, source={group_info.get('source')})"
+            f"Adaptive layer grouping ({label}): "
+            f"{len(layer_groups)} group(s), "
+            f"layers/group={group_info.get('n_per_group')}, "
+            f"source={group_info.get('source')}"
         )
         if bpl is not None:
             logger.info(
-                f"  per-layer feature footprint ~{bpl / 1e9:.2f} GB "
-                f"(train+val={train_size + val_size}, embed_dim={group_info.get('embed_dim')}, "
-                f"n_pools={group_info.get('n_pools')}, bf16)"
+                f"  per-layer footprint ~{bpl / 1e9:.2f} GB "
+                f"(N={train_size + val_size}, D={group_info.get('embed_dim')}, "
+                f"pools={group_info.get('n_pools')}, bf16)"
             )
-        if usable is not None:
-            sf = group_info.get("safety_factor", 0.5)
-            ovh = group_info.get("per_rank_overhead_bytes", 0) / 1e9
+        sf = group_info.get("safety_factor")
+        cg_cur = group_info.get("cgroup_current_bytes")
+        if budget_pr is not None and free_pr is not None:
+            limit_b = group_info.get("limit_bytes") or 0
+            cg_cur_str = f"cg.current={cg_cur / 1e9:.1f} GB, " if cg_cur is not None else ""
             logger.info(
-                f"  per-rank feature budget ~{int(sf * usable) / 1e9:.2f} GB "
-                f"(allocation={group_info.get('avail_node_bytes', 0) / 1e9:.2f} GB "
-                f"[source={group_info.get('budget_source')}], "
+                f"  per-rank feature budget ~{budget_pr / 1e9:.2f} GB "
+                f"(limit={limit_b / 1e9:.1f} GB [{group_info.get('limit_source')}], "
+                f"{cg_cur_str}"
+                f"free/rank={free_pr / 1e9:.1f} GB, "
                 f"ranks/node={group_info.get('ranks_per_node')}, "
-                f"per-rank avail={avr / 1e9:.2f} GB, "
-                f"-{ovh:.0f} GB overhead, "
-                f"safety={int(sf * 100)}%)"
+                f"safety={int((sf or 0) * 100)}%, "
+                f"budget_source={group_info.get('budget_source')})"
             )
 
-    n_groups = len(layer_groups)
-    for group_idx, group in enumerate(layer_groups):
+    _log_memory_state("eval-start")
+
+    remaining_layers = list(target_layers)
+    completed_groups_layers = []  # for logging only
+    group_idx = 0
+
+    while remaining_layers:
+        # Re-estimate before each group: the first call sees pre-extraction
+        # memory pressure, subsequent calls see the post-cleanup steady state
+        # (dataloader workers + page cache + lingering allocator cache).
+        layer_groups, group_info = _estimate_layer_groups(
+            encoder,
+            remaining_layers,
+            train_size,
+            val_size,
+            override=layers_per_group_override,
+            device=device,
+        )
+        _log_group_plan(group_info, layer_groups, label=f"group {group_idx + 1}+")
+        group = layer_groups[0]
+
         # Skip groups already fully complete in the resume checkpoint.
         # A (layer, pool) is "done" if it's recorded in ``results``;
         # a layer is "done" when all expected pool variants are present.
         all_done = all(layer in results and all(pool in results[layer] for pool in expected_pools) for layer in group)
         if all_done:
-            logger.info(
-                f"Group {group_idx + 1}/{n_groups} ({group}): all (layer, pool) units already complete, skipping."
-            )
+            logger.info(f"Group {group_idx + 1} ({group}): all (layer, pool) units already complete, skipping.")
+            remaining_layers = remaining_layers[len(group) :]
+            completed_groups_layers.append(group)
+            group_idx += 1
             continue
 
         # -- Phase 1: extract train (gallery) features for this group.
+        _log_memory_state(f"g{group_idx + 1}.pre-extract-train")
         logger.info(
-            f"Group {group_idx + 1}/{n_groups} Phase 1/3: extracting train features "
+            f"Group {group_idx + 1} Phase 1/3: extracting train features "
             f"({train_size} samples) from layers = {group}..."
         )
         with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bfloat16):
@@ -663,10 +830,11 @@ def main(
         durations["encoder"] += dur["encoder"]
         if dist.is_initialized():
             dist.barrier()
+        _log_memory_state(f"g{group_idx + 1}.post-extract-train")
 
         # -- Phase 2: extract val (query) features for this group.
         logger.info(
-            f"Group {group_idx + 1}/{n_groups} Phase 2/3: extracting val features "
+            f"Group {group_idx + 1} Phase 2/3: extracting val features "
             f"({val_size} samples) from layers = {group}..."
         )
         with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bfloat16):
@@ -677,13 +845,14 @@ def main(
         durations["encoder"] += dur["encoder"]
         if dist.is_initialized():
             dist.barrier()
+        _log_memory_state(f"g{group_idx + 1}.post-extract-val")
 
         # -- Phase 3: kNN classification per (layer, pool) for this group.
         layer_names = [layer for layer in group if layer in train_features_dict]
         missing_layers = sorted(set(group) - set(layer_names))
         if missing_layers:
             logger.warning(f"Layers not produced by extractor: {missing_layers}")
-        logger.info(f"Group {group_idx + 1}/{n_groups} Phase 3/3: classifying layers = {layer_names}")
+        logger.info(f"Group {group_idx + 1} Phase 3/3: classifying layers = {layer_names}")
 
         for layer_name in layer_names:
             train_pools = train_features_dict[layer_name]
@@ -750,6 +919,15 @@ def main(
         # so peak RAM is bounded by one group's footprint, not the running sum.
         del train_features_dict, val_features_dict
         gc.collect()
+        # glibc keeps freed memory in arenas by default — explicitly trim
+        # so the kernel sees the released pages and the next group's
+        # cgroup.current re-estimate is accurate.
+        _malloc_trim()
+        _log_memory_state(f"g{group_idx + 1}.post-cleanup")
+
+        remaining_layers = remaining_layers[len(group) :]
+        completed_groups_layers.append(group)
+        group_idx += 1
 
     durations["total"] = durations["dataloader"] + durations["encoder"] + durations["classify"]
 
