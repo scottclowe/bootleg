@@ -88,22 +88,99 @@ def _expected_pool_names(encoder):
     return ["patch_avg"]
 
 
-def _read_avail_ram_bytes():
-    """Best-effort read of node-level available RAM in bytes."""
+def _slurm_mem_per_node_bytes():
+    """Read SLURM_MEM_PER_NODE (in MB) and convert to bytes; ``None`` if unset."""
+    v = os.environ.get("SLURM_MEM_PER_NODE")
+    if v and v.isdigit() and int(v) > 0:
+        return int(v) * 1024 * 1024
+    return None
+
+
+def _cgroup_memory_limit_bytes():
+    """Read this process's cgroup memory limit (v2 then v1).
+
+    Inside a Slurm job (or Docker / k8s), the cgroup limit is the real
+    ceiling — the node may have far more total RAM but the kernel will
+    OOM-kill us at this number. ``None`` means no limit set or no cgroup.
+    """
+    sentinel_no_limit = 1 << 60
+    try:
+        with open("/proc/self/cgroup") as f:
+            cgroup_lines = f.readlines()
+    except Exception:
+        return None
+
+    # cgroup v2 unified hierarchy: lines look like "0::/path"
+    for line in cgroup_lines:
+        parts = line.strip().split(":", 2)
+        if len(parts) == 3 and parts[0] == "0" and parts[1] == "":
+            cgpath = parts[2].strip()
+            path = "/sys/fs/cgroup" + cgpath + "/memory.max"
+            try:
+                with open(path) as f2:
+                    raw = f2.read().strip()
+                    if raw.isdigit():
+                        n = int(raw)
+                        if 0 < n < sentinel_no_limit:
+                            return n
+            except Exception:
+                pass
+            break  # v2 detected; don't fall through to v1
+
+    # cgroup v1: lines like "N:memory:/path"
+    for line in cgroup_lines:
+        parts = line.strip().split(":", 2)
+        if len(parts) == 3 and "memory" in parts[1].split(","):
+            cgpath = parts[2].strip()
+            path = "/sys/fs/cgroup/memory" + cgpath + "/memory.limit_in_bytes"
+            try:
+                with open(path) as f2:
+                    raw = f2.read().strip()
+                    if raw.isdigit():
+                        n = int(raw)
+                        if 0 < n < sentinel_no_limit:
+                            return n
+            except Exception:
+                pass
+            break
+
+    return None
+
+
+def _read_memory_budget_bytes():
+    """Best-effort estimate of CPU RAM budget for this process, in bytes.
+
+    Tries (in order):
+      1. ``SLURM_MEM_PER_NODE`` — most reliable inside a Slurm allocation.
+      2. cgroup memory limit — works in any cgroup-isolated environment.
+      3. ``psutil.virtual_memory().available`` / ``/proc/meminfo`` —
+         node-level free RAM, an *over*estimate inside Slurm but the
+         only signal available outside one.
+
+    Returns ``(bytes, source_str)`` or ``(None, None)``.
+    """
+    v = _slurm_mem_per_node_bytes()
+    if v is not None:
+        return v, "slurm"
+
+    v = _cgroup_memory_limit_bytes()
+    if v is not None:
+        return v, "cgroup"
+
     try:
         import psutil
 
-        return int(psutil.virtual_memory().available)
+        return int(psutil.virtual_memory().available), "psutil"
     except Exception:
         pass
     try:
         with open("/proc/meminfo") as f:
             for line in f:
                 if line.startswith("MemAvailable:"):
-                    return int(line.split()[1]) * 1024  # kB -> B
+                    return int(line.split()[1]) * 1024, "meminfo"  # kB -> B
     except Exception:
         pass
-    return None
+    return None, None
 
 
 def _ranks_per_node():
@@ -120,7 +197,8 @@ def _estimate_layer_groups(
     train_size,
     val_size,
     override=None,
-    safety_factor=0.6,
+    safety_factor=0.5,
+    per_rank_overhead_bytes=16 * 1024**3,
     bytes_per_element=2,
     device=None,
 ):
@@ -132,8 +210,18 @@ def _estimate_layer_groups(
     the full feature-set size). Multiple ranks per node share the same
     physical RAM, so the per-rank budget is ``avail_node / ranks_per_node``.
 
-    ``safety_factor`` (default 0.6) leaves headroom for transient peaks
-    during all-gather (briefly holds local + gathered + comm buffers).
+    Inside Slurm, ``avail_node`` is read from ``SLURM_MEM_PER_NODE`` (the
+    actual job allocation) — *not* ``psutil.virtual_memory().available``,
+    which reports the full node and overestimates by ~4-10x on shared
+    nodes. Cgroup limit is the next-best fallback for non-Slurm cgroup
+    environments.
+
+    We subtract ``per_rank_overhead_bytes`` (default 16 GB) for each
+    rank's non-feature consumers — pin_memory buffers (~5 GB at default
+    batch+workers), dataloader worker processes (~8 GB across 16
+    workers), CUDA allocator scratch, model copy, page cache for tar
+    reads, etc. — and apply ``safety_factor`` (default 0.5) on top for
+    transient torch.cat / all-gather peaks.
 
     All ranks compute the same answer because we ``all_reduce(MIN)`` the
     available RAM — without this, ranks could disagree on group sizes
@@ -156,7 +244,7 @@ def _estimate_layer_groups(
     n_pools = len(_expected_pool_names(encoder))
     bytes_per_layer = int((train_size + val_size) * embed_dim * n_pools * bytes_per_element)
 
-    avail_node = _read_avail_ram_bytes()
+    avail_node, budget_source = _read_memory_budget_bytes()
     if avail_node is not None and dist.is_available() and dist.is_initialized():
         # Take the minimum across ranks so all agree on the budget.
         red_device = (
@@ -172,9 +260,16 @@ def _estimate_layer_groups(
     if avail_node is None or bytes_per_layer <= 0:
         n_per_group = n_layers
         avail_per_rank = None
+        usable_per_rank = None
     else:
-        avail_per_rank = int(safety_factor * avail_node / max(1, rpn))
-        n_per_group = max(1, min(n_layers, avail_per_rank // bytes_per_layer))
+        # Per-rank gross budget = avail_node / ranks_per_node, then subtract
+        # this rank's fixed overhead (dataloader workers, model copy, CUDA
+        # allocator scratch ~ 8 GB), then apply safety factor for transient
+        # peaks during torch.cat / all-gather.
+        avail_per_rank = avail_node // max(1, rpn)
+        usable_per_rank = max(0, avail_per_rank - per_rank_overhead_bytes)
+        budget_per_rank = int(safety_factor * usable_per_rank)
+        n_per_group = max(1, min(n_layers, budget_per_rank // bytes_per_layer))
 
     groups = [target_layers[i : i + n_per_group] for i in range(0, n_layers, n_per_group)]
     return groups, {
@@ -182,9 +277,13 @@ def _estimate_layer_groups(
         "bytes_per_layer": bytes_per_layer,
         "avail_node_bytes": avail_node,
         "avail_per_rank_bytes": avail_per_rank,
+        "usable_per_rank_bytes": usable_per_rank,
+        "per_rank_overhead_bytes": per_rank_overhead_bytes,
+        "safety_factor": safety_factor,
         "ranks_per_node": rpn,
         "embed_dim": embed_dim,
         "n_pools": n_pools,
+        "budget_source": budget_source,
         "source": "auto",
     }
 
@@ -509,6 +608,7 @@ def main(
     )
     if rank == 0:
         bpl = group_info.get("bytes_per_layer")
+        usable = group_info.get("usable_per_rank_bytes")
         avr = group_info.get("avail_per_rank_bytes")
         logger.info(
             "Adaptive layer grouping: "
@@ -521,11 +621,17 @@ def main(
                 f"(train+val={train_size + val_size}, embed_dim={group_info.get('embed_dim')}, "
                 f"n_pools={group_info.get('n_pools')}, bf16)"
             )
-        if avr is not None:
+        if usable is not None:
+            sf = group_info.get("safety_factor", 0.5)
+            ovh = group_info.get("per_rank_overhead_bytes", 0) / 1e9
             logger.info(
-                f"  per-rank RAM budget ~{avr / 1e9:.2f} GB "
-                f"(node avail={group_info.get('avail_node_bytes', 0) / 1e9:.2f} GB, "
-                f"ranks/node={group_info.get('ranks_per_node')}, safety=60%)"
+                f"  per-rank feature budget ~{int(sf * usable) / 1e9:.2f} GB "
+                f"(allocation={group_info.get('avail_node_bytes', 0) / 1e9:.2f} GB "
+                f"[source={group_info.get('budget_source')}], "
+                f"ranks/node={group_info.get('ranks_per_node')}, "
+                f"per-rank avail={avr / 1e9:.2f} GB, "
+                f"-{ovh:.0f} GB overhead, "
+                f"safety={int(sf * 100)}%)"
             )
 
     n_groups = len(layer_groups)
