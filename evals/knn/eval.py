@@ -596,6 +596,11 @@ def main(
 
     # Full IN-1k train set as gallery (training=True for train split, drop_last=False)
     # Shuffle in DistributedSampler doesn't matter since we gather all features.
+    # ``copy_data=False``: the eval reads each image exactly once per group,
+    # so the background copy of the ~140 GB tar to ``$SLURM_TMPDIR`` is
+    # wasted work *and* counts against the cgroup (tmpfs allocation, or
+    # page cache for the staged file), which has caused 275 GB allocations
+    # to OOM during all-blocks ViT-L extraction.
     train_dataset, train_loader, _ = make_image_dataloader(
         dataset_name="ImageNet1k",
         transform=transform,
@@ -608,6 +613,7 @@ def main(
         training=True,
         drop_last=False,
         persistent_workers=False,
+        copy_data=False,
     )
     train_size = len(train_dataset)
     logger.info(f"kNN gallery: {train_size} train samples")
@@ -625,6 +631,7 @@ def main(
         training=False,
         drop_last=False,
         persistent_workers=False,
+        copy_data=False,
     )
     val_size = len(val_dataset)
     logger.info(f"kNN query: {val_size} val samples")
