@@ -1,0 +1,41 @@
+eval_name: image_classification_ijepa
+resume_checkpoint: true
+logging:
+  tag: ijepa_linprobe_in1k
+  use_wandb: true
+data:
+  root_path: ~/datasets/
+  image_folder: imagenet/
+  num_classes: 1000
+  resolution: 224
+  dataset_name: ImageNet-1k
+  num_workers: 8
+  crop_scale: [0.08, 1.0]        # I-JEPA linear eval: RandomResizedCrop default scale
+  interpolation: bilinear
+encoder:
+  remove_final_norm: false        # set true for MAE-style encoders whose final norm is decoder-side
+optimization:
+  num_epochs: 50                  # I-JEPA Appendix A.2
+  batch_size: 16384               # I-JEPA / MAE large-batch LARS linear eval
+  use_bfloat16: bfloat16
+  lr_step_size: 15                # divide LR by 10 every 15 epochs
+  lr_gamma: 0.1
+  warmup_epochs: 0
+  momentum: 0.9
+  trust_coefficient: 0.001
+probe:
+  # I-JEPA sweeps this grid and reports best-of. Every combination below is
+  # trained in parallel as an independent linear head over one shared frozen
+  # encoder forward pass.
+  representations: [last, cat4]   # last-layer avg-pool + concat-of-last-4 avg-pool
+  head_norms: [none, bn]          # bare linear, or (non-affine) BatchNorm + linear
+  base_lrs: [0.01, 0.05, 0.001]   # LR grid
+  weight_decays: [0.0005, 0.0]    # WD grid
+pretrain:
+  model_name: vit_base
+  checkpoint_key: target_encoder
+  use_sdpa: true
+  patch_size: 16
+  folder: checkpoints/in1k_vitb16_ep300/
+  checkpoint: jepa-latest.pth.tar  # name of pretrained model file inside folder
+  write_tag: jepa
