@@ -1140,12 +1140,21 @@ def run_one_epoch(
     # Overall IoU calculation for the epoch
     pixaccs = []
     iou_scores = []
+    iou_excl0_scores = []
     one_t = torch.tensor(1, dtype=torch.long, device=total_labelled.device)
     for i in range(len(classifiers)):
         pixacc = 100.0 * total_correct[i].float() / torch.max(one_t, total_labelled).float()
         pixaccs.append(pixacc)
-        iou_score = (total_intersection[i].float() / torch.max(one_t, total_union[i]).float()).mean() * 100.0
-        iou_scores.append(iou_score)
+        per_class_iou = total_intersection[i].float() / torch.max(one_t, total_union[i]).float()
+        iou_scores.append(per_class_iou.mean() * 100.0)
+        # mIoU over classes 1..num_class-1, still divided by num_class. This is the
+        # quantity that was reported before the histc(min=1) fix, which excluded
+        # class 0 because the ignored-pixel mask was applied multiplicatively and
+        # so mapped class-0 predictions onto the masked-out value. Logged next to
+        # the corrected mIoU so that runs evaluated now stay directly comparable
+        # with numbers obtained from earlier runs, whose checkpoints are gone and
+        # which therefore cannot be re-scored.
+        iou_excl0_scores.append(per_class_iou[1:].sum() / num_class * 100.0)
 
     best_iou_score = max(iou_scores)
 
@@ -1174,12 +1183,17 @@ def run_one_epoch(
         name_pixacc_by_type = {}
         iou_by_type = {}
         name_iou_by_type = {}
-        for ckwargs, t1m, lm, pixacc, iou in zip(classifiers_kwargs, top1_meters, loss_meters, pixaccs, iou_scores):
+        iou_excl0_by_type = {}
+        name_iou_excl0_by_type = {}
+        for ckwargs, t1m, lm, pixacc, iou, iou_excl0 in zip(
+            classifiers_kwargs, top1_meters, loss_meters, pixaccs, iou_scores, iou_excl0_scores
+        ):
             maybe_code = "" if len(classifiers_kwargs) == 1 else f"/{ckwargs['classifier_code']}"
             log_dict[f"{wandb_prefix}/epochwise/{partition}{maybe_code}/top1"] = t1m.avg
             log_dict[f"{wandb_prefix}/epochwise/{partition}{maybe_code}/loss"] = lm.avg
             log_dict[f"{wandb_prefix}/epochwise/{partition}{maybe_code}/pixacc"] = pixacc
             log_dict[f"{wandb_prefix}/epochwise/{partition}{maybe_code}/iou"] = iou
+            log_dict[f"{wandb_prefix}/epochwise/{partition}{maybe_code}/iou_excl0"] = iou_excl0
             clf_type = ckwargs["classifier_type"]
             if clf_type not in top1_by_type:
                 top1_by_type[clf_type] = t1m.avg
@@ -1190,6 +1204,8 @@ def run_one_epoch(
                 name_pixacc_by_type[clf_type] = ckwargs["classifier_code"]
                 iou_by_type[clf_type] = iou
                 name_iou_by_type[clf_type] = ckwargs["classifier_code"]
+                iou_excl0_by_type[clf_type] = iou_excl0
+                name_iou_excl0_by_type[clf_type] = ckwargs["classifier_code"]
             else:
                 if t1m.avg > top1_by_type[clf_type]:
                     top1_by_type[clf_type] = t1m.avg
@@ -1203,6 +1219,9 @@ def run_one_epoch(
                 if iou > iou_by_type[clf_type]:
                     iou_by_type[clf_type] = iou
                     name_iou_by_type[clf_type] = ckwargs["classifier_code"]
+                if iou_excl0 > iou_excl0_by_type[clf_type]:
+                    iou_excl0_by_type[clf_type] = iou_excl0
+                    name_iou_excl0_by_type[clf_type] = ckwargs["classifier_code"]
         for clf_type, top1 in top1_by_type.items():
             log_dict[f"{wandb_prefix}/epochwise/{partition}/best_{clf_type}/top1"] = top1
             log_dict[f"{wandb_prefix}/epochwise/{partition}/best_{clf_type}/top1_name"] = name_top1_by_type[clf_type]
@@ -1217,6 +1236,11 @@ def run_one_epoch(
         for clf_type, iou in iou_by_type.items():
             log_dict[f"{wandb_prefix}/epochwise/{partition}/best_{clf_type}/iou"] = iou
             log_dict[f"{wandb_prefix}/epochwise/{partition}/best_{clf_type}/iou_name"] = name_iou_by_type[clf_type]
+        for clf_type, iou_excl0 in iou_excl0_by_type.items():
+            log_dict[f"{wandb_prefix}/epochwise/{partition}/best_{clf_type}/iou_excl0"] = iou_excl0
+            log_dict[f"{wandb_prefix}/epochwise/{partition}/best_{clf_type}/iou_excl0_name"] = name_iou_excl0_by_type[
+                clf_type
+            ]
         if training:
             log_dict[f"{wandb_prefix}/stepwise/{partition}/epoch"] = epoch
             log_dict[f"{wandb_prefix}/stepwise/{partition}/epoch_progress"] = epoch + 1
