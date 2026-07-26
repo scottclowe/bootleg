@@ -24,6 +24,25 @@ logging.basicConfig(stream=sys.stdout, level=logging.INFO)
 logger = logging.getLogger()
 
 
+def as_list(value, length, name="value"):
+    """
+    Broadcast a scalar to a list of the given length, or validate an existing list.
+
+    Args:
+        value: A scalar to repeat, or a sequence already of the target length.
+        length (int): Number of entries required.
+        name (str): Name of the argument, used in the error message.
+
+    Returns:
+        list: A list of ``length`` entries.
+    """
+    if not isinstance(value, (list, tuple)):
+        return [value] * length
+    if len(value) != length:
+        raise ValueError(f"{name} has {len(value)} entries, but {length} were expected.")
+    return list(value)
+
+
 def load_checkpoint(
     encoder,
     predictor,
@@ -173,6 +192,7 @@ def init_model(
     pred_emb_dim=384,
     pred_attn_heads=None,
     pred_cross_attention=False,
+    pred_per_target=False,
     pred_type=None,
     pred_self_attn="none",
     pred_weight_fm=False,
@@ -219,13 +239,17 @@ def init_model(
     if target_names is None:
         target_dim = encoder.embed_dim
         num_target_groups = 1
+        # Dimension of each individual target, per target group.
+        target_dims_per_group = [[target_dim]]
     else:
         if isinstance(target_names[0], str):
             target_names = [target_names]
         num_target_groups = len(target_names)
         input_dim = (patch_size**2) * in_chans
         target_dim_per_group = []
+        target_dims_per_group = []
         for tn_i in target_names:
+            dims_i = [input_dim if "image" in k else encoder.embed_dim for k in tn_i]
             if target_combine_method == "average":
                 # When averaging, all targets must have same dim, output is single embed_dim
                 has_image = any("image" in k for k in tn_i)
@@ -234,15 +258,11 @@ def init_model(
                 target_dim = encoder.embed_dim
             elif target_combine_method == "concat":
                 # When concatenating, sum up all target dimensions
-                target_dim = 0
-                for k in tn_i:
-                    if "image" in k:
-                        target_dim += input_dim
-                    else:
-                        target_dim += encoder.embed_dim
+                target_dim = sum(dims_i)
             else:
                 raise ValueError(f"Unknown target_combine_method: {target_combine_method}")
             target_dim_per_group.append(target_dim)
+            target_dims_per_group.append(dims_i)
         target_dim = max(target_dim_per_group)
         if any(td != target_dim for td in target_dim_per_group):
             raise NotImplementedError("Target groups that have different dimensions are not yet supported.")
@@ -275,26 +295,47 @@ def init_model(
             predictor_kwargs["residual"] = pred_residual
             predictor_kwargs["input_dropout"] = pred_input_dropout
 
-        predictor = pred_factory(
-            grid_size=encoder.grid_size,
-            embed_dim=encoder.embed_dim,
-            predictor_embed_dim=pred_emb_dim,
-            depth=pred_depth,
-            num_heads=pred_attn_heads or encoder.num_heads,
-            zero_init_mask_tokens=zero_init_mask_tokens,
-            prefix_tokens=cls_tokens,
-            reg_tokens=pred_reg_tokens,
-            num_global_targets=num_global_targets,
-            target_dim=target_dim,
-            num_target_groups=num_target_groups,
-            use_rope=use_rope,
-            learnable_pos_emb=learnable_pos_emb,
-            use_sdpa=use_sdpa,
-            use_layer_scale=use_layer_scale_pred,
-            layer_scale_init_values=layer_scale_init_values,
-            mask_noise_std=pred_mask_noise_std,
-            **predictor_kwargs,
-        )
+        def build_predictor(target_dim_, depth_, predictor_embed_dim_, num_heads_):
+            return pred_factory(
+                grid_size=encoder.grid_size,
+                embed_dim=encoder.embed_dim,
+                predictor_embed_dim=predictor_embed_dim_,
+                depth=depth_,
+                num_heads=num_heads_ or encoder.num_heads,
+                zero_init_mask_tokens=zero_init_mask_tokens,
+                prefix_tokens=cls_tokens,
+                reg_tokens=pred_reg_tokens,
+                num_global_targets=num_global_targets,
+                target_dim=target_dim_,
+                num_target_groups=num_target_groups,
+                use_rope=use_rope,
+                learnable_pos_emb=learnable_pos_emb,
+                use_sdpa=use_sdpa,
+                use_layer_scale=use_layer_scale_pred,
+                layer_scale_init_values=layer_scale_init_values,
+                mask_noise_std=pred_mask_noise_std,
+                **predictor_kwargs,
+            )
+
+        if not pred_per_target:
+            predictor = build_predictor(target_dim, pred_depth, pred_emb_dim, pred_attn_heads)
+        else:
+            # One independent predictor per target, outputs concatenated together.
+            if num_target_groups != 1:
+                raise NotImplementedError("pred_per_target is not supported alongside multiple target groups.")
+            if target_combine_method != "concat":
+                raise ValueError(
+                    f"pred_per_target requires target_combine_method='concat', not {target_combine_method!r}"
+                )
+            target_dims = target_dims_per_group[0]
+            n_pred = len(target_dims)
+            # Depth/width/heads may be given as a scalar (shared) or one value per target.
+            depths = as_list(pred_depth, n_pred, "pred_depth")
+            emb_dims = as_list(pred_emb_dim, n_pred, "pred_emb_dim")
+            attn_heads = as_list(pred_attn_heads, n_pred, "pred_attn_heads")
+            predictor = vit.MultiPredictor(
+                [build_predictor(*args) for args in zip(target_dims, depths, emb_dims, attn_heads)]
+            )
     else:
         # Data2Vec 2.0 mode: no predictor, direct matching
         predictor = None

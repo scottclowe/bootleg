@@ -114,6 +114,7 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
     pred_emb_dim = args["meta"]["pred_emb_dim"]
     pred_attn_heads = args["meta"].get("pred_attn_heads", None)
     pred_cross_attention = args["meta"]["pred_cross_attention"] = args["meta"].get("pred_cross_attention", False)
+    pred_per_target = args["meta"]["pred_per_target"] = args["meta"].get("pred_per_target", False)
     pred_self_attn = args["meta"]["pred_self_attn"] = args["meta"].get("pred_self_attn", "none")
     pred_type = args["meta"]["pred_type"] = args["meta"].get("pred_type", None)
     pred_weight_fm = args["meta"]["pred_weight_fm"] = args["meta"].get("pred_weight_fm", False)
@@ -461,6 +462,7 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
         pred_emb_dim=pred_emb_dim,
         pred_attn_heads=pred_attn_heads,
         pred_cross_attention=pred_cross_attention,
+        pred_per_target=pred_per_target,
         pred_type=pred_type,
         pred_self_attn=pred_self_attn,
         pred_weight_fm=pred_weight_fm,

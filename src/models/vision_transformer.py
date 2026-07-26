@@ -610,6 +610,37 @@ class VisionTransformerPredictorCrossAttention(nn.Module):
         return y
 
 
+class MultiPredictor(nn.Module):
+    """
+    Holds one independent predictor per target, concatenating their outputs.
+
+    Each sub-predictor is a complete predictor network with its own trunk, mask
+    token and output head, and is responsible for a single target. Their outputs
+    are concatenated along the feature dimension, which reproduces the layout of
+    the concatenated targets assembled by ``prepare_targets``. The rest of the
+    training loop is therefore unchanged: the only difference from a single
+    predictor with one wide output head is that no capacity is shared between
+    targets.
+
+    This is the multi-decoder counterpart used to compare, e.g., a joint
+    predictor for {image, final} against separate MAE-style and I-JEPA-style
+    decoders over the same masked positions.
+    """
+
+    def __init__(self, predictors):
+        super().__init__()
+        self.predictors = nn.ModuleList(predictors)
+        self.embed_dim = self.predictors[0].embed_dim
+        self.num_prefix_tokens = self.predictors[0].num_prefix_tokens
+        self.target_dim = sum(p.target_dim for p in self.predictors)
+
+    def forward(self, x, masks_x, masks_y, num_prefix_tokens=None):
+        return torch.cat(
+            [p(x, masks_x, masks_y, num_prefix_tokens=num_prefix_tokens) for p in self.predictors],
+            dim=-1,
+        )
+
+
 class VisionTransformer(nn.Module):
     """Vision Transformer"""
 
