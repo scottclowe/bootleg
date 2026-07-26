@@ -1,0 +1,43 @@
+# Companion to ijepa_linprobe_in1k.yaml with the reference LRs scaled by
+# batch_size / 256 (MAE's blr convention), i.e. [0.01, 0.05, 0.001] -> [0.64, 3.2, 0.064].
+# Run both on the same I-JEPA checkpoint to see which reading of "reference
+# learning rate" (I-JEPA Appendix A.2) reproduces the paper's numbers.
+eval_name: image_classification_ijepa
+resume_checkpoint: true
+logging:
+  tag: ijepa_linprobe-lrscale_in1k
+  use_wandb: true
+data:
+  root_path: ~/datasets/
+  image_folder: imagenet/
+  num_classes: 1000
+  resolution: 224
+  dataset_name: ImageNet-1k
+  num_workers: 8
+  crop_scale: [0.08, 1.0]        # I-JEPA linear eval: RandomResizedCrop default scale
+  interpolation: bilinear
+optimization:
+  num_epochs: 50                  # I-JEPA Appendix A.2
+  batch_size: 16384               # I-JEPA / MAE large-batch LARS linear eval
+  use_bfloat16: bfloat16
+  lr_step_size: 15                # divide LR by 10 every 15 epochs
+  lr_gamma: 0.1
+  warmup_epochs: 0
+  momentum: 0.9
+  trust_coefficient: 0.001
+  lr_scaling: linear              # <-- the only difference from ijepa_linprobe_in1k.yaml
+  lr_ref_batch_size: 256
+probe:
+  readouts: [avg, cls]            # avg = I-JEPA's patch-average; cls auto-dropped if no CLS token
+  representations: [last, cat4]   # last block output + concat of last 4 block outputs
+  head_norms: [none, bn]          # bare linear, or (non-affine) BatchNorm + linear
+  base_lrs: [0.01, 0.05, 0.001]   # reference LR grid, scaled x64 by lr_scaling above
+  weight_decays: [0.0005, 0.0]    # WD grid
+pretrain:
+  model_name: vit_base
+  checkpoint_key: target_encoder
+  use_sdpa: true
+  patch_size: 16
+  folder: checkpoints/in1k_vitb16_ep300/
+  checkpoint: jepa-latest.pth.tar  # name of pretrained model file inside folder
+  write_tag: jepa

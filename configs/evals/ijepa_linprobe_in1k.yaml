@@ -12,8 +12,9 @@ data:
   num_workers: 8
   crop_scale: [0.08, 1.0]        # I-JEPA linear eval: RandomResizedCrop default scale
   interpolation: bilinear
-encoder:
-  remove_final_norm: false        # set true for MAE-style encoders whose final norm is decoder-side
+# NOTE: this module has no `encoder.remove_final_norm` knob. Both readouts are
+# transformer-block outputs taken before the pretrained final LayerNorm (the
+# MAE frozen-eval convention); the `bn` head supplies the fresh norm.
 optimization:
   num_epochs: 50                  # I-JEPA Appendix A.2
   batch_size: 16384               # I-JEPA / MAE large-batch LARS linear eval
@@ -23,13 +24,23 @@ optimization:
   warmup_epochs: 0
   momentum: 0.9
   trust_coefficient: 0.001
+  # How probe.base_lrs become effective LRs.
+  #   none   -> used verbatim (literal reading of the paper's numbers)
+  #   linear -> lr = base_lr * batch_size / lr_ref_batch_size  (MAE blr convention,
+  #             x64 at batch 16384 -> [0.64, 3.2, 0.064])
+  # I-JEPA says "reference learning rate", which is VISSL/MAE blr terminology and
+  # so implies `linear`, but never writes the rule down. Sweep both to see which
+  # reproduces the paper's numbers.
+  lr_scaling: none
+  lr_ref_batch_size: 256
 probe:
   # I-JEPA sweeps this grid and reports best-of. Every combination below is
   # trained in parallel as an independent linear head over one shared frozen
   # encoder forward pass.
-  representations: [last, cat4]   # last-layer avg-pool + concat-of-last-4 avg-pool
+  readouts: [avg, cls]            # avg = I-JEPA's patch-average; cls auto-dropped if no CLS token
+  representations: [last, cat4]   # last block output + concat of last 4 block outputs
   head_norms: [none, bn]          # bare linear, or (non-affine) BatchNorm + linear
-  base_lrs: [0.01, 0.05, 0.001]   # LR grid
+  base_lrs: [0.01, 0.05, 0.001]   # reference LR grid (see optimization.lr_scaling)
   weight_decays: [0.0005, 0.0]    # WD grid
 pretrain:
   model_name: vit_base

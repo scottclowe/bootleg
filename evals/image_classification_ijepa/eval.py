@@ -10,18 +10,33 @@
 Reproduces the linear-evaluation protocol described in I-JEPA (Assran et al.,
 CVPR 2023, Appendix A.2 "Linear evaluation" and "ImageNet evaluations"):
 
-- Frozen encoder; features are the **average-pooled patch tokens** (CLS/register
-  tokens, if present, are dropped before pooling).
+- Frozen encoder; the paper's readout is the **average-pooled patch tokens**
+  (CLS/register tokens, if present, are dropped before pooling).
 - Two readout representations are swept and the best is reported:
-    1. ``last``  — average-pooled patch tokens of the last layer.
-    2. ``cat4``  — concatenation of the average-pooled patch tokens of the last
-                   4 transformer blocks.
+    1. ``last``  — the output of the **last transformer block**, i.e. taken
+                   *before* the pretrained final LayerNorm.
+    2. ``cat4``  — concatenation of the outputs of the last 4 transformer
+                   blocks (``last`` is exactly its final quarter).
+  Both are pre-final-norm, matching the MAE/BEiT frozen-eval convention used by
+  the rest of this repo's evals: cut the pretrained final LayerNorm and let the
+  probe learn a fresh one (the ``bn`` head below). ``encoder.remove_final_norm``
+  is therefore a no-op here and is ignored.
 - Two heads per representation: a bare linear layer, or a linear layer preceded
   by a (non-affine) BatchNorm. Best of the two is reported.
+- Readouts (``probe.readouts``): ``avg`` (paper) and/or ``cls``. ``cls`` is
+  swept alongside ``avg`` for every CLS-bearing encoder, as in this repo's other
+  frozen probes, so both numbers can be reported; it is dropped automatically
+  for encoders without a CLS token.
 - **LARS** optimizer, large batch (default 16384), **50 epochs**, with a
   **step-wise LR schedule** that divides the LR by 10 every 15 epochs.
 - The reference-LR / weight-decay grid is swept in parallel as independent heads
   (paper default: LR in {0.01, 0.05, 0.001}, WD in {0.0005, 0.0}).
+- ``optimization.lr_scaling`` controls how those *reference* LRs become
+  *effective* LRs: ``none`` uses them verbatim, ``linear`` applies MAE's
+  ``lr = ref_lr * total_batch_size / lr_ref_batch_size`` (x64 at batch 16384
+  against the default reference batch of 256). The paper says "reference
+  learning rate", which is VISSL/MAE ``blr`` terminology and so implies
+  ``linear``, but it never states the rule explicitly -- hence the switch.
 - Minimal augmentation (random-resize-crop + horizontal flip), no mixup/cutmix,
   no label smoothing, no random erasing.
 
@@ -29,10 +44,13 @@ This is intentionally distinct from ``image_classification_frozen`` (which uses
 AdamW + cosine and also offers attentive-pooling probes). Use this module when
 you want numbers directly comparable to I-JEPA's Table 1/3 linear-eval results.
 
-Because I-JEPA sweeps many (representation x head x LR x WD) configurations and
-reports the best, so does this module: every combination is trained as an
-independent head over a single shared (frozen) encoder forward pass, and the
-best top-1 per head-type and overall is logged.
+Because I-JEPA sweeps many (readout x representation x head x LR x WD)
+configurations and reports the best, so does this module: every combination is
+trained as an independent head over a single shared (frozen) encoder forward
+pass, and the best top-1 per head-type is logged each epoch. Note that the
+reported number is the **final epoch's** best-over-heads value (that is what
+lands in the wandb run summary); the max-over-epochs tracked internally is a
+console/checkpoint diagnostic only and is never logged.
 """
 
 import os
@@ -129,46 +147,65 @@ class MultiRepEncoder(nn.Module):
     """Wraps a frozen ViT and returns both readout representations at once.
 
     ``forward`` runs a single ``forward_layers`` pass and returns a tensor of
-    shape ``(B, N, embed_dim + 4 * embed_dim)`` where token dimension ``N`` still
-    includes any prefix (CLS/register) tokens. The first ``embed_dim`` channels
-    are the last-layer representation (``final``); the remaining ``4 * embed_dim``
-    channels are the concatenation of the last four block outputs. Each head
-    slices out the channels it needs, so the elaborate ``run_one_epoch`` loop can
-    treat the encoder output as a single opaque tensor.
+    shape ``(B, N, 4 * embed_dim)`` where token dimension ``N`` still includes
+    any prefix (CLS/register) tokens: the concatenation of the outputs of the
+    last four transformer blocks, oldest first. The ``cat4`` representation is
+    the whole tensor; the ``last`` representation is its final ``embed_dim``
+    channels (the last block's output). Both are taken *before* the pretrained
+    final LayerNorm -- the MAE frozen-eval convention -- so the encoder's own
+    ``norm`` never enters the readout. Each head slices out the channels it
+    needs, so the elaborate ``run_one_epoch`` loop can treat the encoder output
+    as a single opaque tensor.
     """
 
     def __init__(self, encoder, last4_keys):
         super().__init__()
         self.encoder = encoder
         self.last4_keys = list(last4_keys)
-        self.needed = set(self.last4_keys) | {"final"}
+        self.needed = set(self.last4_keys)
 
     def forward(self, imgs, **kwargs):  # kwargs (e.g. remove_reg_tokens) ignored
         reps = self.encoder.forward_layers(imgs, layers=self.needed)
-        last = reps["final"]
-        cat4 = torch.cat([reps[k] for k in self.last4_keys], dim=-1)
-        return torch.cat([last, cat4], dim=-1)
+        return torch.cat([reps[k] for k in self.last4_keys], dim=-1)
 
 
 # ----------------------------------------------------------------------- #
-# Linear-probe head: slice channels -> drop prefix tokens -> avg-pool -> (BN) -> linear
+# Linear-probe head: slice channels -> pool tokens -> (BN) -> linear
 # ----------------------------------------------------------------------- #
 
 
 class IJEPALinearProbe(nn.Module):
-    def __init__(self, in_dim, num_classes, prefix_tokens, use_bn, feat_slice):
+    """Slice a representation out of the packed encoder output, pool, classify.
+
+    ``readout='avg'`` drops the prefix (CLS + register) tokens and averages over
+    patch tokens, which is I-JEPA's protocol. ``readout='cls'`` instead takes the
+    CLS token(s) and flattens them, mirroring ``src.models.classifiers.
+    CLSClassifier`` so the number is comparable with this repo's other probes.
+    """
+
+    def __init__(self, in_dim, num_classes, prefix_tokens, cls_tokens, readout, use_bn, feat_slice):
         super().__init__()
+        if readout not in ("avg", "cls"):
+            raise ValueError(f"Unknown readout '{readout}'. Choose from ('avg', 'cls').")
+        if readout == "cls" and cls_tokens < 1:
+            raise ValueError("readout='cls' requires an encoder with at least one CLS token.")
         self.start, self.end = feat_slice
         self.prefix_tokens = prefix_tokens
-        self.bn = nn.BatchNorm1d(in_dim, affine=False) if use_bn else nn.Identity()
-        self.fc = nn.Linear(in_dim, num_classes)
+        self.cls_tokens = cls_tokens
+        self.readout = readout
+        pool_dim = in_dim * cls_tokens if readout == "cls" else in_dim
+        self.bn = nn.BatchNorm1d(pool_dim, affine=False) if use_bn else nn.Identity()
+        self.fc = nn.Linear(pool_dim, num_classes)
         nn.init.trunc_normal_(self.fc.weight, std=0.01)
         nn.init.zeros_(self.fc.bias)
 
     def forward(self, feats):
         x = feats[..., self.start : self.end]  # (B, N, in_dim)
-        x = x[:, self.prefix_tokens :]  # drop CLS + register tokens
-        x = x.mean(dim=1)  # average-pool over patch tokens -> (B, in_dim)
+        if self.readout == "cls":
+            x = x[:, : self.cls_tokens].flatten(1)  # -> (B, cls_tokens * in_dim)
+        else:
+            x = x[:, self.prefix_tokens :]  # drop CLS + register tokens
+            x = x.mean(dim=1)  # average-pool over patch tokens -> (B, in_dim)
         x = self.bn(x)
         return self.fc(x)
 
@@ -228,7 +265,7 @@ def init_opt(
     for head, kw in zip(heads, kwargs_list):
         opt = LARS(
             head.parameters(),
-            lr=kw["base_lr"],
+            lr=kw["lr"],
             weight_decay=kw["wd"],
             momentum=momentum,
             trust_coefficient=trust_coefficient,
@@ -237,7 +274,7 @@ def init_opt(
         schedulers.append(
             StepLRSchedule(
                 opt,
-                base_lr=kw["base_lr"],
+                base_lr=kw["lr"],
                 iters_per_epoch=iterations_per_epoch,
                 step_size=step_size,
                 gamma=gamma,
@@ -254,40 +291,81 @@ def init_opt(
 # ----------------------------------------------------------------------- #
 
 
-def build_heads(encoder, prefix_tokens, num_classes, representations, head_norms, base_lrs, weight_decays, device):
-    """Build one IJEPALinearProbe per (representation, head-norm, base_lr, wd)."""
+def resolve_lr_scale(lr_scaling, total_batch_size, lr_ref_batch_size):
+    """Map the ``lr_scaling`` config value to a multiplier on the reference LRs.
+
+    ``none``/``False``/``None`` -> 1.0 (reference LRs used verbatim).
+    ``linear``                  -> ``total_batch_size / lr_ref_batch_size``, the
+                                   MAE/VISSL ``blr`` convention that I-JEPA's
+                                   "reference learning rate" wording implies.
+    A number                    -> used directly as the multiplier.
+    """
+    if lr_scaling is None or lr_scaling is False or (isinstance(lr_scaling, str) and lr_scaling.lower() == "none"):
+        return 1.0
+    if isinstance(lr_scaling, str) and lr_scaling.lower() == "linear":
+        if lr_ref_batch_size <= 0:
+            raise ValueError(f"lr_ref_batch_size must be positive; got {lr_ref_batch_size}")
+        return float(total_batch_size) / float(lr_ref_batch_size)
+    if isinstance(lr_scaling, (int, float)):
+        return float(lr_scaling)
+    raise ValueError(f"Unknown lr_scaling '{lr_scaling}'. Choose from ('none', 'linear') or give a number.")
+
+
+def build_heads(
+    encoder,
+    prefix_tokens,
+    cls_tokens,
+    num_classes,
+    readouts,
+    representations,
+    head_norms,
+    base_lrs,
+    weight_decays,
+    lr_scale,
+    device,
+):
+    """Build one IJEPALinearProbe per (readout, representation, head-norm, base_lr, wd)."""
     embed_dim = encoder.embed_dim
-    # Channel layout of MultiRepEncoder output: [ last(D) | cat4(4D) ].
-    slices = {"last": (0, embed_dim), "cat4": (embed_dim, embed_dim + 4 * embed_dim)}
-    in_dims = {"last": embed_dim, "cat4": 4 * embed_dim}
+    # Channel layout of MultiRepEncoder output: the last four block outputs,
+    # oldest first, so `last` is the final quarter of `cat4`.
+    slices = {"cat4": (0, 4 * embed_dim), "last": (3 * embed_dim, 4 * embed_dim)}
+    in_dims = {"cat4": 4 * embed_dim, "last": embed_dim}
 
     heads, kwargs_list = [], []
-    for rep in representations:
-        if rep not in slices:
-            raise ValueError(f"Unknown representation '{rep}'. Choose from {list(slices)}.")
-        for norm in head_norms:
-            use_bn = norm in ("bn", "batchnorm", True)
-            for base_lr in base_lrs:
-                for wd in weight_decays:
-                    head = IJEPALinearProbe(
-                        in_dim=in_dims[rep],
-                        num_classes=num_classes,
-                        prefix_tokens=prefix_tokens,
-                        use_bn=use_bn,
-                        feat_slice=slices[rep],
-                    )
-                    head = nn.SyncBatchNorm.convert_sync_batchnorm(head)
-                    heads.append(head.to(device))
-                    clf_type = f"{rep}_{'bn' if use_bn else 'lin'}"
-                    kwargs_list.append(
-                        {
-                            "classifier_type": clf_type,
-                            "classifier_type_sh": clf_type,
-                            "classifier_code": f"{clf_type}_lr{base_lr}_wd{wd}",
-                            "base_lr": float(base_lr),
-                            "wd": float(wd),
-                        }
-                    )
+    for readout in readouts:
+        if readout == "cls" and cls_tokens < 1:
+            raise ValueError("readout='cls' requested but the encoder has no CLS token.")
+        for rep in representations:
+            if rep not in slices:
+                raise ValueError(f"Unknown representation '{rep}'. Choose from {list(slices)}.")
+            for norm in head_norms:
+                use_bn = norm in ("bn", "batchnorm", True)
+                for base_lr in base_lrs:
+                    for wd in weight_decays:
+                        head = IJEPALinearProbe(
+                            in_dim=in_dims[rep],
+                            num_classes=num_classes,
+                            prefix_tokens=prefix_tokens,
+                            cls_tokens=cls_tokens,
+                            readout=readout,
+                            use_bn=use_bn,
+                            feat_slice=slices[rep],
+                        )
+                        head = nn.SyncBatchNorm.convert_sync_batchnorm(head)
+                        heads.append(head.to(device))
+                        clf_type = f"{readout}_{rep}_{'bn' if use_bn else 'lin'}"
+                        kwargs_list.append(
+                            {
+                                "classifier_type": clf_type,
+                                "classifier_type_sh": clf_type,
+                                # Code carries the *reference* LR so head codes line
+                                # up across the scaled and unscaled sweeps.
+                                "classifier_code": f"{clf_type}_lr{base_lr}_wd{wd}",
+                                "base_lr": float(base_lr),
+                                "lr": float(base_lr) * lr_scale,
+                                "wd": float(wd),
+                            }
+                        )
     return heads, kwargs_list
 
 
@@ -348,6 +426,11 @@ def main(
     warmup_epochs = args_opt.get("warmup_epochs", 0)
     momentum = args_opt.get("momentum", 0.9)
     trust_coefficient = args_opt.get("trust_coefficient", 0.001)
+    # How the reference LRs become effective LRs. I-JEPA says "reference learning
+    # rate" (VISSL/MAE blr terminology, which implies linear batch scaling) but
+    # never writes the rule down, so both readings are runnable.
+    lr_scaling = args_opt.get("lr_scaling", "none")
+    lr_ref_batch_size = args_opt.get("lr_ref_batch_size", 256)
     if use_bfloat16 in ("bfloat16", torch.bfloat16):
         amp_dtype = torch.bfloat16
     elif use_bfloat16 in ("float16", torch.float16):
@@ -363,11 +446,18 @@ def main(
     weight_decays = args_probe.get("weight_decays", [0.0005, 0.0])
     representations = args_probe.get("representations", ["last", "cat4"])
     head_norms = args_probe.get("head_norms", ["none", "bn"])
+    # "avg" is I-JEPA's protocol; "cls" is swept alongside it whenever the
+    # encoder has a CLS token, matching this repo's other frozen probes.
+    readouts = args_probe.get("readouts", ["avg", "cls"])
 
     # -- ENCODER OVERWRITE ARGS
     args_eval.setdefault("encoder", {})
     drop_path_rate = args_eval["encoder"].get("drop_path_rate", 0.0)
-    remove_final_norm = args_eval["encoder"].get("remove_final_norm", False)
+    if args_eval["encoder"].get("remove_final_norm", False):
+        logger.warning(
+            "encoder.remove_final_norm has no effect in image_classification_ijepa:"
+            " both readouts are block outputs taken before the final LayerNorm."
+        )
 
     global_seed = args_eval.get("seed", 0)
     random.seed(global_seed)
@@ -417,7 +507,7 @@ def main(
         cls_tokens=cls_tokens,
         reg_tokens=reg_tokens,
         drop_path_rate=drop_path_rate,
-        remove_final_norm=remove_final_norm,
+        remove_final_norm=False,  # readouts are pre-norm block outputs; see module docstring
         checkpoint_key=checkpoint_key,
         use_sdpa=use_sdpa,
     )
@@ -439,24 +529,47 @@ def main(
     if depth < 4:
         raise ValueError(f"Encoder must have >=4 blocks for the concat-last-4 readout; got {depth}.")
     last4_keys = [f"block{i}.out" for i in range(depth - 4, depth)]
-    logger.info(f"Readout: last-layer 'final' + concat of {last4_keys}; prefix_tokens={prefix_tokens}")
+    logger.info(
+        f"Readout blocks (pre-final-norm): {last4_keys}; 'last' = {last4_keys[-1]};"
+        f" prefix_tokens={prefix_tokens} (cls={num_cls_tokens}, reg={num_reg_tokens})"
+    )
+
+    # -- drop the CLS readout for encoders that have no CLS token
+    if "cls" in readouts and num_cls_tokens < 1:
+        logger.info("Encoder has no CLS token; dropping the 'cls' readout from the sweep.")
+        readouts = [r for r in readouts if r != "cls"]
+    if not readouts:
+        raise ValueError("No usable readouts left; set probe.readouts to include 'avg'.")
 
     # -- wrap encoder so run_one_epoch sees one tensor with both representations
     wrapped_encoder = MultiRepEncoder(encoder, last4_keys).to(device)
     wrapped_encoder.eval()
 
+    # -- reference LR -> effective LR
+    lr_scale = resolve_lr_scale(lr_scaling, total_batch_size, lr_ref_batch_size)
+    logger.info(
+        f"LR scaling '{lr_scaling}' (ref batch {lr_ref_batch_size}, total batch {total_batch_size})"
+        f" -> x{lr_scale:g}: " + ", ".join(f"{lr:g}->{lr * lr_scale:g}" for lr in base_lrs)
+    )
+
     # -- build sweep heads
     heads, classifiers_kwargs = build_heads(
         encoder=encoder,
         prefix_tokens=prefix_tokens,
+        cls_tokens=num_cls_tokens,
         num_classes=num_classes,
+        readouts=readouts,
         representations=representations,
         head_norms=head_norms,
         base_lrs=base_lrs,
         weight_decays=weight_decays,
+        lr_scale=lr_scale,
         device=device,
     )
-    logger.info(f"Built {len(heads)} probe heads across {len(representations)} representation(s).")
+    logger.info(
+        f"Built {len(heads)} probe heads: readouts={readouts} x representations={representations}"
+        f" x head_norms={head_norms} x {len(base_lrs)} LR(s) x {len(weight_decays)} WD(s)."
+    )
 
     # -- log/checkpointing paths
     folder = os.path.join(pretrain_folder, "image_classification_ijepa/")
@@ -527,6 +640,21 @@ def main(
     if os.path.exists(latest_path):
         logger.info(f"Loading checkpoint from {latest_path}")
         checkpoint = torch.load(latest_path, map_location="cpu")
+        # The sweep grid is part of the run's identity: a checkpoint written with a
+        # different grid must not be zip()-truncated onto the current heads.
+        ckp_codes = [kw["classifier_code"] for kw in checkpoint.get("classifiers_kwargs", [])]
+        cur_codes = [kw["classifier_code"] for kw in classifiers_kwargs]
+        if ckp_codes and ckp_codes != cur_codes:
+            raise ValueError(
+                f"Checkpoint {latest_path} was written with a different probe grid "
+                f"({len(ckp_codes)} heads) than the current config ({len(cur_codes)} heads). "
+                "Delete it or use a different logging.tag."
+            )
+        if len(checkpoint["classifiers"]) != len(heads):
+            raise ValueError(
+                f"Checkpoint {latest_path} holds {len(checkpoint['classifiers'])} heads "
+                f"but the current config builds {len(heads)}."
+            )
         start_epoch = checkpoint["epoch"]
         for h, sd in zip(heads, checkpoint["classifiers"]):
             h.load_state_dict(sd)
