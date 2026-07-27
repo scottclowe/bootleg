@@ -84,6 +84,7 @@ from torch.nn.parallel import DistributedDataParallel
 from torchvision import transforms
 
 from evals._common.helper import init_model
+from evals._common.third_party import load_pretrained_model as load_third_party_model
 
 # Reuse the frozen-probe training loop verbatim so that DDP-correct validation
 # accounting, timing and wandb logging all behave identically to the rest of the
@@ -94,6 +95,7 @@ from evals._common.helper import init_model
 from evals.image_classification_frozen.eval import DEFAULT_NORMALIZATION, run_one_epoch
 from evals.image_classification_ijepa.lars import LARS
 from src.datasets.image_dataset import make_image_dataloader
+from src.knn import _extract_layers_with_hooks, _resolve_forward_layers
 from src.utils.checkpoint import safe_torch_save
 from src.utils.distributed import init_distributed
 from src.utils.logging import CSVLogger
@@ -143,6 +145,51 @@ pp = pprint.PrettyPrinter(indent=4)
 # ----------------------------------------------------------------------- #
 
 
+def _encoder_geometry(encoder):
+    """Return ``(depth, num_cls_tokens, num_reg_tokens)`` for native or third-party ViTs.
+
+    Native ViTs and the timm/torchvision wrappers declare ``num_cls_tokens`` /
+    ``num_reg_tokens`` directly. Bare third-party modules (the ``mae``,
+    ``data2vec`` and ``dinov2`` paths return timm-style ``VisionTransformer``
+    objects) do not, so fall back to timm's ``num_prefix_tokens`` -- getting this
+    wrong would silently average the CLS token into the ``avg`` readout and drop
+    the ``cls`` readout entirely.
+    """
+    inner = getattr(encoder, "model", encoder)
+    blocks = getattr(encoder, "blocks", None)
+    if blocks is None:
+        blocks = getattr(inner, "blocks", None)
+    if blocks is None:
+        raise ValueError(
+            f"Cannot determine encoder depth: {type(encoder).__name__} exposes no .blocks"
+            " (needed to name the last four block outputs for the concat-last-4 readout)."
+        )
+    # DINOv2 nests blocks as ModuleList[ModuleList[Block]]; flatten to count.
+    try:
+        first = blocks[0]
+    except (IndexError, TypeError):
+        first = None
+    if isinstance(first, (nn.ModuleList, nn.Sequential)):
+        depth = sum(len(chunk) for chunk in blocks)
+    else:
+        depth = len(blocks)
+
+    if hasattr(encoder, "num_cls_tokens") or hasattr(inner, "num_cls_tokens"):
+        src = encoder if hasattr(encoder, "num_cls_tokens") else inner
+        return depth, getattr(src, "num_cls_tokens", 0), getattr(src, "num_reg_tokens", 0)
+
+    # timm convention: num_prefix_tokens = cls + registers, with cls first.
+    n_prefix = getattr(inner, "num_prefix_tokens", None)
+    if n_prefix is None:
+        n_prefix = 1 if getattr(inner, "cls_token", None) is not None else 0
+    n_cls = 1 if getattr(inner, "cls_token", None) is not None else 0
+    logger.info(
+        f"Encoder {type(encoder).__name__} does not declare num_cls_tokens;"
+        f" inferred from timm attributes: prefix={n_prefix}, cls={n_cls}"
+    )
+    return depth, n_cls, max(0, n_prefix - n_cls)
+
+
 class MultiRepEncoder(nn.Module):
     """Wraps a frozen ViT and returns both readout representations at once.
 
@@ -156,6 +203,11 @@ class MultiRepEncoder(nn.Module):
     ``norm`` never enters the readout. Each head slices out the channels it
     needs, so the elaborate ``run_one_epoch`` loop can treat the encoder output
     as a single opaque tensor.
+
+    Native encoders and the timm/torchvision wrappers expose ``forward_layers``;
+    third-party paths that return a bare module (``mae``, ``data2vec``,
+    ``dinov2``) are handled by the shared forward-hook fallback, which yields the
+    same full ``(B, N, D)`` tensors per block.
     """
 
     def __init__(self, encoder, last4_keys):
@@ -163,9 +215,19 @@ class MultiRepEncoder(nn.Module):
         self.encoder = encoder
         self.last4_keys = list(last4_keys)
         self.needed = set(self.last4_keys)
+        self.forward_layers_fn = _resolve_forward_layers(encoder)
 
     def forward(self, imgs, **kwargs):  # kwargs (e.g. remove_reg_tokens) ignored
-        reps = self.encoder.forward_layers(imgs, layers=self.needed)
+        if self.forward_layers_fn is not None:
+            reps = self.forward_layers_fn(imgs, layers=self.needed)
+        else:
+            reps = _extract_layers_with_hooks(self.encoder, imgs, self.needed)
+        missing = [k for k in self.last4_keys if k not in reps]
+        if missing:
+            raise RuntimeError(
+                f"Encoder {type(self.encoder).__name__} did not return block outputs {missing};"
+                f" got {sorted(reps)}. The concat-last-4 readout needs all four."
+            )
         return torch.cat([reps[k] for k in self.last4_keys], dim=-1)
 
 
@@ -382,7 +444,11 @@ def main(
     third_party_checkpoint=None,
     vtab_dataset=None,
 ):
-    if pretrained_checkpoint is not None:
+    if third_party_checkpoint is not None:
+        logger.info(f"Using third-party checkpoint: {third_party_checkpoint}")
+        args_eval["pretrain"]["folder"] = os.path.join(str(third_party_checkpoint), pretrained_checkpoint or "")
+        args_eval["pretrain"]["checkpoint"] = pretrained_checkpoint or ""
+    elif pretrained_checkpoint is not None:
         logger.info(f"Using pretrained checkpoint override: {pretrained_checkpoint}")
         pretrain_folder, ckp_fname = os.path.split(pretrained_checkpoint)
         args_eval["pretrain"]["folder"] = pretrain_folder
@@ -398,7 +464,7 @@ def main(
     pretrain_folder = args_pretrain["folder"]
     ckp_fname = args_pretrain["checkpoint"]
     use_sdpa = args_pretrain["use_sdpa"] = args_pretrain.get("use_sdpa", True)
-    pretrained_path = os.path.join(pretrain_folder, ckp_fname)
+    pretrained_path = os.path.join(pretrain_folder, ckp_fname) if pretrain_folder and ckp_fname else None
 
     # -- DATA
     args_data = args_eval["data"]
@@ -497,35 +563,37 @@ def main(
         logger.setLevel(logging.WARNING)
         use_wandb = False
 
-    # -- pretrained encoder (native models only; needs forward_layers)
-    encoder, pretraining_info = init_model(
-        crop_size=resolution,
-        device=device,
-        pretrained=pretrained_path,
-        model_name=model_name,
-        patch_size=patch_size,
-        cls_tokens=cls_tokens,
-        reg_tokens=reg_tokens,
-        drop_path_rate=drop_path_rate,
-        remove_final_norm=False,  # readouts are pre-norm block outputs; see module docstring
-        checkpoint_key=checkpoint_key,
-        use_sdpa=use_sdpa,
-    )
-    if not hasattr(encoder, "forward_layers"):
-        raise ValueError(
-            "image_classification_ijepa requires a native VisionTransformer encoder exposing"
-            " forward_layers() (for the concat-last-4 readout). Third-party encoders are not supported."
+    # -- pretrained encoder (native or third-party; see _encoder_geometry)
+    if third_party_checkpoint is not None:
+        encoder, pretraining_info = load_third_party_model(
+            model_type=third_party_checkpoint,
+            model_name=pretrained_checkpoint or ckp_fname,
+            img_size=resolution,
+            device=device,
+            checkpoint_key=checkpoint_key,
+        )
+    else:
+        encoder, pretraining_info = init_model(
+            crop_size=resolution,
+            device=device,
+            pretrained=pretrained_path,
+            model_name=model_name,
+            patch_size=patch_size,
+            cls_tokens=cls_tokens,
+            reg_tokens=reg_tokens,
+            drop_path_rate=drop_path_rate,
+            remove_final_norm=False,  # readouts are pre-norm block outputs; see module docstring
+            checkpoint_key=checkpoint_key,
+            use_sdpa=use_sdpa,
         )
     encoder.eval()
     for p in encoder.parameters():
         p.requires_grad = False
 
     if model_name is None:
-        model_name = pretraining_info["config"]["meta"]["model_name"]
-    num_cls_tokens = getattr(encoder, "num_cls_tokens", 0)
-    num_reg_tokens = getattr(encoder, "num_reg_tokens", 0)
+        model_name = pretraining_info.get("config", {}).get("meta", {}).get("model_name", "vit_base")
+    depth, num_cls_tokens, num_reg_tokens = _encoder_geometry(encoder)
     prefix_tokens = num_cls_tokens + num_reg_tokens
-    depth = len(encoder.blocks)
     if depth < 4:
         raise ValueError(f"Encoder must have >=4 blocks for the concat-last-4 readout; got {depth}.")
     last4_keys = [f"block{i}.out" for i in range(depth - 4, depth)]
