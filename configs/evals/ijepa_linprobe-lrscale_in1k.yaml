@@ -34,10 +34,13 @@ probe:
   base_lrs: [0.01, 0.05, 0.001]   # reference LR grid, scaled x64 by lr_scaling above
   weight_decays: [0.0005, 0.0]    # WD grid
 pretrain:
-  model_name: vit_base
+  # model_name / patch_size / cls_tokens / reg_tokens are deliberately omitted so
+  # they are inferred from the checkpoint's own config.meta (src/helper.py:123-141).
+  # Pinning them here makes the config architecture-specific: load_pretrained raises
+  # "Conflicting encoder architecture key" as soon as it meets a ViT-L (or a /14)
+  # checkpoint. Leaving them out lets one config serve every native checkpoint.
   checkpoint_key: target_encoder
   use_sdpa: true
-  patch_size: 16
   folder: checkpoints/in1k_vitb16_ep300/
   checkpoint: jepa-latest.pth.tar  # name of pretrained model file inside folder
   write_tag: jepa

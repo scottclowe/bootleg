@@ -43,10 +43,10 @@ probe:
   base_lrs: [0.01, 0.05, 0.001]   # reference LR grid (see optimization.lr_scaling)
   weight_decays: [0.0005, 0.0]    # WD grid
 pretrain:
-  model_name: vit_base
+  # Architecture keys omitted on purpose -- inferred from the checkpoint's own
+  # config.meta. See the note in ijepa_linprobe-lrscale_in1k.yaml.
   checkpoint_key: target_encoder
   use_sdpa: true
-  patch_size: 16
   folder: checkpoints/in1k_vitb16_ep300/
   checkpoint: jepa-latest.pth.tar  # name of pretrained model file inside folder
   write_tag: jepa
