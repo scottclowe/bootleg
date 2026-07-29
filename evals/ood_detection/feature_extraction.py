@@ -137,14 +137,18 @@ def extract_features_single_layer(
     encoder.eval()
     use_amp = amp_dtype is not None
 
-    # Get dataset length for deduplication when using DistributedSampler
+    # Dataset length is used to locate DistributedSampler padding, which only
+    # ever appears in the final batch. It must stay the *true* dataset size:
+    # the max_samples cap is a caller-side subsample, not padding, and folding
+    # it in here makes trim_distributed_sampler_padding reject any cap that is
+    # not a multiple of the batch size.
     dataset_length = len(dataloader.dataset)
-    if max_samples is not None:
-        dataset_length = min(dataset_length, max_samples)
+    sample_cap = dataset_length if max_samples is None else min(dataset_length, max_samples)
 
     all_features = []
     all_labels = []
     running_total_samples = 0
+    kept_samples = 0
 
     iterator = tqdm(dataloader, desc="Extracting features", disable=(rank != 0 or not show_progress))
 
@@ -198,12 +202,20 @@ def extract_features_single_layer(
             real_samples = min(len(all_labs), dataset_length - running_total_samples)
             all_feats = trim_distributed_sampler_padding(all_feats, real_samples, world_size)
             all_labs = trim_distributed_sampler_padding(all_labs, real_samples, world_size)
+            running_total_samples += real_samples
+
+            # Apply the max_samples cap by plain head-truncation: every row here
+            # is real, we just want fewer of them.
+            if kept_samples + all_feats.size(0) > sample_cap:
+                keep_n = sample_cap - kept_samples
+                all_feats = all_feats[:keep_n]
+                all_labs = all_labs[:keep_n]
+            kept_samples += all_feats.size(0)
 
             all_features.append(all_feats.cpu())
             all_labels.append(all_labs.cpu())
-            running_total_samples += real_samples
 
-            if running_total_samples >= dataset_length:
+            if kept_samples >= sample_cap or running_total_samples >= dataset_length:
                 break
 
     features = torch.cat(all_features, dim=0)
@@ -257,10 +269,10 @@ def extract_features_multilayer(
     encoder.eval()
     use_amp = amp_dtype is not None
 
-    # Get dataset length for deduplication when using DistributedSampler
+    # True dataset size for padding detection; the cap is applied separately.
+    # See the note in extract_features_single_layer.
     dataset_length = len(dataloader.dataset)
-    if max_samples is not None:
-        dataset_length = min(dataset_length, max_samples)
+    sample_cap = dataset_length if max_samples is None else min(dataset_length, max_samples)
 
     # Check if encoder supports forward_layers
     has_forward_layers = hasattr(encoder, "forward_layers")
@@ -278,6 +290,7 @@ def extract_features_multilayer(
     layer_features = {layer: [] for layer in layers}
     all_labels = []
     running_total_samples = 0
+    kept_samples = 0
 
     iterator = tqdm(dataloader, desc="Extracting multi-layer features", disable=(rank != 0 or not show_progress))
 
@@ -331,16 +344,22 @@ def extract_features_multilayer(
 
             # Drop DistributedSampler padding from this batch's contributions.
             real_samples = min(len(all_labs), dataset_length - running_total_samples)
+            running_total_samples += real_samples
+
+            # Head-truncation applies the max_samples cap; see the note in
+            # extract_features_single_layer.
+            all_labs = trim_distributed_sampler_padding(all_labs, real_samples, world_size)
+            keep_n = min(all_labs.size(0), sample_cap - kept_samples)
             for layer in layers:
                 if layer_features[layer]:
                     layer_features[layer][-1] = trim_distributed_sampler_padding(
                         layer_features[layer][-1], real_samples, world_size
-                    )
+                    )[:keep_n]
 
-            all_labels.append(trim_distributed_sampler_padding(all_labs, real_samples, world_size).cpu())
-            running_total_samples += real_samples
+            all_labels.append(all_labs[:keep_n].cpu())
+            kept_samples += keep_n
 
-            if running_total_samples >= dataset_length:
+            if kept_samples >= sample_cap or running_total_samples >= dataset_length:
                 break
 
     # Concatenate all batches
