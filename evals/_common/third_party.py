@@ -9,6 +9,7 @@ Supports:
 - Franca (DINOv2 + CyclicMask) models from Valeo.ai
 - DINO (v1) models from Meta
 - iBOT models from ByteDance
+- MSN (Masked Siamese Networks) models from Meta
 - MoCo v3 models from Meta
 - VICReg models from Meta
 - BYOL models from DeepMind (converted from JAX)
@@ -36,6 +37,8 @@ from .mae.api import load_pretrained_model as load_mae_model
 from .mae.api import model_name_to_url as mae_models
 from .mocov3.api import load_pretrained_model as load_mocov3_model
 from .mocov3.api import model_name_to_url as mocov3_models
+from .msn.api import load_pretrained_model as load_msn_model
+from .msn.api import model_name_to_url as msn_models
 from .timm_vit import get_available_models as timm_models
 from .timm_vit import load_pretrained_model as load_timm_model
 from .torchvision_vit import get_available_models as torchvision_models
@@ -60,6 +63,7 @@ MODEL_TYPE_ALIASES = {
     "dinov1": "dino",
     "dino1": "dino",
     "ibot": "ibot",
+    "msn": "msn",
     "mocov3": "mocov3",
     "moco_v3": "mocov3",
     "moco-v3": "mocov3",
@@ -82,6 +86,7 @@ MODEL_TYPE_PREFIXES = {
     # "dino_" cannot collide with "dinov2_", but keep DINOv2 first regardless.
     "dino": ["dino_"],
     "ibot": ["ibot_"],
+    "msn": ["msn_"],
     "mocov3": ["mocov3_", "moco_v3_", "moco-v3_"],
     "vicreg": ["vicreg_"],
     "byol": ["byol_"],
@@ -120,6 +125,8 @@ def infer_model_type(model_name: str) -> str | None:
     'dino'
     >>> infer_model_type("ibot_vitl16")
     'ibot'
+    >>> infer_model_type("msn_vitb16")
+    'msn'
     >>> infer_model_type("mocov3_vits16")
     'mocov3'
     >>> infer_model_type("vicreg_resnet50")
@@ -153,7 +160,7 @@ def load_pretrained_model(
     ----------
     model_type : str
         Type of model to load. One of: 'mae', 'data2vec', 'capi', 'dinov2',
-        'franca', 'dino', 'ibot', 'mocov3', 'vicreg', 'byol', 'timm',
+        'franca', 'dino', 'ibot', 'msn', 'mocov3', 'vicreg', 'byol', 'timm',
         'torchvision'.
     model_name : str
         Name of the model variant (e.g., 'vit_base', 'vit_large', 'vit_huge').
@@ -257,6 +264,15 @@ def load_pretrained_model(
             device=device,
             download=download,
         )
+    elif model_type == "msn":
+        model, config = load_msn_model(
+            model_name=model_name,
+            img_size=img_size,
+            drop_path=drop_path,
+            global_pool=global_pool,
+            device=device,
+            download=download,
+        )
     elif model_type == "mocov3":
         model, config = load_mocov3_model(
             model_name=model_name,
@@ -346,6 +362,7 @@ def get_available_models(model_type=None):
         "franca": list(franca_models.keys()),
         "dino": list(dino_models.keys()),
         "ibot": list(ibot_models.keys()),
+        "msn": list(msn_models.keys()),
         "mocov3": list(mocov3_models.keys()),
         "vicreg": list(vicreg_models.keys()),
         "byol": list(byol_models.keys()),
