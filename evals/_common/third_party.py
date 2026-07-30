@@ -7,26 +7,41 @@ Supports:
 - CaPI (Cluster and Predict latent patches) models from Meta
 - DINOv2 models from Meta
 - Franca (DINOv2 + CyclicMask) models from Valeo.ai
+- DINO (v1) models from Meta
+- iBOT models from ByteDance
+- MoCo v3 models from Meta
+- VICReg models from Meta
+- BYOL models from DeepMind (converted from JAX)
 - timm ViT models (ImageNet pretrained, supervised, DeiT, AugReg, etc.)
 - torchvision ViT models (supervised, SWAG, etc.)
 """
 
 import logging
 
+from .byol.api import load_pretrained_model as load_byol_model
+from .byol.api import model_name_to_url as byol_models
 from .capi.api import load_pretrained_model as load_capi_model
 from .capi.api import model_name_to_url as capi_models
 from .data2vec.api import load_pretrained_model as load_data2vec_model
 from .data2vec.api import model_name_to_url as data2vec_models
+from .dino.api import load_pretrained_model as load_dino_model
+from .dino.api import model_name_to_url as dino_models
 from .dinov2.api import load_pretrained_model as load_dinov2_model
 from .dinov2.api import model_name_to_url as dinov2_models
 from .franca.api import load_pretrained_model as load_franca_model
 from .franca.api import model_name_to_url as franca_models
+from .ibot.api import load_pretrained_model as load_ibot_model
+from .ibot.api import model_name_to_url as ibot_models
 from .mae.api import load_pretrained_model as load_mae_model
 from .mae.api import model_name_to_url as mae_models
+from .mocov3.api import load_pretrained_model as load_mocov3_model
+from .mocov3.api import model_name_to_url as mocov3_models
 from .timm_vit import get_available_models as timm_models
 from .timm_vit import load_pretrained_model as load_timm_model
 from .torchvision_vit import get_available_models as torchvision_models
 from .torchvision_vit import load_pretrained_model as load_torchvision_model
+from .vicreg.api import load_pretrained_model as load_vicreg_model
+from .vicreg.api import model_name_to_url as vicreg_models
 
 logger = logging.getLogger(__name__)
 
@@ -41,6 +56,16 @@ MODEL_TYPE_ALIASES = {
     "dinov2": "dinov2",
     "dino2": "dinov2",
     "franca": "franca",
+    "dino": "dino",
+    "dinov1": "dino",
+    "dino1": "dino",
+    "ibot": "ibot",
+    "mocov3": "mocov3",
+    "moco_v3": "mocov3",
+    "moco-v3": "mocov3",
+    "moco": "mocov3",
+    "vicreg": "vicreg",
+    "byol": "byol",
     "timm": "timm",
     "supervised": "timm",  # backward compat alias
     "torchvision": "torchvision",
@@ -54,6 +79,12 @@ MODEL_TYPE_PREFIXES = {
     "capi": ["capi_"],
     "dinov2": ["dinov2_"],
     "franca": ["franca_"],
+    # "dino_" cannot collide with "dinov2_", but keep DINOv2 first regardless.
+    "dino": ["dino_"],
+    "ibot": ["ibot_"],
+    "mocov3": ["mocov3_", "moco_v3_", "moco-v3_"],
+    "vicreg": ["vicreg_"],
+    "byol": ["byol_"],
     "timm": ["vit_", "deit_", "deit3_"],
     "torchvision": ["tv_vit_", "tv_deit_"],
 }
@@ -85,6 +116,16 @@ def infer_model_type(model_name: str) -> str | None:
     'data2vec'
     >>> infer_model_type("franca_vitl14")
     'franca'
+    >>> infer_model_type("dino_vitb16")
+    'dino'
+    >>> infer_model_type("ibot_vitl16")
+    'ibot'
+    >>> infer_model_type("mocov3_vits16")
+    'mocov3'
+    >>> infer_model_type("vicreg_resnet50")
+    'vicreg'
+    >>> infer_model_type("byol_resnet50")
+    'byol'
     """
     model_name_lower = model_name.lower()
     for model_type, prefixes in MODEL_TYPE_PREFIXES.items():
@@ -111,7 +152,9 @@ def load_pretrained_model(
     Parameters
     ----------
     model_type : str
-        Type of model to load. One of: 'mae', 'data2vec', 'capi', 'dinov2', 'franca'.
+        Type of model to load. One of: 'mae', 'data2vec', 'capi', 'dinov2',
+        'franca', 'dino', 'ibot', 'mocov3', 'vicreg', 'byol', 'timm',
+        'torchvision'.
     model_name : str
         Name of the model variant (e.g., 'vit_base', 'vit_large', 'vit_huge').
     img_size : int, default=224
@@ -196,6 +239,51 @@ def load_pretrained_model(
             device=device,
             download=download,
         )
+    elif model_type == "dino":
+        model, config = load_dino_model(
+            model_name=model_name,
+            img_size=img_size,
+            drop_path=drop_path,
+            global_pool=global_pool,
+            device=device,
+            download=download,
+        )
+    elif model_type == "ibot":
+        model, config = load_ibot_model(
+            model_name=model_name,
+            img_size=img_size,
+            drop_path=drop_path,
+            global_pool=global_pool,
+            device=device,
+            download=download,
+        )
+    elif model_type == "mocov3":
+        model, config = load_mocov3_model(
+            model_name=model_name,
+            img_size=img_size,
+            drop_path=drop_path,
+            global_pool=global_pool,
+            device=device,
+            download=download,
+        )
+    elif model_type == "vicreg":
+        model, config = load_vicreg_model(
+            model_name=model_name,
+            img_size=img_size,
+            drop_path=drop_path,
+            global_pool=global_pool,
+            device=device,
+            download=download,
+        )
+    elif model_type == "byol":
+        model, config = load_byol_model(
+            model_name=model_name,
+            img_size=img_size,
+            drop_path=drop_path,
+            global_pool=global_pool,
+            device=device,
+            download=download,
+        )
     elif model_type == "timm":
         model, config = load_timm_model(
             model_name=model_name,
@@ -256,6 +344,11 @@ def get_available_models(model_type=None):
         "capi": list(capi_models.keys()),
         "dinov2": list(dinov2_models.keys()),
         "franca": list(franca_models.keys()),
+        "dino": list(dino_models.keys()),
+        "ibot": list(ibot_models.keys()),
+        "mocov3": list(mocov3_models.keys()),
+        "vicreg": list(vicreg_models.keys()),
+        "byol": list(byol_models.keys()),
         "timm": list(timm_models().keys()),
         "torchvision": list(torchvision_models().keys()),
     }
