@@ -41,12 +41,15 @@ SUPERVISED_MODELS = {
 }
 
 
-class SupervisedViTWrapper(nn.Module):
+class TimmViTWrapper(nn.Module):
     """
     Wrapper around timm ViT models for evaluation.
 
     Provides a unified interface with forward_layers() for multi-layer feature extraction,
     consistent with the I-JEPA VisionTransformer API.
+
+    Used both for timm's own pretrained weights and for third-party SSL
+    checkpoints (DINO, iBOT, MoCo-v3) whose backbones are plain timm ViTs.
 
     Parameters
     ----------
@@ -131,20 +134,20 @@ class SupervisedViTWrapper(nn.Module):
         OrderedDict
             Mapping from layer name to features tensor.
         """
+        if masks is not None:
+            raise ValueError("timm ViT wrappers do not support masked forward passes.")
+
         reps = OrderedDict()
         requested = {"final"} if layers is None else set(layers)
 
-        # Patch embedding
+        # Mirror timm's VisionTransformer.forward_features so the tokens fed to
+        # block 0 are bit-identical to a plain forward pass. _pos_embed handles
+        # prefix-token concatenation, the no_embed_class convention and any
+        # position embedding interpolation, none of which can be assumed here.
         x = self.model.patch_embed(x)
-
-        # Add CLS token
-        if self.model.cls_token is not None:
-            cls_tokens = self.model.cls_token.expand(x.shape[0], -1, -1)
-            x = torch.cat((cls_tokens, x), dim=1)
-
-        # Add position embeddings
-        x = x + self.model.pos_embed
-        x = self.model.pos_drop(x)
+        x = self.model._pos_embed(x)
+        x = self.model.patch_drop(x)
+        x = self.model.norm_pre(x)
 
         # Tokenizer output: post-pos-embed, post-prefix-token-concat — the
         # rawest tokenized input that feeds into block 0. Matches the native
@@ -175,6 +178,11 @@ class SupervisedViTWrapper(nn.Module):
     def get_classifier(self) -> nn.Module:
         """Get the classification head."""
         return self.model.head
+
+
+# Backward-compatible alias: this wrapper is no longer only used for supervised
+# models, but the old name is referenced by existing configs and notebooks.
+SupervisedViTWrapper = TimmViTWrapper
 
 
 def load_pretrained_model(
@@ -262,7 +270,7 @@ def load_pretrained_model(
     model.eval()
 
     # Wrap the model
-    wrapper = SupervisedViTWrapper(model, num_classes=num_classes)
+    wrapper = TimmViTWrapper(model, num_classes=num_classes)
 
     # Extract patch size from model name or model config
     patch_size = 16  # Default
