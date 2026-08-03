@@ -1,7 +1,6 @@
 eval_name: image_classification_ijepa
 resume_checkpoint: true
 logging:
-  tag: ijepa_linprobe_in1k
   use_wandb: true
 data:
   root_path: ~/datasets/
