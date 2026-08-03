@@ -849,6 +849,26 @@ def main(
         wandb.finish(exit_code=0)
 
 
+def grad_sync_context(module, sync):
+    """Context that suppresses DDP gradient all-reduce on non-final micro-batches.
+
+    Returns ``nullcontext()`` when the all-reduce should happen (the last
+    micro-batch of an accumulation window, or a non-DDP module). It also declines
+    to use ``no_sync()`` on a ``static_graph=True`` module: static graph records
+    the backward graph on the first iteration and enqueues its all-reduce through
+    ``DDPSink`` regardless of ``require_backward_grad_sync``, so ``no_sync()``
+    would be quietly ignored there. Syncing every micro-batch is still *correct*
+    for accumulation -- all-reduce (mean over ranks) and accumulation (sum over
+    micro-batches) commute -- it just costs extra communication.
+    """
+    if sync:
+        return nullcontext()
+    no_sync = getattr(module, "no_sync", None)
+    if no_sync is None or getattr(module, "static_graph", False):
+        return nullcontext()
+    return no_sync()
+
+
 def run_one_epoch(
     device,
     training,
@@ -870,7 +890,25 @@ def run_one_epoch(
     wandb_prefix="Probe",
     classifiers_kwargs=None,
     partition_override=None,
+    accum_steps=1,
 ):
+    """Run one train or validation epoch over ``data_loader``.
+
+    ``accum_steps > 1`` turns each batch of ``data_loader`` into a *micro*-batch:
+    gradients are accumulated over ``accum_steps`` of them before the optimizers
+    step, so the effective batch size is ``accum_steps x len(imgs) x world_size``
+    while peak memory is set by the micro-batch alone. Each micro-batch loss is
+    divided by ``accum_steps`` so the accumulated gradient equals the mean over
+    the effective batch. The schedulers step once per *optimizer* step, so their
+    ``iterations_per_epoch`` must be the number of optimizer steps per epoch
+    (``ceil(len(data_loader) / accum_steps)``), not ``len(data_loader)``.
+
+    For frozen probes this is exact: the heads see the same samples with the same
+    weights, and the gradient of a linear head is a sum over samples. The one
+    exception is heads with a BatchNorm: its statistics are computed per
+    micro-batch, not over the effective batch, so ``bn`` heads are only
+    approximately unchanged by accumulation (callers should warn).
+    """
     if use_wandb:
         if epoch is None:
             raise ValueError("Epoch must be provided when logging with wandb.")
@@ -886,6 +924,17 @@ def run_one_epoch(
         use_amp = False
     else:
         use_amp = True
+
+    accum_steps = max(1, int(accum_steps))
+    if accum_steps > 1:
+        if not training:
+            accum_steps = 1  # nothing to accumulate; validation is already micro-batched
+        elif finetuning:
+            raise NotImplementedError(
+                "accum_steps > 1 is only implemented for frozen probes (finetuning=False):"
+                " the fine-tuning path back-propagates every classifier through one shared"
+                " encoder graph, whose DDP all-reduce would also need deferring."
+            )
 
     encoder.train(mode=training and finetuning)
     for c in classifiers:
@@ -930,7 +979,13 @@ def run_one_epoch(
         etime_data = time.time() - t_end_batch
         time_data.update(etime_data)
 
-        if training:
+        # With accumulation, the LR/WD schedules advance once per optimizer step
+        # (start of an accumulation window), and the optimizers step at the end of
+        # one -- including a short final window when the epoch does not divide evenly.
+        is_accum_start = itr % accum_steps == 0
+        is_optim_step = ((itr + 1) % accum_steps == 0) or (itr == len(data_loader) - 1)
+
+        if training and is_accum_start:
             [s.step() for s in schedulers]
             [wds.step() for wds in wd_schedulers]
 
@@ -957,22 +1012,28 @@ def run_one_epoch(
             losses = []
             preds = [] if mixup_fn is None else None
             for idx, c in enumerate(classifiers):
-                with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
-                    o = c(features)
-                if itr == 0 and idx == 0:
-                    logger.info(f"classifiers[0] output shape.: {o.shape}")
-                loss = criterion(o, labels)
-                if preds is not None:
-                    preds.append(o.detach().max(dim=1).indices)
-                losses.append(loss.detach())
-                if scalers is not None:
-                    scalers[idx].scale(loss).backward()
-                    scalers[idx].step(optimizers[idx])
-                    scalers[idx].update()
-                else:
-                    loss.backward()
-                    optimizers[idx].step()
-                optimizers[idx].zero_grad()
+                with grad_sync_context(c, sync=is_optim_step):
+                    with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
+                        o = c(features)
+                    if itr == 0 and idx == 0:
+                        logger.info(f"classifiers[0] output shape.: {o.shape}")
+                    loss = criterion(o, labels)
+                    if preds is not None:
+                        preds.append(o.detach().max(dim=1).indices)
+                    losses.append(loss.detach())
+                    # Divide so the accumulated gradient is the mean over the
+                    # effective batch, not its sum (a no-op when accum_steps == 1).
+                    if scalers is not None:
+                        scalers[idx].scale(loss / accum_steps).backward()
+                    else:
+                        (loss / accum_steps).backward()
+                if is_optim_step:
+                    if scalers is not None:
+                        scalers[idx].step(optimizers[idx])
+                        scalers[idx].update()
+                    else:
+                        optimizers[idx].step()
+                    optimizers[idx].zero_grad()
 
             if preds is not None:
                 top1_accs = [100.0 * p.eq(labels).sum() / len(imgs) for p in preds]
