@@ -39,6 +39,12 @@ CVPR 2023, Appendix A.2 "Linear evaluation" and "ImageNet evaluations"):
   ``linear``, but it never states the rule explicitly -- hence the switch.
 - Minimal augmentation (random-resize-crop + horizontal flip), no mixup/cutmix,
   no label smoothing, no random erasing.
+- ``optimization.accum_steps`` (equivalently ``optimization.micro_batch_size``)
+  splits the per-GPU batch into micro-batches and accumulates gradients over
+  them, so a ViT-H -- especially at 448px -- fits without changing the effective
+  batch of 16384 or the LR scaling derived from it. Accumulation is exact for the
+  ``lin`` heads; the ``bn`` heads normalize over the micro-batch instead of the
+  effective batch, which the run warns about.
 
 This is intentionally distinct from ``image_classification_frozen`` (which uses
 AdamW + cosine and also offers attentive-pooling probes). Use this module when
@@ -373,6 +379,49 @@ def resolve_lr_scale(lr_scaling, total_batch_size, lr_ref_batch_size):
     raise ValueError(f"Unknown lr_scaling '{lr_scaling}'. Choose from ('none', 'linear') or give a number.")
 
 
+def resolve_accum_steps(accum_steps, micro_batch_size, batch_size_per_gpu):
+    """Resolve ``(accum_steps, micro_batch_size)`` from the two equivalent knobs.
+
+    The protocol pins the *effective* batch at 16384, which at eight GPUs is 2048
+    images per GPU through the encoder -- too much for a ViT-H, and much too much
+    at 448px. Gradient accumulation splits that per-GPU batch into ``accum_steps``
+    micro-batches, leaving the effective batch (and therefore the LR scaling) alone.
+
+    Either knob may be given, and they mean the same thing from opposite ends:
+    ``optimization.accum_steps`` is MAE's ``accum_iter``, while
+    ``optimization.micro_batch_size`` names the per-GPU batch that actually has to
+    fit in memory and so is portable across world sizes (``accum_steps`` is not:
+    the per-GPU batch it has to divide changes with the number of GPUs).
+    """
+    if micro_batch_size is not None:
+        micro_batch_size = int(micro_batch_size)
+        if micro_batch_size < 1:
+            raise ValueError(f"optimization.micro_batch_size must be >= 1; got {micro_batch_size}")
+        if batch_size_per_gpu % micro_batch_size != 0:
+            raise ValueError(
+                f"optimization.micro_batch_size ({micro_batch_size}) must divide the per-GPU batch "
+                f"({batch_size_per_gpu} = batch_size / world_size)."
+            )
+        derived = batch_size_per_gpu // micro_batch_size
+        if accum_steps is not None and int(accum_steps) != derived:
+            raise ValueError(
+                f"optimization.accum_steps ({accum_steps}) and optimization.micro_batch_size "
+                f"({micro_batch_size}) disagree: the per-GPU batch of {batch_size_per_gpu} implies "
+                f"accum_steps={derived}. Set one or the other, not both."
+            )
+        return derived, micro_batch_size
+
+    accum_steps = 1 if accum_steps is None else int(accum_steps)
+    if accum_steps < 1:
+        raise ValueError(f"optimization.accum_steps must be >= 1; got {accum_steps}")
+    if batch_size_per_gpu % accum_steps != 0:
+        raise ValueError(
+            f"optimization.accum_steps ({accum_steps}) must divide the per-GPU batch "
+            f"({batch_size_per_gpu} = batch_size / world_size)."
+        )
+    return accum_steps, batch_size_per_gpu // accum_steps
+
+
 def build_heads(
     encoder,
     prefix_tokens,
@@ -486,6 +535,11 @@ def main(
     args_opt = args_eval["optimization"]
     total_batch_size = args_opt["batch_size"]
     num_epochs = args_opt["num_epochs"]
+    # Gradient accumulation: split the per-GPU batch without touching the
+    # effective batch (and hence without touching the LR scaling). See
+    # resolve_accum_steps for how the two knobs relate.
+    cfg_accum_steps = args_opt.get("accum_steps", None)
+    cfg_micro_batch_size = args_opt.get("micro_batch_size", None)
     use_bfloat16 = args_opt.get("use_bfloat16", "bfloat16")
     step_size = args_opt.get("lr_step_size", 15)
     gamma = args_opt.get("lr_gamma", 0.1)
@@ -557,8 +611,15 @@ def main(
     if total_batch_size % world_size != 0:
         raise ValueError(f"Total batch size {total_batch_size} must be divisible by world size {world_size}")
     batch_size = total_batch_size // world_size
+    accum_steps, micro_batch_size = resolve_accum_steps(cfg_accum_steps, cfg_micro_batch_size, batch_size)
+    args_opt["accum_steps"] = accum_steps
+    args_opt["micro_batch_size"] = micro_batch_size
     args_eval["data"]["world_size"] = world_size
     logger.info(f"Initialized (rank/world-size) {rank}/{world_size}")
+    logger.info(
+        f"Batch: {total_batch_size} total = {world_size} rank(s) x {accum_steps} accum step(s)"
+        f" x {micro_batch_size} images"
+    )
     if rank > 0:
         logger.setLevel(logging.WARNING)
         use_wandb = False
@@ -638,6 +699,12 @@ def main(
         f"Built {len(heads)} probe heads: readouts={readouts} x representations={representations}"
         f" x head_norms={head_norms} x {len(base_lrs)} LR(s) x {len(weight_decays)} WD(s)."
     )
+    if accum_steps > 1 and any(norm in ("bn", "batchnorm", True) for norm in head_norms):
+        logger.warning(
+            f"accum_steps={accum_steps}: the 'bn' heads normalize over the {micro_batch_size * world_size}-image"
+            f" micro-batch (SyncBatchNorm across ranks), not the {total_batch_size}-image effective batch."
+            " The 'lin' heads are unaffected -- accumulation is exact for them."
+        )
 
     # -- log/checkpointing paths
     folder = os.path.join(pretrain_folder, "image_classification_ijepa/")
@@ -651,7 +718,7 @@ def main(
     train_transform, val_transform = _build_transforms(resolution, crop_scale, interpolation, normalization)
     _, train_loader, _ = make_image_dataloader(
         transform=train_transform,
-        batch_size=batch_size,
+        batch_size=micro_batch_size,
         dataset_name=dataset_name,
         root_path=root_path,
         image_folder=image_folder,
@@ -668,7 +735,7 @@ def main(
     )
     _, val_loader, _ = make_image_dataloader(
         transform=val_transform,
-        batch_size=batch_size,
+        batch_size=micro_batch_size,
         dataset_name=dataset_name,
         root_path=root_path,
         image_folder=image_folder,
@@ -681,13 +748,16 @@ def main(
         timeout=dataloader_timeout,
     )
     ipe = len(train_loader)
-    logger.info(f"Dataloader created... iterations per epoch: {ipe}")
+    # The LR schedule is expressed in epochs, so it must advance per *optimizer*
+    # step; a short trailing accumulation window still steps, hence the ceil.
+    steps_per_epoch = math.ceil(ipe / accum_steps)
+    logger.info(f"Dataloader created... micro-batches per epoch: {ipe}; optimizer steps per epoch: {steps_per_epoch}")
 
     # -- optimizers and schedulers
     optimizers, scalers, schedulers, wd_schedulers = init_opt(
         heads=heads,
         kwargs_list=classifiers_kwargs,
-        iterations_per_epoch=ipe,
+        iterations_per_epoch=steps_per_epoch,
         num_epochs=num_epochs,
         step_size=step_size,
         gamma=gamma,
@@ -731,7 +801,7 @@ def main(
         wandb_run_id = checkpoint.get("run_id", None)
         if "best_val_per_classifier" in checkpoint and len(checkpoint["best_val_per_classifier"]) == len(heads):
             best_val_per_classifier = np.array(checkpoint["best_val_per_classifier"])
-        for _ in range(start_epoch * ipe):
+        for _ in range(start_epoch * steps_per_epoch):
             for s in schedulers:
                 s.step()
             for wds in wd_schedulers:
@@ -740,8 +810,12 @@ def main(
     # -- DDP wrap classifier heads (encoder is frozen, so it is not wrapped)
     from src.slurm_node_tracker import ddp_init_sentinel
 
+    # static_graph=True is incompatible with no_sync(): it records the backward
+    # graph on the first iteration and enqueues that all-reduce unconditionally,
+    # so accumulation would sync every micro-batch anyway (see grad_sync_context).
+    # Give it up when accumulating and get one all-reduce per optimizer step instead.
     with ddp_init_sentinel():
-        heads_ddp = [DistributedDataParallel(h, static_graph=True, bucket_cap_mb=100) for h in heads]
+        heads_ddp = [DistributedDataParallel(h, static_graph=accum_steps == 1, bucket_cap_mb=100) for h in heads]
 
     # -- wandb
     if use_wandb:
@@ -782,6 +856,8 @@ def main(
             "opt": [o.state_dict() for o in optimizers],
             "epoch": epoch,
             "batch_size": batch_size,
+            "micro_batch_size": micro_batch_size,
+            "accum_steps": accum_steps,
             "world_size": world_size,
             "config": args_eval,
             "run_id": wandb_run_id,
@@ -820,6 +896,7 @@ def main(
             use_wandb=use_wandb,
             wandb_prefix="IJProbe",
             classifiers_kwargs=classifiers_kwargs,
+            accum_steps=accum_steps,
         )
 
         val_acc, _, val_per_classifier = run_one_epoch(
