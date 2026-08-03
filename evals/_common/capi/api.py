@@ -72,6 +72,10 @@ class CAPIEncoderWrapper(nn.Module):
         self.embed_dim = model.embed_dim
         self.n_registers = model.n_registers
         self.num_prefix_tokens = model.n_registers  # No CLS token, only registers
+        # Spelled out in this repo's naming too, so the eval-side geometry
+        # helpers don't have to infer a CLS token CaPI doesn't have.
+        self.num_cls_tokens = 0
+        self.num_reg_tokens = model.n_registers
         # Attention is inside residual1.fn in our implementation
         self.num_heads = model.encoder.blocks[0].residual1.fn.num_heads
 

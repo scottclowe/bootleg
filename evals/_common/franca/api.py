@@ -90,6 +90,11 @@ class FrancaWrapper(nn.Module):
         self.num_heads = getattr(model, "num_heads", None)
         self.num_register_tokens = getattr(model, "num_register_tokens", 0)
         self.num_prefix_tokens = 1 + self.num_register_tokens  # CLS + registers
+        # Franca's DINOv2-derived VisionTransformer declares neither of these,
+        # and the eval-side fallback would have to guess. Declare them in this
+        # repo's naming so the geometry helpers read them directly.
+        self.num_cls_tokens = 1
+        self.num_reg_tokens = self.num_register_tokens
 
     def forward(self, x):
         """
@@ -309,8 +314,12 @@ def load_pretrained_model(
     config = {
         "model_name": model_name,
         "patch_size": patch_size,
-        "cls_tokens": 1,
-        "reg_tokens": 0,  # Franca doesn't use register tokens by default
+        "cls_tokens": model.num_cls_tokens,
+        # Every released Franca checkpoint has 0 registers (the hub's ViT config
+        # leaves num_register_tokens at its default), but read it off the model
+        # so a future registered variant doesn't silently fold its registers
+        # into the patch-average readout. `model` is the wrapper by this point.
+        "reg_tokens": model.num_reg_tokens,
         "use_rope": False,
         "use_layer_scale": True,  # DINOv2-based models use layer scale
         "dataset_name": dataset_name,

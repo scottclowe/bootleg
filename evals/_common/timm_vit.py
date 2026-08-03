@@ -298,8 +298,12 @@ def load_pretrained_model(
     config = {
         "model_name": model_name,
         "patch_size": patch_size,
-        "cls_tokens": 1,
-        "reg_tokens": getattr(model, "num_reg_tokens", 0),
+        # Read both counts off the model rather than assuming a CLS token: timm
+        # serves class-token-free ViTs too (the *_gap_* and *_siglip_* families
+        # build with class_token=False), and claiming a prefix token that isn't
+        # there would shift every probe's patch-token window by one.
+        "cls_tokens": wrapper.num_cls_tokens,
+        "reg_tokens": wrapper.num_reg_tokens,
         "use_rope": False,
         "use_layer_scale": False,
         "dataset_name": dataset_name,
