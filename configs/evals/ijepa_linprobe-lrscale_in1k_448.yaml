@@ -1,0 +1,56 @@
+# 448px variant of ijepa_linprobe-lrscale_in1k.yaml. Identical to it apart from
+# data.resolution -- the model is chosen with --pretrained-checkpoint, not here.
+#
+# Exists because a 448-pretrained encoder has a 28x28 position-embedding grid, and
+# probing it at 224 resamples that down to 14x14 on a frozen encoder that cannot
+# adapt, silently costing accuracy. It is also ~4x the encoder cost per image
+# (784 patch tokens vs 196) at batch 16384.
+#
+# Replication target: official I-JEPA ViT-H/16 448px, the paper's best IN-1k entry,
+# I-JEPA Table 1 = 81.1% top-1. That model has no CLS token, so `cls` is auto-dropped
+# (the case A.2 substitutes the patch average for) and the sweep is best-of-12:
+#
+#   python evals/main.py --fname configs/evals/ijepa_linprobe-lrscale_in1k_448.yaml \
+#     --devices cuda:0 --third-party-checkpoint ijepa \
+#     --pretrained-checkpoint ijepa_vith16_448_in1k
+eval_name: image_classification_ijepa
+resume_checkpoint: true
+logging:
+  use_wandb: true
+data:
+  root_path: ~/datasets/
+  image_folder: imagenet/
+  num_classes: 1000
+  resolution: 448
+  dataset_name: ImageNet-1k
+  num_workers: 8
+  crop_scale: [0.08, 1.0]        # I-JEPA linear eval: RandomResizedCrop default scale
+  interpolation: bilinear
+optimization:
+  num_epochs: 50                  # I-JEPA Appendix A.2
+  batch_size: 16384               # I-JEPA / MAE large-batch LARS linear eval
+  use_bfloat16: bfloat16
+  lr_step_size: 15                # divide LR by 10 every 15 epochs
+  lr_gamma: 0.1
+  warmup_epochs: 0
+  momentum: 0.9
+  trust_coefficient: 0.001
+  lr_scaling: linear              # reference LRs x batch/256, as in ijepa_linprobe-lrscale_in1k.yaml
+  lr_ref_batch_size: 256
+probe:
+  readouts: [avg, cls]            # avg = I-JEPA's patch-average; cls auto-dropped if no CLS token
+  representations: [last, cat4]   # last block output + concat of last 4 block outputs
+  head_norms: [none, bn]          # bare linear, or (non-affine) BatchNorm + linear
+  base_lrs: [0.01, 0.05, 0.001]   # reference LR grid, scaled x64 by lr_scaling above
+  weight_decays: [0.0005, 0.0]    # WD grid
+pretrain:
+  # model_name / patch_size / cls_tokens / reg_tokens are deliberately omitted so
+  # they are inferred from the checkpoint's own config.meta (src/helper.py:123-141).
+  # Pinning them here makes the config architecture-specific: load_pretrained raises
+  # "Conflicting encoder architecture key" as soon as it meets a ViT-L (or a /14)
+  # checkpoint. Leaving them out lets one config serve every native checkpoint.
+  checkpoint_key: target_encoder
+  use_sdpa: true
+  folder: checkpoints/in1k_vitb16_ep300/
+  checkpoint: jepa-latest.pth.tar  # name of pretrained model file inside folder
+  write_tag: jepa
