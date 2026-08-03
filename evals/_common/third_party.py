@@ -7,6 +7,7 @@ Supports:
 - CaPI (Cluster and Predict latent patches) models from Meta
 - DINOv2 models from Meta
 - Franca (DINOv2 + CyclicMask) models from Valeo.ai
+- SimDINOv2 (DINOv2 + coding-rate regularization) models from Wu et al.
 - DINO (v1) models from Meta
 - iBOT models from ByteDance
 - MSN (Masked Siamese Networks) models from Meta
@@ -42,6 +43,8 @@ from .mocov3.api import load_pretrained_model as load_mocov3_model
 from .mocov3.api import model_name_to_url as mocov3_models
 from .msn.api import load_pretrained_model as load_msn_model
 from .msn.api import model_name_to_url as msn_models
+from .simdinov2.api import load_pretrained_model as load_simdinov2_model
+from .simdinov2.api import model_name_to_url as simdinov2_models
 from .timm_vit import get_available_models as timm_models
 from .timm_vit import load_pretrained_model as load_timm_model
 from .torchvision_vit import get_available_models as torchvision_models
@@ -62,6 +65,9 @@ MODEL_TYPE_ALIASES = {
     "dinov2": "dinov2",
     "dino2": "dinov2",
     "franca": "franca",
+    "simdinov2": "simdinov2",
+    "simdino2": "simdinov2",
+    "simdino_v2": "simdinov2",
     "dino": "dino",
     "dinov1": "dino",
     "dino1": "dino",
@@ -88,6 +94,8 @@ MODEL_TYPE_PREFIXES = {
     "capi": ["capi_"],
     "dinov2": ["dinov2_"],
     "franca": ["franca_"],
+    # "simdinov2_" cannot collide with "dinov2_", which anchors at the start.
+    "simdinov2": ["simdinov2_"],
     # "dino_" cannot collide with "dinov2_", but keep DINOv2 first regardless.
     "dino": ["dino_"],
     "ibot": ["ibot_"],
@@ -128,6 +136,8 @@ def infer_model_type(model_name: str) -> str | None:
     'data2vec'
     >>> infer_model_type("franca_vitl14")
     'franca'
+    >>> infer_model_type("simdinov2_vitb16")
+    'simdinov2'
     >>> infer_model_type("dino_vitb16")
     'dino'
     >>> infer_model_type("ibot_vitl16")
@@ -171,8 +181,8 @@ def load_pretrained_model(
     ----------
     model_type : str
         Type of model to load. One of: 'mae', 'data2vec', 'capi', 'dinov2',
-        'franca', 'dino', 'ibot', 'msn', 'ijepa', 'mocov3', 'vicreg', 'byol',
-        'timm', 'torchvision'.
+        'franca', 'simdinov2', 'dino', 'ibot', 'msn', 'ijepa', 'mocov3',
+        'vicreg', 'byol', 'timm', 'torchvision'.
     model_name : str
         Name of the model variant (e.g., 'vit_base', 'vit_large', 'vit_huge').
     img_size : int, default=224
@@ -205,6 +215,7 @@ def load_pretrained_model(
     >>> model, pretraining_info = load_pretrained_model('capi', 'vitl14_in1k', img_size=224)
     >>> model, pretraining_info = load_pretrained_model('dinov2', 'vitl14', img_size=224)
     >>> model, pretraining_info = load_pretrained_model('franca', 'vitl14', img_size=224)
+    >>> model, pretraining_info = load_pretrained_model('simdinov2', 'vitb16', img_size=224)
     """
     # Normalize model type
     model_type = model_type.lower()
@@ -245,6 +256,15 @@ def load_pretrained_model(
         )
     elif model_type == "dinov2":
         model, config = load_dinov2_model(
+            model_name=model_name,
+            img_size=img_size,
+            drop_path=drop_path,
+            global_pool=global_pool,
+            device=device,
+            download=download,
+        )
+    elif model_type == "simdinov2":
+        model, config = load_simdinov2_model(
             model_name=model_name,
             img_size=img_size,
             drop_path=drop_path,
@@ -385,6 +405,7 @@ def get_available_models(model_type=None):
         "capi": list(capi_models.keys()),
         "dinov2": list(dinov2_models.keys()),
         "franca": list(franca_models.keys()),
+        "simdinov2": list(simdinov2_models.keys()),
         "dino": list(dino_models.keys()),
         "ibot": list(ibot_models.keys()),
         "msn": list(msn_models.keys()),

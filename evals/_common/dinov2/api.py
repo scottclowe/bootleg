@@ -2,8 +2,14 @@
 API for loading DINOv2 pretrained models.
 
 DINOv2 models are Vision Transformers trained with self-supervised learning.
-Official models are trained on LVD-142M, unofficial ImageNet-1k models are
-also supported from the SimDINO repository.
+The official models are trained on LVD-142M and served through torch.hub. Two
+unofficial ImageNet-1k models are also supported: the DINOv2 baselines the
+SimDINO authors trained for comparison, released from their repository. Those
+are in the SimDINO checkpoint format and carry four register tokens, so they are
+loaded through :mod:`evals._common.simdinov2`, which owns that format.
+
+This module also holds the shared architecture builder for the family, since
+SimDINOv2's backbone is upstream DINOv2's.
 
 References
 ----------
@@ -15,15 +21,25 @@ References
 
 import logging
 import os
+import sys
+from functools import partial
 from inspect import getsourcefile
 
 import torch
 import torch.nn as nn
 
+from ..downloads import download_gdrive_weights
+
 logger = logging.getLogger(__name__)
 
 DINOV2_SOURCE_DIR = os.path.dirname(os.path.abspath(getsourcefile(lambda: 0)))
 DEFAULT_CACHE = os.path.join(DINOV2_SOURCE_DIR, ".cache")
+
+# The upstream DINOv2 source, fetched and cached by torch.hub. Every model in
+# this family -- and the SimDINO family, which reuses the same architecture --
+# is an instance of its DinoVisionTransformer.
+DINOV2_HUB_REPO = "facebookresearch/dinov2"
+DINOV2_HUB_DIR_NAME = "facebookresearch_dinov2_main"
 
 # DINOv2 pretrained model URLs
 # https://github.com/facebookresearch/dinov2
@@ -40,20 +56,26 @@ model_name_to_url = {
     "dinov2_vitb14_reg": f"{_BASE_URL}/dinov2_vitb14/dinov2_vitb14_reg4_pretrain.pth",
     "dinov2_vitl14_reg": f"{_BASE_URL}/dinov2_vitl14/dinov2_vitl14_reg4_pretrain.pth",
     "dinov2_vitg14_reg": f"{_BASE_URL}/dinov2_vitg14/dinov2_vitg14_reg4_pretrain.pth",
-    # Unofficial models - ImageNet-1k pretrained (SimDINO, Google Drive)
-    # https://github.com/RobinWu218/SimDINO
-    "dinov2_vitb16_in1k": "https://drive.google.com/uc?id=1QZpUkC_yX2V9rWqHW3qLTFfvD6BUqyN_",
-    "dinov2_vitl16_in1k": "https://drive.google.com/uc?id=1p-cUWNShnZEFBJ_mnw77HnvCFIV0FthN",
 }
+
+# Unofficial models - ImageNet-1k pretrained. These are the DINOv2 baselines the
+# SimDINO authors trained to compare against, released from their repository and
+# in their checkpoint format, so they are loaded by the simdinov2 module.
+# https://github.com/RobinWu218/SimDINO
+model_name_to_gdrive_id = {
+    "dinov2_vitb16_in1k": "1QZpUkC_yX2V9rWqHW3qLTFfvD6BUqyN_",
+    "dinov2_vitl16_in1k": "1p-cUWNShnZEFBJ_mnw77HnvCFIV0FthN",
+}
+
+model_name_to_url.update(
+    {name: f"https://drive.google.com/file/d/{file_id}/view" for name, file_id in model_name_to_gdrive_id.items()}
+)
 
 # Model weight filenames for caching
-model_name_to_weights = {
-    "dinov2_vitb16_in1k": "dinov2_vitb16_in1k.pth",
-    "dinov2_vitl16_in1k": "dinov2_vitl16_in1k.pth",
-}
+model_name_to_weights = {name: f"{name}.pth" for name in model_name_to_gdrive_id}
 
 # Models that require Google Drive download
-GDRIVE_MODELS = {"dinov2_vitb16_in1k", "dinov2_vitl16_in1k"}
+GDRIVE_MODELS = set(model_name_to_gdrive_id)
 
 # Model configurations
 MODEL_CONFIGS = {
@@ -98,91 +120,120 @@ MODEL_CONFIGS = {
 }
 
 
-def _download_from_gdrive(url, output_path):
+def ensure_dinov2_source(download=True):
     """
-    Download a file from Google Drive using gdown.
+    Make the upstream DINOv2 source importable, fetching it via torch.hub if needed.
+
+    ``torch.hub.list`` downloads and caches the repository without building a
+    model, which is all that is wanted here: the SimDINO-family loaders need the
+    ``DinoVisionTransformer`` class, not a throwaway set of random weights.
 
     Parameters
     ----------
-    url : str
-        Google Drive URL (format: https://drive.google.com/uc?id=FILE_ID).
-    output_path : str
-        Local path to save the downloaded file.
+    download : bool, default=True
+        Whether fetching the repository is permitted. If False and it is not
+        already cached, a FileNotFoundError is raised.
 
     Returns
     -------
-    bool
-        True if download succeeded, False otherwise.
+    str
+        Path to the cached ``facebookresearch/dinov2`` checkout.
     """
-    try:
-        import gdown
-    except ImportError:
-        print(
-            "ERROR: gdown is required to download SimDINO checkpoints from Google Drive.\n"
-            "Install it with: pip install gdown\n"
-            f"Or manually download from: {url}\n"
-            f"And save to: {output_path}"
-        )
-        return False
+    source_dir = os.path.join(torch.hub.get_dir(), DINOV2_HUB_DIR_NAME)
 
-    print(f"Downloading from Google Drive to {output_path}...")
-    try:
-        gdown.download(url, output_path, quiet=False, fuzzy=True)
-        return True
-    except Exception as e:
-        print(f"Failed to download from Google Drive: {e}")
-        print(f"Please manually download from: {url}")
-        print(f"And save to: {output_path}")
-        return False
+    if not os.path.isdir(source_dir):
+        is_distributed = torch.distributed.is_available() and torch.distributed.is_initialized()
+        rank = torch.distributed.get_rank() if is_distributed else 0
+        if not download:
+            raise FileNotFoundError(
+                f"The DINOv2 source is not cached at {source_dir}. Set download=True, or run "
+                f"`python -c \"import torch; torch.hub.list('{DINOV2_HUB_REPO}', trust_repo=True)\"` "
+                "on a machine with internet access."
+            )
+        if rank == 0:
+            logger.info(f"Fetching the DINOv2 source from {DINOV2_HUB_REPO} into {source_dir}")
+            torch.hub.list(DINOV2_HUB_REPO, trust_repo=True)
+        if is_distributed:
+            torch.distributed.barrier()
+
+    if not os.path.isdir(source_dir):
+        raise FileNotFoundError(f"DINOv2 source not found: {source_dir}")
+
+    if source_dir not in sys.path:
+        sys.path.insert(0, source_dir)
+    return source_dir
 
 
-def _convert_simdino_state_dict(state_dict):
+def build_dinov2_vit(
+    embed_dim,
+    depth,
+    num_heads,
+    patch_size,
+    img_size,
+    num_register_tokens=0,
+    init_values=1.0e-5,
+    interpolate_antialias=False,
+    interpolate_offset=0.1,
+    download=True,
+):
     """
-    Convert SimDINO state dict to match DINOv2 format.
+    Build an untrained upstream ``DinoVisionTransformer``.
 
-    SimDINO checkpoints have:
-    - 'backbone.' prefix on all encoder weights
-    - Staged block structure: 'blocks.{stage}.{absolute_block}' instead of 'blocks.{n}'
-    - Extra keys like 'dino_head.*' and 'register_tokens' which we skip
+    Used for the checkpoints that are not served by DINOv2's own torch.hub
+    entrypoints -- the SimDINO repository's ImageNet-1k models -- which share
+    this architecture but ship only weights.
 
     Parameters
     ----------
-    state_dict : dict
-        Original state dict from SimDINO checkpoint.
+    embed_dim, depth, num_heads, patch_size : int
+        Architecture geometry.
+    img_size : int
+        The resolution the checkpoint was *pretrained* at, not the evaluation
+        resolution. It fixes the size of ``pos_embed``, which must match the
+        checkpoint exactly; other resolutions are handled at forward time by
+        ``interpolate_pos_encoding``, exactly as for the official models.
+    num_register_tokens : int, default=0
+        Number of register tokens the checkpoint was trained with.
+    init_values : float, default=1e-5
+        LayerScale init. Only whether it is truthy matters (that decides whether
+        the ``ls1``/``ls2`` parameters exist); the value is overwritten on load.
+    interpolate_antialias : bool, default=False
+    interpolate_offset : float, default=0.1
+        Position-embedding interpolation behaviour, which differs between DINOv2
+        generations. Inert while evaluating at the pretraining resolution.
+    download : bool, default=True
+        Whether fetching the DINOv2 source is permitted.
 
     Returns
     -------
-    dict
-        Converted state dict compatible with DINOv2 model.
+    nn.Module
+        An untrained ``DinoVisionTransformer`` with flat (unchunked) blocks,
+        matching the layout of the official torch.hub models.
     """
-    import re
+    ensure_dinov2_source(download=download)
 
-    new_state_dict = {}
-    # Pattern to match staged blocks: blocks.{stage}.{absolute_block}.xxx
-    block_pattern = re.compile(r"blocks\.(\d+)\.(\d+)\.")
+    from dinov2.layers import MemEffAttention
+    from dinov2.layers import NestedTensorBlock as Block
+    from dinov2.models.vision_transformer import DinoVisionTransformer
 
-    for key, value in state_dict.items():
-        new_key = key
-
-        # Remove 'backbone.' prefix if present
-        if new_key.startswith("backbone."):
-            new_key = new_key[9:]
-
-        # Skip DINO head and other training-specific keys
-        if new_key.startswith("dino_head.") or new_key == "register_tokens" or new_key == "mask_token":
-            continue
-
-        # Convert staged blocks format to DINOv2's single-chunk format
-        # SimDINO: blocks.{stage}.{absolute_block}.xxx -> DINOv2: blocks.0.{absolute_block}.xxx
-        # DINOv2 uses block_chunks=1 by default, so all blocks are in blocks[0]
-        match = block_pattern.search(new_key)
-        if match:
-            absolute_block = match.group(2)  # Use the absolute block index
-            new_key = block_pattern.sub(f"blocks.0.{absolute_block}.", new_key)
-
-        new_state_dict[new_key] = value
-
-    return new_state_dict
+    return DinoVisionTransformer(
+        img_size=img_size,
+        patch_size=patch_size,
+        embed_dim=embed_dim,
+        depth=depth,
+        num_heads=num_heads,
+        mlp_ratio=4,
+        init_values=init_values,
+        block_fn=partial(Block, attn_class=MemEffAttention),
+        ffn_layer="mlp",
+        # block_chunks=0 gives a flat blocks ModuleList, as the official hub
+        # entrypoints use. Every model in the family then indexes its blocks the
+        # same way, which the per-block feature extractors rely on.
+        block_chunks=0,
+        num_register_tokens=num_register_tokens,
+        interpolate_antialias=interpolate_antialias,
+        interpolate_offset=interpolate_offset,
+    )
 
 
 class DINOv2Wrapper(nn.Module):
@@ -211,6 +262,12 @@ class DINOv2Wrapper(nn.Module):
         self.num_heads = model.num_heads
         self.num_register_tokens = getattr(model, "num_register_tokens", 0)
         self.num_prefix_tokens = 1 + self.num_register_tokens  # CLS + registers
+        # DinoVisionTransformer declares neither of these, and inferring them
+        # from timm's attributes finds no registers -- which would leave the
+        # register tokens in the patch-average readout. Declare them, in this
+        # repo's naming, so the eval-side geometry helpers read them directly.
+        self.num_cls_tokens = 1
+        self.num_reg_tokens = self.num_register_tokens
 
     def forward(self, x):
         """
@@ -375,101 +432,31 @@ def load_pretrained_model(
     is_gdrive_model = model_name in GDRIVE_MODELS
 
     if is_gdrive_model:
-        # Handle SimDINO ImageNet-1k models from Google Drive
-        # These require manual download and weight loading
+        # These are the SimDINO repository's own DINOv2 baselines, so they are
+        # in the SimDINO checkpoint format (an EMA `teacher` with `backbone.`
+        # keys and chunked blocks) rather than the official pretrain format.
+        # Imported here rather than at module level because the simdinov2 module
+        # imports this one for the shared architecture builder.
+        from ..simdinov2.api import SIMDINO_REPO_ARCH, load_simdino_repo_checkpoint
 
-        # Determine cache path
         cache_dir = pretrained_dir if pretrained_dir else DEFAULT_CACHE
-        os.makedirs(cache_dir, exist_ok=True)
-        weights_filename = model_name_to_weights[model_name]
-        weights_path = os.path.join(cache_dir, weights_filename)
-
-        # Download if not cached
-        if not os.path.exists(weights_path):
-            if not download:
-                raise FileNotFoundError(
-                    f"Weights for '{model_name}' not found at {weights_path}. "
-                    "Set download=True to download from Google Drive."
-                )
-            url = model_name_to_url[model_name]
-            success = _download_from_gdrive(url, weights_path)
-            if not success:
-                raise RuntimeError(f"Failed to download weights for '{model_name}' from Google Drive.")
-
-        # Create model architecture using torch.hub (without pretrained weights)
-        # Map to the base architecture name
-        if "vitb16" in model_name:
-            hub_model_name = "dinov2_vitb14"  # Use vitb14 architecture as template
-        elif "vitl16" in model_name:
-            hub_model_name = "dinov2_vitl14"  # Use vitl14 architecture as template
-        else:
-            raise ValueError(f"Unknown SimDINO model architecture: {model_name}")
-
-        # Load base architecture from hub, then modify for patch_size=16
-        # We need to instantiate the model directly since patch_size differs
-        try:
-            # Import the DINOv2 model class from torch.hub cache
-            dinov2_hub = torch.hub.load(
-                "facebookresearch/dinov2",
-                hub_model_name,
-                pretrained=False,
-                trust_repo=True,
-            )
-        except Exception as e:
-            raise RuntimeError(f"Failed to load DINOv2 architecture from PyTorch Hub: {e}") from e
-
-        # The hub model has patch_size=14, but SimDINO uses patch_size=16
-        # We need to rebuild with correct patch_size
-        # Access the DinoVisionTransformer class from the loaded hub
-        hub_path = torch.hub.get_dir()
-        import sys
-
-        dinov2_path = os.path.join(hub_path, "facebookresearch_dinov2_main")
-        if dinov2_path not in sys.path:
-            sys.path.insert(0, dinov2_path)
-
-        from dinov2.models.vision_transformer import DinoVisionTransformer
-
-        # Create model with correct patch_size and layer scale enabled
-        # SimDINO uses layer scale (ls1.gamma, ls2.gamma in checkpoint)
-        model = DinoVisionTransformer(
-            img_size=img_size,
-            patch_size=patch_size,
-            embed_dim=model_config["embed_dim"],
-            depth=model_config["depth"],
-            num_heads=model_config["num_heads"],
-            mlp_ratio=4,
-            init_values=1e-5,  # Enable layer scale
-            block_fn=dinov2_hub.blocks[0].__class__,
-            num_register_tokens=0,
-            interpolate_antialias=False,
-            interpolate_offset=0.1,
+        weights_path = os.path.join(cache_dir, model_name_to_weights[model_name])
+        download_gdrive_weights(
+            model_name_to_gdrive_id[model_name],
+            weights_path,
+            download=download,
+            description=model_name,
         )
 
-        # Load weights
-        print(f"Loading weights from {weights_path}")
-        checkpoint = torch.load(weights_path, map_location="cpu", weights_only=False)
-
-        # Handle different checkpoint formats
-        if "state_dict" in checkpoint:
-            state_dict = checkpoint["state_dict"]
-        elif "model" in checkpoint:
-            state_dict = checkpoint["model"]
-        elif "teacher" in checkpoint:
-            state_dict = checkpoint["teacher"]
-        else:
-            state_dict = checkpoint
-
-        # Convert state dict keys
-        state_dict = _convert_simdino_state_dict(state_dict)
-
-        # Load weights (strict=False to handle any minor mismatches)
-        missing, unexpected = model.load_state_dict(state_dict, strict=False)
-        if missing:
-            logger.warning(f"Missing keys when loading weights: {missing}")
-        if unexpected:
-            logger.warning(f"Unexpected keys when loading weights: {unexpected}")
-
+        model = load_simdino_repo_checkpoint(
+            weights_path,
+            model_config,
+            model_name=model_name,
+            download=download,
+        )
+        # Trained in the SimDINO repo, whose default config gives every model
+        # four register tokens -- including these DINOv2 baselines.
+        num_reg_tokens = SIMDINO_REPO_ARCH["num_register_tokens"]
         dataset_name = "ImageNet-1k"
     else:
         # Load official model via PyTorch Hub
@@ -486,6 +473,7 @@ def load_pretrained_model(
                 ) from e
             raise RuntimeError(f"Failed to load DINOv2 model '{model_name}' from PyTorch Hub: {e}") from e
 
+        num_reg_tokens = 4 if has_registers else 0
         dataset_name = "LVD-142M"
 
     # Signal to other ranks that download is complete
@@ -508,7 +496,7 @@ def load_pretrained_model(
         "model_name": model_name,
         "patch_size": patch_size,
         "cls_tokens": 1,
-        "reg_tokens": 4 if has_registers else 0,
+        "reg_tokens": num_reg_tokens,
         "use_rope": False,
         "use_layer_scale": True,  # DINOv2 uses layer scale
         "dataset_name": dataset_name,
