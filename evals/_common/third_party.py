@@ -10,6 +10,7 @@ Supports:
 - DINO (v1) models from Meta
 - iBOT models from ByteDance
 - MSN (Masked Siamese Networks) models from Meta
+- I-JEPA models from Meta (the official ViT-H/ViT-g releases)
 - MoCo v3 models from Meta
 - VICReg models from Meta
 - BYOL models from DeepMind (converted from JAX)
@@ -33,6 +34,8 @@ from .franca.api import load_pretrained_model as load_franca_model
 from .franca.api import model_name_to_url as franca_models
 from .ibot.api import load_pretrained_model as load_ibot_model
 from .ibot.api import model_name_to_url as ibot_models
+from .ijepa.api import load_pretrained_model as load_ijepa_model
+from .ijepa.api import model_name_to_url as ijepa_models
 from .mae.api import load_pretrained_model as load_mae_model
 from .mae.api import model_name_to_url as mae_models
 from .mocov3.api import load_pretrained_model as load_mocov3_model
@@ -64,6 +67,8 @@ MODEL_TYPE_ALIASES = {
     "dino1": "dino",
     "ibot": "ibot",
     "msn": "msn",
+    "ijepa": "ijepa",
+    "i-jepa": "ijepa",
     "mocov3": "mocov3",
     "moco_v3": "mocov3",
     "moco-v3": "mocov3",
@@ -87,6 +92,8 @@ MODEL_TYPE_PREFIXES = {
     "dino": ["dino_"],
     "ibot": ["ibot_"],
     "msn": ["msn_"],
+    # The last two are the upstream filename stems, which carry no method name.
+    "ijepa": ["ijepa_", "in1k-vit.", "in22k-vit."],
     "mocov3": ["mocov3_", "moco_v3_", "moco-v3_"],
     "vicreg": ["vicreg_"],
     "byol": ["byol_"],
@@ -127,6 +134,10 @@ def infer_model_type(model_name: str) -> str | None:
     'ibot'
     >>> infer_model_type("msn_vitb16")
     'msn'
+    >>> infer_model_type("ijepa_vith14_in1k")
+    'ijepa'
+    >>> infer_model_type("IN1K-vit.h.14-300e")
+    'ijepa'
     >>> infer_model_type("mocov3_vits16")
     'mocov3'
     >>> infer_model_type("vicreg_resnet50")
@@ -160,8 +171,8 @@ def load_pretrained_model(
     ----------
     model_type : str
         Type of model to load. One of: 'mae', 'data2vec', 'capi', 'dinov2',
-        'franca', 'dino', 'ibot', 'msn', 'mocov3', 'vicreg', 'byol', 'timm',
-        'torchvision'.
+        'franca', 'dino', 'ibot', 'msn', 'ijepa', 'mocov3', 'vicreg', 'byol',
+        'timm', 'torchvision'.
     model_name : str
         Name of the model variant (e.g., 'vit_base', 'vit_large', 'vit_huge').
     img_size : int, default=224
@@ -174,6 +185,10 @@ def load_pretrained_model(
         Device to load model on.
     download : bool, default=True
         Whether to download weights if not present.
+    checkpoint_key : str, default="target_encoder"
+        Which entry of the released checkpoint to load. Only consulted by the
+        families that ship more than one backbone per file ('data2vec',
+        'ijepa'); ignored by the rest.
 
     Returns
     -------
@@ -273,6 +288,16 @@ def load_pretrained_model(
             device=device,
             download=download,
         )
+    elif model_type == "ijepa":
+        model, config = load_ijepa_model(
+            model_name=model_name,
+            img_size=img_size,
+            drop_path=drop_path,
+            global_pool=global_pool,
+            device=device,
+            download=download,
+            checkpoint_key=checkpoint_key,
+        )
     elif model_type == "mocov3":
         model, config = load_mocov3_model(
             model_name=model_name,
@@ -363,6 +388,7 @@ def get_available_models(model_type=None):
         "dino": list(dino_models.keys()),
         "ibot": list(ibot_models.keys()),
         "msn": list(msn_models.keys()),
+        "ijepa": list(ijepa_models.keys()),
         "mocov3": list(mocov3_models.keys()),
         "vicreg": list(vicreg_models.keys()),
         "byol": list(byol_models.keys()),

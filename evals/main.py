@@ -27,7 +27,10 @@ parser.add_argument("--pretrained-checkpoint", type=str, help="path to pretraine
 parser.add_argument(
     "--third-party-checkpoint",
     type=str,
-    help="load a third-party checkpoint (e.g., 'dinov2', 'mae', 'capi', 'data2vec', or 'True' to auto-infer from name)",
+    help=(
+        "load a third-party checkpoint (e.g., 'dinov2', 'mae', 'capi', 'data2vec', 'ijepa',"
+        " or 'True' to auto-infer from name)"
+    ),
 )
 parser.add_argument(
     "--vtab-dataset",
