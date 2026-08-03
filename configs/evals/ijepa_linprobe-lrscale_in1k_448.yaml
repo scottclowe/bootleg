@@ -37,6 +37,14 @@ optimization:
   trust_coefficient: 0.001
   lr_scaling: linear              # reference LRs x batch/256, as in ijepa_linprobe-lrscale_in1k.yaml
   lr_ref_batch_size: 256
+  # Gradient accumulation, if 16384/world_size images will not fit. Sets the
+  # per-GPU batch that has to fit in memory, leaving the effective batch (and so
+  # the LR scaling above) alone. Portable across world sizes, unlike accum_steps.
+  # Uncomment and size to the GPU: at 448px the cat4 readout alone holds
+  # ~8 MB/image for a ViT-H (789 tokens x 4 x 1280 in bf16), on top of the
+  # encoder forward. Exact for the `lin` heads; the `bn` heads then normalize
+  # over the micro-batch rather than the full 16384 (the run warns).
+  # micro_batch_size: 256
 probe:
   readouts: [avg, cls]            # avg = I-JEPA's patch-average; cls auto-dropped if no CLS token
   representations: [last, cat4]   # last block output + concat of last 4 block outputs

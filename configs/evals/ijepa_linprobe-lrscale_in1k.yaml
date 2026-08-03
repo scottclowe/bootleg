@@ -26,6 +26,11 @@ optimization:
   trust_coefficient: 0.001
   lr_scaling: linear              # <-- the only difference from ijepa_linprobe_in1k.yaml
   lr_ref_batch_size: 256
+  # Gradient accumulation, if 16384/world_size images will not fit. Names the
+  # per-GPU batch that has to fit in memory and leaves the effective batch (and
+  # so the LR scaling above) alone; equivalently, set accum_steps. Exact for the
+  # `lin` heads; the `bn` heads then normalize over the micro-batch (run warns).
+  # micro_batch_size: 256
 probe:
   readouts: [avg, cls]            # avg = I-JEPA's patch-average; cls auto-dropped if no CLS token
   representations: [last, cat4]   # last block output + concat of last 4 block outputs
