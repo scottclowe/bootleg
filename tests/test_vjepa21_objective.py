@@ -3,10 +3,13 @@ Tests for the V-JEPA 2.1 objective components (arXiv:2603.14482).
 
 The dense predictive loss adds a context-token output head to the predictor and weights each context
 token by 1/sqrt(d_min), its distance to the nearest predicted token. The deep self-supervision fuses
-several encoder layers into the predictor through per-level LayerNorms and an MLP. The references
-here are transcribed from upstream ``facebookresearch/vjepa2`` at commit
-``204698b45b3712590f06245fbfba32d3be539812`` (``app/vjepa_2_1/models/utils/masks_dist.py`` and
-``app/vjepa_2_1/models/predictor.py``).
+several encoder layers into the predictor through per-level LayerNorms and an MLP. The image masking
+predicts the union of 10 blocks from its complement, and the RoPE splits each head into thirds per axis.
+The references here are transcribed from upstream ``facebookresearch/vjepa2`` at commit
+``204698b45b3712590f06245fbfba32d3be539812`` (``app/vjepa_2_1/models/utils/masks_dist.py``,
+``app/vjepa_2_1/models/predictor.py``, ``app/vjepa_2_1/models/utils/modules.py``); the mask statistics
+are compared against upstream's own ``src/masks/multiseq_multiblock3d.py`` when ``VJEPA2_REPO`` points
+at a clone.
 """
 
 import pytest
@@ -15,6 +18,7 @@ import torch
 from src.helper import init_model
 from src.masks.multiblock import MaskCollator
 from src.masks.utils import mask_distance_weights
+from src.masks.vjepa import MaskCollator as VJEPAMaskCollator
 from src.models import vision_transformer as vit_models
 
 EMBED_DIM = 192  # vit_tiny
@@ -207,3 +211,90 @@ def test_context_head_rejects_other_predictors():
             pred_type="cross_attention",
             pred_context_head=True,
         )
+
+
+def vjepa_collator(seed=0, **kwargs):
+    return VJEPAMaskCollator(input_size=224, patch_size=PATCH_SIZE, world_size=1, rank=0, seed=seed, **kwargs)
+
+
+def test_vjepa_masks_are_complementary_blocks():
+    batch = [(torch.zeros(3, 224, 224), 0) for _ in range(8)]
+    _, masks_enc, masks_pred = vjepa_collator()(batch)
+    assert len(masks_enc) == len(masks_pred) == 1
+    enc, pred = masks_enc[0], masks_pred[0]
+    assert enc.shape[0] == pred.shape[0] == len(batch)
+    for e, p in zip(enc, pred):
+        assert len(set(e.tolist()) & set(p.tolist())) == 0
+    # Truncation only trims each mask to the shortest in the batch, so together they cover nearly all tokens
+    assert enc.shape[1] + pred.shape[1] <= (224 // PATCH_SIZE) ** 2
+    assert enc.shape[1] > 0
+
+
+def test_vjepa_masks_reproducible():
+    batch = [(torch.zeros(3, 224, 224), 0) for _ in range(4)]
+    a = vjepa_collator(seed=3)(batch)
+    b = vjepa_collator(seed=3)(batch)
+    torch.testing.assert_close(a[1][0], b[1][0])
+    torch.testing.assert_close(a[2][0], b[2][0])
+
+
+def load_upstream_mask_generator():
+    """Upstream's _MaskGenerator, from a vjepa2 clone at VJEPA2_REPO, if one is available."""
+    import importlib.util
+    import os
+
+    path = os.path.join(os.environ.get("VJEPA2_REPO", ""), "src/masks/multiseq_multiblock3d.py")
+    if not os.environ.get("VJEPA2_REPO") or not os.path.isfile(path):
+        pytest.skip("set VJEPA2_REPO to a facebookresearch/vjepa2 clone to compare against upstream")
+    spec = importlib.util.spec_from_file_location("upstream_vjepa_masks", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module._MaskGenerator
+
+
+def test_vjepa_masks_match_upstream_statistics():
+    _MaskGenerator = load_upstream_mask_generator()
+    torch.manual_seed(0)
+    # The img_mask config of configs/train_2_1/vitb16/pretrain-256px-16f.yaml, on one frame (tubelet 1)
+    upstream = _MaskGenerator(
+        crop_size=(224, 224),
+        num_frames=1,
+        spatial_patch_size=(16, 16),
+        temporal_patch_size=1,
+        spatial_pred_mask_scale=(0.15, 0.15),
+        temporal_pred_mask_scale=(1.0, 1.0),
+        aspect_ratio=(0.75, 1.5),
+        npred=10,
+    )
+    ours = vjepa_collator()
+    batch = [(torch.zeros(3, 1, 1), 0) for _ in range(16)]
+    n_ours, n_upstream = [], []
+    for _ in range(200):
+        n_ours.append(ours(batch)[2][0].shape[1])
+        n_upstream.append(upstream(len(batch))[1].shape[1])
+    n_ours, n_upstream = torch.tensor(n_ours).float(), torch.tensor(n_upstream).float()
+    # Prediction-mask length after truncation to the batch minimum: ~109 of 196 tokens at batch size 16
+    assert abs(n_ours.mean() - n_upstream.mean()) < 2.0
+    assert abs(n_ours.std() - n_upstream.std()) < 2.0
+
+
+@pytest.mark.parametrize("head_dim", [16, 32, 64])
+def test_vjepa_rope_frequencies(head_dim):
+    """Rows and columns each get 2 * ((head_dim // 3) // 2) channels at upstream's frequencies."""
+    from src.models.utils.pos_embs import make_rope_embed
+
+    grid = (5, 7)
+    emb_sin, emb_cos = make_rope_embed(dim=head_dim * 2, num_heads=2, method="vjepa", grid_size=grid)
+    emb_sin, emb_cos = emb_sin[0], emb_cos[0]
+    assert emb_sin.shape == (grid[0] * grid[1], head_dim // 2)
+
+    n_axis = 2 * ((head_dim // 3) // 2)  # upstream RoPEAttention h_dim == w_dim
+    F = n_axis // 2
+    omega = 1.0 / 10000 ** (torch.arange(F) / F)  # upstream rotate_queries_or_keys, D = n_axis
+    rows = torch.arange(grid[0]).repeat_interleave(grid[1])
+    cols = torch.arange(grid[1]).repeat(grid[0])
+    angles = torch.cat([rows[:, None] * omega, cols[:, None] * omega], dim=-1)
+    torch.testing.assert_close(emb_sin[:, : 2 * F], angles.sin())
+    torch.testing.assert_close(emb_cos[:, : 2 * F], angles.cos())
+    # Everything else, including the frame third of an image, is left unrotated
+    assert (emb_sin[:, 2 * F :] == 0).all() and (emb_cos[:, 2 * F :] == 1).all()
