@@ -1,5 +1,4 @@
-# Cumulative walkthrough from Bootleg to V-JEPA 2.1, rung 1 of 8.
-# Components applied so far: ctxloss.
+# Bootleg + V-JEPA 2.1's dense predictive (context) loss, and nothing else.
 data:
   batch_size: 2048
   root_path: ~/datasets/

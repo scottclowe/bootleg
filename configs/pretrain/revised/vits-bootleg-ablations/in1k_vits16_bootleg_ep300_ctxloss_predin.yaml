@@ -1,5 +1,5 @@
-# Cumulative walkthrough from Bootleg to V-JEPA 2.1, rung 2 of 8.
-# Components applied so far: ctxloss, predin.
+# Bootleg + both V-JEPA 2.1 objective additions: the dense context loss and the multi-level
+# predictor input. With _ctxloss and _predin this completes a 2x2 against the Bootleg base.
 data:
   batch_size: 2048
   root_path: ~/datasets/

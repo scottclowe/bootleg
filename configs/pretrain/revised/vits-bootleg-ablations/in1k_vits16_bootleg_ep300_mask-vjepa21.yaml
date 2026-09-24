@@ -1,6 +1,7 @@
-# Cumulative walkthrough from Bootleg to V-JEPA 2.1, rung 5 of 8.
-# Components applied so far: ctxloss, predin, levels, l1, mask.
-# mask replaces multiblock masking wholesale, so its multiblock-only keys are dropped.
+# Bootleg + V-JEPA 2.1's image masking only (the union of 10 blocks of 15% is predicted from its
+# complement), in place of Bootleg's multiblock masking, whose multiblock-only keys are dropped.
+# As upstream, masks are truncated to the shortest in the per-GPU batch, so the context size
+# depends on the per-GPU batch: ~25 of 196 tokens at 256 images per GPU.
 data:
   batch_size: 2048
   root_path: ~/datasets/
@@ -22,10 +23,10 @@ logging:
   use_wandb: true
   checkpoint_freq: 50
 mask:
-  strategy: vjepa  # delta (mask 1/4)
-  num_blocks: 10  # delta (mask 2/4)
-  spatial_scale: [0.15, 0.15]  # delta (mask 3/4)
-  aspect_ratio: [0.75, 1.5]  # delta (mask 4/4)
+  strategy: vjepa  # delta
+  num_blocks: 10  # delta
+  spatial_scale: [0.15, 0.15]  # delta
+  aspect_ratio: [0.75, 1.5]  # delta
   patch_size: 16
 meta:
   seed: 2000
@@ -41,20 +42,15 @@ meta:
   cls_tokens: 1
   reg_tokens: 4
   pred_reg_tokens: 4
-  targets:  # delta (levels 1/2)
-  - 'block2.out'
-  - 'block5.out'
-  - 'block8.out'
+  targets:
+  - 'block0.out'
+  - 'block3.out'
+  - 'block7.out'
   - 'block11.out'
-  pred_input_layers:  # delta (predin; levels 2/2)
-  - 'block2.out'
-  - 'block5.out'
-  - 'block8.out'
-  - 'final'
   target_standardization: layer_norm
   multitarget_standardization: false
 optimization:
-  loss: l1_loss  # delta (l1)
+  loss: mse_loss_no_forward
   optimizer: AdamW
   optimizer_betas: [0.9, 0.95]
   ema: [0.9985]
@@ -67,8 +63,5 @@ optimization:
   start_lr: 0.0001
   warmup: 69
   weight_decay: 0.05
-  context_loss_weight: 0.5  # delta (ctxloss 1/3)
-  context_loss_warmup: [15, 30]  # delta (ctxloss 2/3; upstream ramps over 5-10% of training)
-  context_loss_distance_weighting: true  # delta (ctxloss 3/3)
 knn_monitor:
   enabled: true
