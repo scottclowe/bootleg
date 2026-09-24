@@ -1006,6 +1006,11 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
         if loss_name == "mse_loss_no_forward":
             dummy_loss = MSELossNoForward.apply(z, h)
             if dist.is_initialized() and world_size > 1:
+                # BUG (kept deliberately, for consistency with existing runs): unlike AllReduce, whose backward
+                # passes gradients through unscaled, this scales each rank's gradient by 1/world_size before DDP
+                # averages them, so the final gradient is 1/world_size of the true one. AdamW is nearly invariant
+                # to this, but terms added to dummy_loss (e.g. the CLS loss) and gradient-clipping thresholds are
+                # effectively world_size times larger relative to this loss. Do not change the relative weights.
                 dummy_loss = dummy_loss / world_size
             if compute_components:
                 with torch.no_grad():
@@ -1088,9 +1093,9 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
         start, end = context_loss_warmup[0] * ipe, context_loss_warmup[1] * ipe
         return context_loss_weight * min(max((step - start) / (end - start), 0.0), 1.0)
 
-    # MSELossNoForward's dummy loss is scaled by 1/world_size (see generalized_loss_fn), so the gradient of
-    # the main loss is too. Apply the same scale to the context loss, so its weight is relative to the main
-    # loss as in V-JEPA 2.1.
+    # MSELossNoForward's dummy loss is scaled by 1/world_size (a kept bug, see generalized_loss_fn), so the
+    # gradient of the main loss is too. Apply the same scale to the context loss, so its weight is relative to
+    # the main loss as in V-JEPA 2.1.
     context_loss_grad_scale = 1.0 / world_size if loss_name == "mse_loss_no_forward" and world_size > 1 else 1.0
 
     # Initialize gradient history for AutoClip (restore from checkpoint if available)
