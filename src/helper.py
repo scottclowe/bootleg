@@ -202,6 +202,8 @@ def init_model(
     pred_residual=True,
     pred_input_dropout=0.1,
     pred_mask_noise_std=0.0,
+    pred_input_layers=None,
+    pred_context_head=False,
     cls_tokens=0,
     reg_tokens=0,
     pred_reg_tokens=None,
@@ -281,6 +283,13 @@ def init_model(
         pred_factory = pred_factory_map[pred_type]
 
         predictor_kwargs = {}
+        if pred_input_layers or pred_context_head:
+            if pred_type != "transformer":
+                raise NotImplementedError(
+                    f"pred_input_layers and pred_context_head need pred_type='transformer', not {pred_type!r}"
+                )
+            predictor_kwargs["input_layers"] = pred_input_layers
+            predictor_kwargs["context_head"] = pred_context_head
         if pred_type == "cross_attention":
             predictor_kwargs["self_attn"] = pred_self_attn
             if not pred_weight_fm:

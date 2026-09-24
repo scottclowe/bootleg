@@ -73,13 +73,28 @@ class VisionTransformerPredictor(nn.Module):
         layer_scale_init_values=1e-5,
         use_sdpa=True,
         mask_noise_std=0.0,
+        input_layers=None,
+        context_head=False,
     ):
         super().__init__()
         self.embed_dim = embed_dim
         self.predictor_embed_dim = predictor_embed_dim
         self.target_dim = target_dim = target_dim or embed_dim
         self.mask_noise_std = mask_noise_std
-        self.predictor_embed = nn.Linear(embed_dim, predictor_embed_dim, bias=True)
+        # Multi-level input, as in V-JEPA 2.1's deep self-supervision (arXiv:2603.14482): the
+        # encoder's outputs at several depths are each layer-normed, concatenated along channels,
+        # and fused down to the predictor width by an MLP.
+        self.input_layers = list(input_layers) if input_layers else None
+        if self.input_layers and len(self.input_layers) > 1:
+            self.input_norms = nn.ModuleList([norm_layer(embed_dim) for _ in self.input_layers])
+            self.predictor_embed = nn.Sequential(
+                nn.Linear(embed_dim * len(self.input_layers), embed_dim, bias=True),
+                nn.GELU(),
+                nn.Linear(embed_dim, predictor_embed_dim, bias=True),
+            )
+        else:
+            self.input_norms = None
+            self.predictor_embed = nn.Linear(embed_dim, predictor_embed_dim, bias=True)
         self.mask_token = nn.Parameter(torch.zeros(num_target_groups, 1, predictor_embed_dim))
         self.num_global_targets = num_global_targets
         if num_global_targets > 0:
@@ -140,6 +155,14 @@ class VisionTransformerPredictor(nn.Module):
         if num_target_groups == 1:
             self.predictor_norm = predictor_norm
             self.predictor_proj = predictor_proj
+        # Separate output head for the context (visible) tokens, used by V-JEPA 2.1's dense
+        # predictive loss. It shares predictor_norm with the masked-token head, as upstream does.
+        if context_head:
+            if num_target_groups != 1:
+                raise NotImplementedError("context_head is not supported with multiple target groups.")
+            self.predictor_proj_context = nn.Linear(predictor_embed_dim, target_dim, bias=True)
+        else:
+            self.predictor_proj_context = None
         # --
         assert prefix_tokens >= 0
         self.num_prefix_tokens = prefix_tokens
@@ -212,6 +235,15 @@ class VisionTransformerPredictor(nn.Module):
 
         if not isinstance(masks_y, list):
             masks_y = [masks_y]
+
+        # -- fuse multi-level encoder outputs, if given
+        if self.input_layers is not None:
+            if isinstance(x, dict):
+                x = [x[k] for k in self.input_layers]
+            if self.input_norms is not None:
+                x = torch.cat([norm(xi) for norm, xi in zip(self.input_norms, x)], dim=-1)
+            else:
+                x = x[0]
 
         # -- Batch Size
         num_enc_masks = len(masks_x)
@@ -304,6 +336,12 @@ class VisionTransformerPredictor(nn.Module):
             y = torch.cat([head_i(y_i) for head_i, y_i in zip(self.predictor_heads, y)], dim=0)
         else:
             y = self.predictor_proj(self.predictor_norm(y))
+
+        if self.predictor_proj_context is not None:
+            # -- predictions at the context tokens, shaped (num_pred_masks * num_enc_masks * B, Nx, D)
+            y_context = xy[:, -(Nx + Ny) : -Ny]
+            y_context = self.predictor_proj_context(self.predictor_norm(y_context))
+            return y, y_context
 
         return y
 
@@ -635,10 +673,11 @@ class MultiPredictor(nn.Module):
         self.target_dim = sum(p.target_dim for p in self.predictors)
 
     def forward(self, x, masks_x, masks_y, num_prefix_tokens=None):
-        return torch.cat(
-            [p(x, masks_x, masks_y, num_prefix_tokens=num_prefix_tokens) for p in self.predictors],
-            dim=-1,
-        )
+        outs = [p(x, masks_x, masks_y, num_prefix_tokens=num_prefix_tokens) for p in self.predictors]
+        if isinstance(outs[0], tuple):
+            # Each sub-predictor also returned context-token predictions
+            return tuple(torch.cat(o, dim=-1) for o in zip(*outs))
+        return torch.cat(outs, dim=-1)
 
 
 class VisionTransformer(nn.Module):

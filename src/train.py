@@ -56,7 +56,7 @@ from src.masks.cyclic import MaskCollator as CyclicMaskCollator
 from src.masks.inverseblock import MaskCollator as InverseBlockMaskCollator
 from src.masks.multiblock import MaskCollator as MBMaskCollator
 from src.masks.random import MaskCollator as RandomMaskCollator
-from src.masks.utils import apply_masks
+from src.masks.utils import apply_masks, mask_distance_weights
 from src.transforms import make_galileo_transforms, make_transforms
 from src.utils.checkpoint import safe_torch_save
 from src.utils.diagnostics import log_gpu_diagnostics
@@ -124,6 +124,8 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
     pred_residual = args["meta"]["pred_residual"] = args["meta"].get("pred_residual", True)
     pred_input_dropout = args["meta"]["pred_input_dropout"] = args["meta"].get("pred_input_dropout", 0.1)
     pred_mask_noise_std = args["meta"]["pred_mask_noise_std"] = args["meta"].get("pred_mask_noise_std", 0.0)
+    # Encoder layers fed to the predictor, fused by an MLP (V-JEPA 2.1 multi-level predictor). None: final only
+    pred_input_layers = args["meta"]["pred_input_layers"] = args["meta"].get("pred_input_layers", None)
     zero_init_mask_tokens = args["meta"]["zero_init_mask_tokens"] = args["meta"].get("zero_init_mask_tokens", False)
     zero_init_teacher = args["meta"]["zero_init_teacher"] = args["meta"].get("zero_init_teacher", False)
     use_rope = args["meta"]["use_rope"] = args["meta"].get("use_rope", False)
@@ -308,6 +310,21 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
         "clip_grad_autoclip_history", 1000
     )
     cls_loss_weight = args["optimization"]["cls_loss_weight"] = args["optimization"].get("cls_loss_weight", 0.0)
+    # -- V-JEPA 2.1 dense predictive loss (arXiv:2603.14482): the predictor also predicts the teacher's
+    #    targets at the context (visible) tokens, weighted by context_loss_weight relative to the main loss.
+    context_loss_weight = args["optimization"]["context_loss_weight"] = args["optimization"].get(
+        "context_loss_weight", 0.0
+    )
+    # [start_epoch, end_epoch]: the weight is 0 until start_epoch, then ramps linearly to its full value at
+    # end_epoch. Upstream ramps over iterations 15k-30k of 300k, i.e. 5-10% of training. None: constant weight.
+    context_loss_warmup = args["optimization"]["context_loss_warmup"] = args["optimization"].get(
+        "context_loss_warmup", None
+    )
+    # Weight each context token by 1/sqrt(distance to the nearest predicted token), as upstream does
+    context_loss_distance_weighting = args["optimization"]["context_loss_distance_weighting"] = args[
+        "optimization"
+    ].get("context_loss_distance_weighting", True)
+    use_context_loss = context_loss_weight > 0
 
     # -- LOGGING
     folder = args["logging"]["folder"]
@@ -382,6 +399,22 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
             f"Per-group pred masks ({num_pred_masks // num_enc_masks}) must be divisible"
             f" by number of target groups ({num_target_groups})"
         )
+
+    if use_context_loss:
+        if not use_predictor:
+            raise ValueError("context_loss_weight > 0 requires use_predictor=True")
+        if num_target_groups != 1:
+            raise NotImplementedError("The context loss is not supported with multiple target groups.")
+        if num_enc_masks > 1 and mask_strategy != "inverseblock":
+            raise NotImplementedError("The context loss is not supported with multiple encoder masks.")
+        if paired_mask_groups:
+            raise NotImplementedError("The context loss is not supported with paired_mask_groups.")
+        if target_reg_tokens and reg_tokens > 0:
+            raise NotImplementedError("The context loss is not supported with target_reg_tokens.")
+        if context_loss_warmup is not None and not (
+            len(context_loss_warmup) == 2 and 0 <= context_loss_warmup[0] < context_loss_warmup[1]
+        ):
+            raise ValueError(f"context_loss_warmup must be [start_epoch, end_epoch], not {context_loss_warmup}")
 
     try:
         mp.set_start_method("spawn")
@@ -472,6 +505,8 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
         pred_residual=pred_residual,
         pred_input_dropout=pred_input_dropout,
         pred_mask_noise_std=pred_mask_noise_std,
+        pred_input_layers=pred_input_layers,
+        pred_context_head=use_context_loss,
         model_name=model_name,
         cls_tokens=cls_tokens,
         reg_tokens=reg_tokens,
@@ -501,6 +536,8 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
         enc_names = [f"block{i}.out" for i in range(len(encoder.blocks))]
         if pred_weight_fm_use_tok:
             enc_names = ["tokenize.out"] + enc_names
+    elif pred_input_layers:
+        enc_names = list(pred_input_layers)
 
     start_epoch = 0
     # -- load checkpoint to resume (need to know start_epoch now for seeding transforms)
@@ -1023,6 +1060,39 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
 
     loss_fn = partial(generalized_loss_fn, loss_name=loss_name)
 
+    def context_loss_fn(z_ctx, h_ctx, weights=None):
+        """
+        V-JEPA 2.1 context loss: the per-token loss at the context tokens, optionally weighted per token.
+
+        z_ctx is shaped (num_pred_masks, B, N_ctx, D); h_ctx is shaped (B, N_ctx, D) and is shared by
+        every prediction mask, since the context tokens are the same for each; weights, if given, is
+        shaped (num_pred_masks, B, N_ctx).
+        """
+        h_ctx = h_ctx.unsqueeze(0).expand_as(z_ctx)
+        if loss_name in ("mse_loss", "mse_loss_no_forward"):
+            loss_el = F.mse_loss(z_ctx, h_ctx, reduction="none")
+        elif loss_name == "l1+l2":
+            loss_el = 0.5 * (F.l1_loss(z_ctx, h_ctx, reduction="none") + F.mse_loss(z_ctx, h_ctx, reduction="none"))
+        else:
+            loss_el = getattr(F, loss_name)(z_ctx, h_ctx, reduction="none")
+        loss_tok = loss_el.float().mean(dim=-1)
+        if weights is not None:
+            # Not renormalized by the weights, as upstream: mean(w * loss), with w in (0, 1]
+            loss_tok = loss_tok * weights
+        return loss_tok.mean()
+
+    def context_loss_weight_at(step):
+        """Context loss weight at a global iteration, linearly ramped over context_loss_warmup epochs."""
+        if context_loss_warmup is None:
+            return context_loss_weight
+        start, end = context_loss_warmup[0] * ipe, context_loss_warmup[1] * ipe
+        return context_loss_weight * min(max((step - start) / (end - start), 0.0), 1.0)
+
+    # MSELossNoForward's dummy loss is scaled by 1/world_size (see generalized_loss_fn), so the gradient of
+    # the main loss is too. Apply the same scale to the context loss, so its weight is relative to the main
+    # loss as in V-JEPA 2.1.
+    context_loss_grad_scale = 1.0 / world_size if loss_name == "mse_loss_no_forward" and world_size > 1 else 1.0
+
     # Initialize gradient history for AutoClip (restore from checkpoint if available)
     if clip_grad_autoclip:
         grad_history = loaded_grad_history if loaded_grad_history is not None else []
@@ -1052,6 +1122,7 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
 
         loss_meter = AverageMeter()
         cls_loss_meter = AverageMeter()
+        ctx_loss_meter = AverageMeter()
         loss_component_meters = {k: AverageMeter() for k in u_target_names}
         activation_stat_meters = {}
         time_logging_meter = AverageMeter()
@@ -1279,10 +1350,15 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
                     if log_timings:
                         event_end_enc_fwd.record()
                     # -- Step 1.4. Forward pass of predictor (or direct matching if no predictor)
+                    pred_ctx = None
                     if predictor_ddp is not None:
                         pred = predictor_ddp(context, masks_enc, masks_pred)
+                        if use_context_loss:
+                            pred, pred_ctx = pred
                         if itr == 0:
                             logger.info(f"predictor output shape.....: {pred.shape}")
+                            if pred_ctx is not None:
+                                logger.info(f"predictor context shape....: {pred_ctx.shape}")
                     else:
                         # Data2Vec 2.0 style: direct matching without predictor
                         # Use encoder output at context positions for prediction
@@ -1296,6 +1372,30 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
                     dummy_loss, loss, loss_components, error_bounds, loss_async_handles = loss_fn(
                         pred, targets, compute_components=decompose_loss, h_individual=targets_individual
                     )
+
+                    # -- Step 1.5a. V-JEPA 2.1 context loss, on the predictions at the context tokens
+                    if use_context_loss:
+                        with torch.no_grad():
+                            # Teacher targets at the context tokens, standardized as the main targets are.
+                            # The context tokens are the same for every prediction mask, so prepare them once.
+                            targets_ctx, _ = prepare_targets(hs, masks_enc, masks_enc)
+                            ctx_weights = None
+                            if context_loss_distance_weighting:
+                                ctx_weights = torch.stack(
+                                    [mask_distance_weights(masks_enc[0], m, encoder.grid_size[1]) for m in masks_pred]
+                                )
+                        ctx_loss = context_loss_fn(
+                            pred_ctx.unflatten(0, (len(masks_pred), -1)), targets_ctx, ctx_weights
+                        )
+                        ctx_lambda = context_loss_weight_at(epoch * ipe + itr)
+                        dummy_loss = dummy_loss + (ctx_lambda * context_loss_grad_scale) * ctx_loss
+                        ctx_loss = ctx_loss.detach()
+                        if dist.is_initialized() and world_size > 1:
+                            ctx_loss = ctx_loss / world_size
+                            loss_async_handles.append(dist.all_reduce(ctx_loss, async_op=True))
+                        if itr == 0:
+                            logger.info(f"context targets shape......: {targets_ctx.shape}")
+                            logger.info(f"context loss weight........: {context_loss_weight} {context_loss_warmup}")
 
                     # -- Step 1.6. Auxiliary CLS loss
                     if cls_loss_weight > 0 and teacher_cls_avg is not None:
@@ -1433,6 +1533,8 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
                 loss_meter.update(loss)
             if cls_loss_weight > 0 and teacher_cls_avg is not None:
                 cls_loss_meter.update(float(cls_loss))
+            if use_context_loss:
+                ctx_loss_meter.update(float(ctx_loss))
             time_model_meter.update(etime_model)
             time_target_fwd_meter.update(etime_target_fwd)
             time_target_prep_meter.update(etime_target_prep)
@@ -1471,6 +1573,12 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
                         time_model_meter.avg,
                     )
                 )
+
+                if use_context_loss:
+                    logger.info(
+                        "[%d/%d, %5d/%5d] context loss: %.3f [weight: %.3f]"
+                        % (epoch + 1, num_epochs, itr, len(unsupervised_loader), ctx_loss_meter.avg, ctx_lambda)
+                    )
 
                 if grad_stats is not None:
                     logger.info(
@@ -1602,6 +1710,9 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
                         log_dict["Pretraining/stepwise/error/max"] = error_bounds[1]
                     if cls_loss_weight > 0 and cls_loss_meter.count > 0:
                         log_dict["Pretraining/stepwise/cls_loss"] = cls_loss_meter.val
+                    if use_context_loss:
+                        log_dict["Pretraining/stepwise/context_loss"] = ctx_loss_meter.val
+                        log_dict["Pretraining/stepwise/context_loss_weight"] = ctx_lambda
                     for k in u_target_names:
                         log_dict[f"Pretraining/stepwise/{loss_name_sh}/{k}"] = loss_component_meters[k].val
                     if itr <= log_freq and in_chans <= 3:
@@ -1698,6 +1809,7 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
                 "Pretraining/epochwise/throughput-per-gpu": throughput / world_size,
                 "Pretraining/epochwise/loss": loss_meter.avg,
                 **({"Pretraining/epochwise/cls_loss": cls_loss_meter.avg} if cls_loss_meter.count > 0 else {}),
+                **({"Pretraining/epochwise/context_loss": ctx_loss_meter.avg} if ctx_loss_meter.count > 0 else {}),
                 "Pretraining/epochwise/mask_enc_len": maskA_meter.avg,
                 "Pretraining/epochwise/mask_pred_len": maskB_meter.avg,
                 "Pretraining/epochwise/duration/dataloader": time_data_meter.sum,
