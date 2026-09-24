@@ -1,0 +1,78 @@
+# Cumulative walkthrough from Bootleg to V-JEPA 2.1, rung 8 of 8.
+# Components applied so far: ctxloss, predin, levels, l1, mask, tokens, rope, pred.
+# mask replaces multiblock masking wholesale, so its multiblock-only keys are dropped.
+# This is the V-JEPA 2.1 method (objective, masking, architecture) at Bootleg's training recipe:
+# optimizer, schedule, EMA, augmentation, 224px resolution and 300 epochs are all left at Bootleg's.
+data:
+  batch_size: 2048
+  root_path: ~/datasets/
+  image_folder: imagenet/
+  crop_size: 224
+  crop_scale: [0.35, 1.0]
+  interpolation: bicubic
+  color_jitter_strength: 0.0
+  use_color_distortion: false
+  use_gaussian_blur: false
+  use_horizontal_flip: true
+  num_workers: 24
+  pin_mem: true
+  use_multi_epochs_loader: ddp
+  persistent_workers: true
+logging:
+  folder: checkpoints_bootleg-ijepa/
+  write_tag: model
+  use_wandb: true
+  checkpoint_freq: 50
+mask:
+  strategy: vjepa  # delta (mask 1/4)
+  num_blocks: 10  # delta (mask 2/4)
+  spatial_scale: [0.15, 0.15]  # delta (mask 3/4)
+  aspect_ratio: [0.75, 1.5]  # delta (mask 4/4)
+  patch_size: 16
+meta:
+  seed: 2000
+  seeding_decorrelated: true
+  load_checkpoint: false
+  model_name: vit_small
+  pred_depth: 12  # delta (pred 1/3)
+  pred_emb_dim: 192
+  pred_attn_heads: 12  # delta (pred 2/3)
+  zero_init_mask_tokens: true  # delta (pred 3/3)
+  read_checkpoint: null
+  use_bfloat16: true
+  use_sdpa: true
+  use_rope: vjepa  # delta (rope)
+  cls_tokens: 0  # delta (tokens 1/3)
+  reg_tokens: 0  # delta (tokens 2/3)
+  pred_reg_tokens: 0  # delta (tokens 3/3)
+  targets:  # delta (levels 1/2)
+  - 'block2.out'
+  - 'block5.out'
+  - 'block8.out'
+  - 'block11.out'
+  pred_input_layers:  # delta (predin; levels 2/2)
+  - 'block2.out'
+  - 'block5.out'
+  - 'block8.out'
+  - 'final'
+  target_standardization: layer_norm
+  multitarget_standardization: false
+optimization:
+  loss: l1_loss  # delta (l1)
+  optimizer: AdamW
+  optimizer_betas: [0.9, 0.95]
+  ema: [0.9985]
+  debias_ema: false
+  epochs: 300
+  final_lr: 0.0001
+  final_weight_decay: 0.05
+  ipe_scale: 1.0
+  lr: 0.003
+  start_lr: 0.0001
+  warmup: 69
+  weight_decay: 0.05
+  context_loss_weight: 0.5  # delta (ctxloss 1/3)
+  context_loss_warmup: [15, 30]  # delta (ctxloss 2/3; upstream ramps over 5-10% of training)
+  context_loss_distance_weighting: true  # delta (ctxloss 3/3)
+knn_monitor:
+  enabled: true
