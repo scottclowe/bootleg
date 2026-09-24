@@ -141,6 +141,20 @@ def make_collator_from_config(config):
             rank=0,
             seed=seed,
         )
+    elif strategy == "vjepa":
+        from src.masks.vjepa import MaskCollator
+
+        collator = MaskCollator(
+            input_size=(crop_size, crop_size),
+            patch_size=patch_size,
+            num_blocks=mask_cfg.get("num_blocks", 10),
+            spatial_scale=mask_cfg.get("spatial_scale", (0.15, 0.15)),
+            aspect_ratio=mask_cfg.get("aspect_ratio", (0.75, 1.5)),
+            max_keep=mask_cfg.get("max_keep", None),
+            world_size=1,
+            rank=0,
+            seed=seed,
+        )
     else:
         raise ValueError(f"Unknown mask strategy: {strategy}")
 

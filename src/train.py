@@ -57,6 +57,7 @@ from src.masks.inverseblock import MaskCollator as InverseBlockMaskCollator
 from src.masks.multiblock import MaskCollator as MBMaskCollator
 from src.masks.random import MaskCollator as RandomMaskCollator
 from src.masks.utils import apply_masks, mask_distance_weights
+from src.masks.vjepa import MaskCollator as VJEPAMaskCollator
 from src.transforms import make_galileo_transforms, make_transforms
 from src.utils.checkpoint import safe_torch_save
 from src.utils.diagnostics import log_gpu_diagnostics
@@ -251,6 +252,15 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
         )
         cyclic_use_inverse_block = args["mask"]["use_inverse_block"] = args["mask"].get("use_inverse_block", True)
         cyclic_roll = args["mask"]["roll"] = args["mask"].get("roll", True)
+        num_enc_masks = 1
+        num_pred_masks = 1
+        paired_mask_groups = False
+    elif mask_strategy == "vjepa":
+        # V-JEPA 2.1 image masking: the union of num_blocks blocks is predicted, the complement is context
+        vjepa_num_blocks = args["mask"]["num_blocks"] = args["mask"].get("num_blocks", 10)
+        vjepa_spatial_scale = args["mask"]["spatial_scale"] = args["mask"].get("spatial_scale", (0.15, 0.15))
+        vjepa_aspect_ratio = args["mask"]["aspect_ratio"] = args["mask"].get("aspect_ratio", (0.75, 1.5))
+        vjepa_max_keep = args["mask"]["max_keep"] = args["mask"].get("max_keep", None)
         num_enc_masks = 1
         num_pred_masks = 1
         paired_mask_groups = False
@@ -616,6 +626,18 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
             log_uniform_aspect_ratio=cyclic_log_uniform_aspect_ratio,
             use_inverse_block=cyclic_use_inverse_block,
             roll=cyclic_roll,
+            world_size=world_size,
+            rank=seed_offset,
+            seed=global_seed,
+        )
+    elif mask_strategy == "vjepa":
+        mask_collator = VJEPAMaskCollator(
+            input_size=crop_size,
+            patch_size=patch_size,
+            num_blocks=vjepa_num_blocks,
+            spatial_scale=vjepa_spatial_scale,
+            aspect_ratio=vjepa_aspect_ratio,
+            max_keep=vjepa_max_keep,
             world_size=world_size,
             rank=seed_offset,
             seed=global_seed,
