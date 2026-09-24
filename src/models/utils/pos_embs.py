@@ -105,10 +105,12 @@ def make_axial_rope_3d(
     T: int = 1,
     p_zero_freqs: float = 0.0,
     use_depth_axis=True,
+    dim_per_axis=None,
 ):
     ndim = 3 if use_depth_axis else 2
-    s_dim = math.floor(p_zero_freqs * head_dim)
-    dim_per_axis = (head_dim - s_dim) // ndim
+    if dim_per_axis is None:
+        s_dim = math.floor(p_zero_freqs * head_dim)
+        dim_per_axis = (head_dim - s_dim) // ndim
     dim_per_axis = int(2 * (dim_per_axis // 2))  # Ensure even; dim_per_axis = 2F
     d_dim = 0 if not use_depth_axis else dim_per_axis
     h_dim = dim_per_axis
@@ -235,6 +237,22 @@ def make_rope_embed(dim: int, num_heads: int, method: str, grid_size: tuple[int,
             use_depth_axis=False,
             **kwargs,
         )  # shaped 2 x (num_patches, dim / (2 * num_heads))
+        emb_sin, emb_cos = emb_sin.unsqueeze(0), emb_cos.unsqueeze(0)
+    elif method == "vjepa":
+        # V-JEPA 2/2.1 3D RoPE (upstream RoPEAttention) applied to a single frame: the head is split into
+        # thirds of 2 * ((head_dim // 3) // 2) channels for the frame, row and column axes, and the rest is
+        # left unrotated. The frame index of an image is 0, so its third is unrotated too, leaving rows and
+        # columns a third each (vs a half each for axial2d), at the same per-axis frequencies as upstream.
+        if T > 1:
+            raise ValueError("The 'vjepa' RoPE method is only implemented for single-frame inputs.")
+        emb_sin, emb_cos = make_axial_rope_3d(
+            head_dim=head_dim,
+            grid_size=grid_size,
+            T=T,
+            use_depth_axis=False,
+            dim_per_axis=head_dim // 3,
+            **kwargs,
+        )
         emb_sin, emb_cos = emb_sin.unsqueeze(0), emb_cos.unsqueeze(0)
     elif method == "goldengate2d":
         if T > 1:
