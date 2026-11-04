@@ -101,7 +101,7 @@ from evals._common.third_party import load_pretrained_model as load_third_party_
 from evals.image_classification_frozen.eval import DEFAULT_NORMALIZATION, run_one_epoch
 from evals.image_classification_ijepa.lars import LARS
 from src.datasets.image_dataset import make_image_dataloader
-from src.knn import _extract_layers_with_hooks, _resolve_forward_layers
+from src.knn import _extract_layers_with_hooks, _find_blocks, _resolve_forward_layers
 from src.utils.checkpoint import safe_torch_save
 from src.utils.distributed import init_distributed
 from src.utils.logging import CSVLogger
@@ -162,9 +162,7 @@ def _encoder_geometry(encoder):
     the ``cls`` readout entirely.
     """
     inner = getattr(encoder, "model", encoder)
-    blocks = getattr(encoder, "blocks", None)
-    if blocks is None:
-        blocks = getattr(inner, "blocks", None)
+    blocks = _find_blocks(encoder)
     if blocks is None:
         raise ValueError(
             f"Cannot determine encoder depth: {type(encoder).__name__} exposes no .blocks"

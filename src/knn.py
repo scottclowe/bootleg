@@ -160,6 +160,24 @@ def _resolve_forward_layers(model):
     return None
 
 
+def _find_blocks(model):
+    """Return the transformer block list of a (possibly wrapped) ViT, or None.
+
+    Looks at ``model.blocks``, then ``model.model.blocks`` (third-party wrappers
+    that hold an inner module), then ``model.model.encoder.blocks``: CAPI's
+    ``EncoderDecoder`` keeps its ViT trunk in ``.encoder`` (with a separate
+    ``.decoder``), and its wrapper deliberately exposes no ``blocks`` of its own.
+    """
+    blocks = getattr(model, "blocks", None)
+    if blocks is not None:
+        return blocks
+    inner = getattr(model, "model", model)
+    blocks = getattr(inner, "blocks", None)
+    if blocks is not None:
+        return blocks
+    return getattr(getattr(inner, "encoder", None), "blocks", None)
+
+
 def _extract_layers_with_hooks(model, imgs, target_layers):
     """Extract per-layer outputs via forward hooks, for models without ``forward_layers``.
 
@@ -184,7 +202,7 @@ def _extract_layers_with_hooks(model, imgs, target_layers):
         return hook
 
     inner = getattr(model, "model", model)
-    blocks = getattr(inner, "blocks", None)
+    blocks = _find_blocks(inner)
     norm = getattr(inner, "norm", None)
 
     for layer in target_layers:
