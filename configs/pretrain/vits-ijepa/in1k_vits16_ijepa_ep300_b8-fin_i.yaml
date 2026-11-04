@@ -64,3 +64,4 @@ optimization:
   start_lr: 0.0002
   warmup: 40
   weight_decay: 0.04
+  wd_exclude_tokens: false  # pinned: tokens (predictor mask_token) were weight-decayed when the rest of this family ran (pre-42f3cf4)

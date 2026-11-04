@@ -400,6 +400,7 @@ def init_opt(
     ipe_scale=1.25,
     total_batch_size=2048,
     opt_betas_scale_bs=False,
+    wd_exclude_tokens=True,
 ):
     warmup_mode_wd = warmup_mode_lr if warmup_mode_wd is None else warmup_mode_wd
     if ema_warmup is None:
@@ -412,30 +413,19 @@ def init_opt(
     # Optimizer schedule
     # Parameter group order must be: enc_wd, pred_wd, enc_no_wd, pred_no_wd
     # This interleaved order is required for backward compatibility with checkpoints
-    param_groups = [
-        {
-            "params": (
-                p
-                for n, p in encoder.named_parameters()
-                if ("bias" not in n) and ("token" not in n) and (len(p.shape) != 1)
-            )
-        },
-    ]
+    # Biases and 1-D params (norms) are never weight-decayed. Token params (CLS, registers, mask tokens)
+    # are excluded too unless wd_exclude_tokens=False, which restores the grouping used before 2025-12-10
+    # (42f3cf4), as in upstream I-JEPA: there, multi-dim tokens such as the predictor mask_token were decayed.
+
+    def no_wd(n, p):
+        return ("bias" in n) or (len(p.shape) == 1) or (wd_exclude_tokens and "token" in n)
+
+    param_groups = [{"params": (p for n, p in encoder.named_parameters() if not no_wd(n, p))}]
     if predictor is not None:
-        param_groups.append(
-            {
-                "params": (
-                    p
-                    for n, p in predictor.named_parameters()
-                    if ("bias" not in n) and ("token" not in n) and (len(p.shape) != 1)
-                )
-            }
-        )
+        param_groups.append({"params": (p for n, p in predictor.named_parameters() if not no_wd(n, p))})
     param_groups.append(
         {
-            "params": (
-                p for n, p in encoder.named_parameters() if ("bias" in n) or ("token" in n) or (len(p.shape) == 1)
-            ),
+            "params": (p for n, p in encoder.named_parameters() if no_wd(n, p)),
             "WD_exclude": True,
             "weight_decay": 0,
         }
@@ -443,9 +433,7 @@ def init_opt(
     if predictor is not None:
         param_groups.append(
             {
-                "params": (
-                    p for n, p in predictor.named_parameters() if ("bias" in n) or ("token" in n) or (len(p.shape) == 1)
-                ),
+                "params": (p for n, p in predictor.named_parameters() if no_wd(n, p)),
                 "WD_exclude": True,
                 "weight_decay": 0,
             }

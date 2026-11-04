@@ -291,6 +291,8 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
     opt_name = args["optimization"]["optimizer"] = args["optimization"].get("optimizer", "AdamW")
     opt_betas = args["optimization"]["optimizer_betas"] = args["optimization"].get("optimizer_betas", (0.9, 0.999))
     opt_betas_scale_bs = args["optimization"].get("optimizer_betas_scale_bs", False)  # scale opt betas for batch size
+    # False restores the pre-2025-12-10 grouping that weight-decays multi-dim token params (e.g. predictor mask_token)
+    wd_exclude_tokens = args["optimization"]["wd_exclude_tokens"] = args["optimization"].get("wd_exclude_tokens", True)
     ipe_scale = args["optimization"]["ipe_scale"]  # scheduler scale factor (def: 1.0)
     wd_ref = float(args["optimization"]["weight_decay"])
     wd_start = args["optimization"].get("wd_start", args["optimization"].get("start_weight_decay", None))
@@ -720,6 +722,7 @@ def main(args, resume_preempt=False, timeout=None, fork_path=None):
         use_grad_scaler=use_grad_scaler,
         total_batch_size=total_batch_size,
         opt_betas_scale_bs=opt_betas_scale_bs,
+        wd_exclude_tokens=wd_exclude_tokens,
     )
 
     # -- load checkpoint state dicts
