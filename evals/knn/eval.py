@@ -56,7 +56,12 @@ from evals._common.third_party import load_pretrained_model as load_third_party_
 from evals.ood_detection.feature_extraction import get_layer_names_for_model
 from evals.scaffold import check_time_and_requeue
 from src.datasets.image_dataset import make_image_dataloader
-from src.knn import extract_features, knn_classify, make_knn_eval_transform
+from src.knn import (
+    _get_num_cls_tokens,
+    extract_features,
+    knn_classify,
+    make_knn_eval_transform,
+)
 from src.utils.checkpoint import safe_torch_save
 from src.utils.diagnostics import log_gpu_diagnostics
 from src.utils.distributed import init_distributed
@@ -83,7 +88,7 @@ def _infer_embed_dim(encoder):
 
 def _expected_pool_names(encoder):
     """Pool names that ``_pool_features`` will produce for this encoder."""
-    num_cls = getattr(encoder, "num_cls_tokens", 0)
+    num_cls = _get_num_cls_tokens(encoder)
     if num_cls > 0:
         return ["patch_avg", "cls"]
     return ["patch_avg"]
@@ -304,7 +309,10 @@ def _estimate_layer_groups(
     override=None,
     safety_factor=0.5,
     fallback_overhead_bytes=48 * 1024**3,
-    bytes_per_element=2,
+    # Features are L2-normalised float32 (F.normalize runs in fp32 even under
+    # bf16 autocast), so 4 bytes/element. The old value of 2 halved the
+    # estimate, which OOM'd ViT-B all-blocks at 120 GB once CLS was pooled too.
+    bytes_per_element=4,
     device=None,
 ):
     """Split ``target_layers`` into groups sized to fit per-rank CPU RAM.

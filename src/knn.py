@@ -107,14 +107,50 @@ class _CachedLoader:
         return len(self._batches)
 
 
+def _get_num_cls_tokens(model):
+    """Get number of CLS tokens from a native, wrapped, or bare third-party ViT.
+
+    Native ViTs and the timm/torchvision wrappers declare ``num_cls_tokens``.
+    Bare third-party modules (the ``mae``, ``data2vec`` and ``dinov2`` paths
+    return timm- or DINOv2-style ``VisionTransformer`` objects) do not, so fall
+    back to the presence of a ``cls_token`` parameter. Without this fallback the
+    CLS readout is silently dropped for those models.
+    """
+    inner = getattr(model, "model", None)
+    for m in (model, inner):
+        if m is not None and hasattr(m, "num_cls_tokens"):
+            return m.num_cls_tokens
+    for m in (model, inner):
+        if m is not None and getattr(m, "cls_token", None) is not None:
+            return 1
+    return 0
+
+
 def _get_num_prefix_tokens(model):
-    """Get number of prefix tokens (CLS + register) from a model."""
+    """Get number of prefix tokens (CLS + register) from a model.
+
+    Models that declare their geometry (``num_prefix_tokens``, or
+    ``num_cls_tokens`` + ``num_reg_tokens``) are used as declared. Only bare
+    third-party modules that declare neither fall back to their inner module and
+    to DINOv2's ``num_register_tokens``.
+    """
     num_prefix = getattr(model, "num_prefix_tokens", None)
     if num_prefix is not None:
         return num_prefix
-    num_cls = getattr(model, "num_cls_tokens", 0)
-    num_reg = getattr(model, "num_reg_tokens", 0)
-    return num_cls + num_reg
+    if hasattr(model, "num_cls_tokens"):
+        return model.num_cls_tokens + getattr(model, "num_reg_tokens", 0)
+    inner = getattr(model, "model", None)
+    if inner is not None and getattr(inner, "num_prefix_tokens", None) is not None:
+        return inner.num_prefix_tokens
+    num_reg = 0
+    for m in (model, inner):
+        if m is None:
+            continue
+        # Native/wrappers: num_reg_tokens; DINOv2: num_register_tokens.
+        num_reg = getattr(m, "num_reg_tokens", None) or getattr(m, "num_register_tokens", None) or 0
+        if num_reg:
+            break
+    return _get_num_cls_tokens(model) + num_reg
 
 
 def _pool_features(out, model):
@@ -135,7 +171,7 @@ def _pool_features(out, model):
     pooled : dict[str, torch.Tensor]
         {pool_name: features} where features are (B, D).
     """
-    num_cls = getattr(model, "num_cls_tokens", 0)
+    num_cls = _get_num_cls_tokens(model)
     num_prefix = _get_num_prefix_tokens(model)
     pooled = {}
     # Patch average (excluding CLS and register tokens)

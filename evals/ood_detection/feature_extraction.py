@@ -48,11 +48,11 @@ def get_layer_names_for_model(
 
     # Infer number of blocks
     if num_blocks is None:
-        blocks = None
-        if hasattr(encoder, "blocks"):
-            blocks = encoder.blocks
-        elif hasattr(encoder, "model") and hasattr(encoder.model, "blocks"):
-            blocks = encoder.model.blocks
+        # _find_blocks also resolves CAPI, whose trunk is at .model.encoder.blocks
+        # (without it CAPI's 24 blocks fall back to the 12-block default below).
+        from src.knn import _find_blocks
+
+        blocks = _find_blocks(encoder)
         if blocks is not None:
             # Detect layout from first element. Flat (ModuleList or Sequential
             # of Blocks — timm/MAE/data2vec) just uses len(blocks). DINOv2
