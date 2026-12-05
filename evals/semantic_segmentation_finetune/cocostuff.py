@@ -2,7 +2,8 @@
 COCO-Stuff 164k dataset loading for semantic segmentation.
 
 Uses local files; auto-downloads from official sources if not found.
-171 classes (80 things + 91 stuff) after remapping 12 invalid indices to ignore.
+171 classes (80 things + 91 stuff): stuffthingmaps pixel values 0-181 minus the 11 unannotated COCO
+thing categories; 255 (unlabeled) is ignored.
 Follows the same pattern as cityscapes.py.
 
 Supports copying data to node-local scratch (SLURM_TMPDIR) via per-split tar.gz
@@ -38,35 +39,223 @@ IMAGENET_MEAN = [0.485, 0.456, 0.406]
 IMAGENET_STD = [0.229, 0.224, 0.225]
 DEFAULT_NORMALIZATION = (IMAGENET_MEAN, IMAGENET_STD)
 
-# Mapping from raw stuffthingmap indices (0-182) to contiguous train IDs (0-170).
-# Raw index 0 = unlabeled -> 255 (ignore)
-# Raw indices 1-91 = things (80 valid COCO things + 11 unannotated)
-# Raw indices 92-182 = stuff (91 classes)
-# 11 unannotated thing indices that map to ignore:
-#   12 (street sign), 26 (hat), 29 (shoe), 30 (eye glasses),
-#   45 (plate), 66 (mirror), 68 (window), 69 (desk),
-#   71 (door), 83 (blender), 91 (hair brush)
-_UNANNOTATED_THINGS = {12, 26, 29, 30, 45, 66, 68, 69, 71, 83, 91}
+# The 182 COCO-Stuff label names in official order (labels.txt ids 1..182; id 0 is 'unlabeled'):
+# 91 COCO thing ids (1-91) followed by 91 stuff ids (92-182).
+# Source: https://github.com/nightrome/cocostuff/blob/master/labels.txt
+COCOSTUFF_LABEL_NAMES = (
+    "person",
+    "bicycle",
+    "car",
+    "motorcycle",
+    "airplane",
+    "bus",
+    "train",
+    "truck",
+    "boat",
+    "traffic light",
+    "fire hydrant",
+    "street sign",
+    "stop sign",
+    "parking meter",
+    "bench",
+    "bird",
+    "cat",
+    "dog",
+    "horse",
+    "sheep",
+    "cow",
+    "elephant",
+    "bear",
+    "zebra",
+    "giraffe",
+    "hat",
+    "backpack",
+    "umbrella",
+    "shoe",
+    "eye glasses",
+    "handbag",
+    "tie",
+    "suitcase",
+    "frisbee",
+    "skis",
+    "snowboard",
+    "sports ball",
+    "kite",
+    "baseball bat",
+    "baseball glove",
+    "skateboard",
+    "surfboard",
+    "tennis racket",
+    "bottle",
+    "plate",
+    "wine glass",
+    "cup",
+    "fork",
+    "knife",
+    "spoon",
+    "bowl",
+    "banana",
+    "apple",
+    "sandwich",
+    "orange",
+    "broccoli",
+    "carrot",
+    "hot dog",
+    "pizza",
+    "donut",
+    "cake",
+    "chair",
+    "couch",
+    "potted plant",
+    "bed",
+    "mirror",
+    "dining table",
+    "window",
+    "desk",
+    "toilet",
+    "door",
+    "tv",
+    "laptop",
+    "mouse",
+    "remote",
+    "keyboard",
+    "cell phone",
+    "microwave",
+    "oven",
+    "toaster",
+    "sink",
+    "refrigerator",
+    "blender",
+    "book",
+    "clock",
+    "vase",
+    "scissors",
+    "teddy bear",
+    "hair drier",
+    "toothbrush",
+    "hair brush",
+    "banner",
+    "blanket",
+    "branch",
+    "bridge",
+    "building-other",
+    "bush",
+    "cabinet",
+    "cage",
+    "cardboard",
+    "carpet",
+    "ceiling-other",
+    "ceiling-tile",
+    "cloth",
+    "clothes",
+    "clouds",
+    "counter",
+    "cupboard",
+    "curtain",
+    "desk-stuff",
+    "dirt",
+    "door-stuff",
+    "fence",
+    "floor-marble",
+    "floor-other",
+    "floor-stone",
+    "floor-tile",
+    "floor-wood",
+    "flower",
+    "fog",
+    "food-other",
+    "fruit",
+    "furniture-other",
+    "grass",
+    "gravel",
+    "ground-other",
+    "hill",
+    "house",
+    "leaves",
+    "light",
+    "mat",
+    "metal",
+    "mirror-stuff",
+    "moss",
+    "mountain",
+    "mud",
+    "napkin",
+    "net",
+    "paper",
+    "pavement",
+    "pillow",
+    "plant-other",
+    "plastic",
+    "platform",
+    "playingfield",
+    "railing",
+    "railroad",
+    "river",
+    "road",
+    "rock",
+    "roof",
+    "rug",
+    "salad",
+    "sand",
+    "sea",
+    "shelf",
+    "sky-other",
+    "skyscraper",
+    "snow",
+    "solid-other",
+    "stairs",
+    "stone",
+    "straw",
+    "structural-other",
+    "table",
+    "tent",
+    "textile-other",
+    "towel",
+    "tree",
+    "vegetable",
+    "wall-brick",
+    "wall-concrete",
+    "wall-other",
+    "wall-panel",
+    "wall-stone",
+    "wall-tile",
+    "wall-wood",
+    "water-other",
+    "waterdrops",
+    "window-blind",
+    "window-other",
+    "wood",
+)
+assert len(COCOSTUFF_LABEL_NAMES) == 182
 
-COCOSTUFF_LABEL_TO_TRAIN = {}
-train_id = 0
-for raw_id in range(183):
-    if raw_id == 0:
-        # unlabeled
-        COCOSTUFF_LABEL_TO_TRAIN[raw_id] = 255
-    elif 1 <= raw_id <= 91 and raw_id in _UNANNOTATED_THINGS:
-        # Unannotated thing classes
-        COCOSTUFF_LABEL_TO_TRAIN[raw_id] = 255
-    else:
-        COCOSTUFF_LABEL_TO_TRAIN[raw_id] = train_id
-        train_id += 1
-assert train_id == 171, f"Expected 171 valid classes, got {train_id}"
+# 11 COCO thing categories that were never annotated with segmentation masks. They keep their slot in the id space
+# but never occur, so they are not classes. (README, "Label Names & Indices".)
+_UNANNOTATED_THINGS = frozenset(
+    {"street sign", "hat", "shoe", "eye glasses", "plate", "mirror", "window", "desk", "door", "blender", "hair brush"}
+)
+
+# The stuffthingmaps PNGs we read are the "caffe-compatible" release: per the official README, "the pixel value in
+# the stuffthingmaps equals the label id in labels.txt minus 1, except for the 'unlabeled' class, which has id 0 in
+# labels.txt but pixel value 255". So pixel value p in 0..181 is COCOSTUFF_LABEL_NAMES[p], and 255 is unlabeled.
+# Dropping the unannotated pixel values {11, 25, 28, 29, 44, 65, 67, 68, 70, 82, 90} and packing the rest in order
+# gives the standard 171 train ids, identical to mmsegmentation's tools/dataset_converters/coco_stuff164k.py.
+# (Before 2026-12-05 this table was built in labels.txt's 1-based numbering, which ignored 'person' plus ten other
+# real classes and kept ten never-occurring slots.)
+COCOSTUFF_PIXEL_TO_TRAIN = {}
+COCOSTUFF_CLASSES = []
+for _pixel, _name in enumerate(COCOSTUFF_LABEL_NAMES):
+    if _name in _UNANNOTATED_THINGS:
+        continue
+    COCOSTUFF_PIXEL_TO_TRAIN[_pixel] = len(COCOSTUFF_CLASSES)
+    COCOSTUFF_CLASSES.append(_name)
+COCOSTUFF_CLASSES = tuple(COCOSTUFF_CLASSES)
+assert len(_UNANNOTATED_THINGS & set(COCOSTUFF_LABEL_NAMES)) == 11
+assert len(COCOSTUFF_CLASSES) == 171, f"Expected 171 valid classes, got {len(COCOSTUFF_CLASSES)}"
 
 # Build vectorized lookup table for fast remapping
 _REMAP_LUT = np.full(256, IGNORE_CLASS_INDEX, dtype=np.uint8)
-for _src, _dst in COCOSTUFF_LABEL_TO_TRAIN.items():
-    if 0 <= _src < 256:
-        _REMAP_LUT[_src] = _dst
+for _src, _dst in COCOSTUFF_PIXEL_TO_TRAIN.items():
+    _REMAP_LUT[_src] = _dst
 
 
 def _find_local_scratch():
@@ -398,7 +587,7 @@ class COCOStuff(Dataset):
         # Read mask as grayscale
         mask_np = cv2.imread(ann_path, cv2.IMREAD_GRAYSCALE)
 
-        # Remap raw stuffthingmap IDs to contiguous 0-170 train IDs
+        # Remap stuffthingmap pixel values (0-181, 255 = unlabeled) to contiguous 0-170 train IDs
         mask_np = _REMAP_LUT[mask_np]
 
         augmented = self.transform(image=image_np, mask=mask_np)
