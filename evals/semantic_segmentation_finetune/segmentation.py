@@ -49,6 +49,46 @@ class LinearSegmentationHead(nn.Module):
         return x
 
 
+class MLPSegmentationHead(nn.Module):
+    """Per-patch MLP segmentation head: LayerNorm -> Linear -> GELU -> Linear, applied to each patch token on its own.
+
+    Like ``LinearSegmentationHead`` it never mixes tokens (no attention), so whatever it decodes at sub-patch resolution
+    (``scale_factor > 1``) must be carried by the token itself; unlike it, that information need not be *linearly*
+    decodable. Comparing the two at matched ``scale_factor`` therefore separates "absent from the token" from "present
+    but nonlinear". ~0.8M params for ViT-S/ADE20K at scale_factor=1 with the default ``mlp_ratio=4``.
+    """
+
+    def __init__(self, n_cls, patch_size, d_encoder, num_prefix=1, scale_factor=1, mlp_ratio=4.0):
+        super().__init__()
+        self.patch_size = patch_size
+        self.n_cls = n_cls
+        self.num_prefix = num_prefix
+        self.scale_factor = scale_factor
+        self.hidden_dim = int(round(d_encoder * mlp_ratio))
+        self.norm = nn.LayerNorm(d_encoder)
+        self.fc1 = nn.Linear(d_encoder, self.hidden_dim)
+        self.act = nn.GELU()
+        self.fc2 = nn.Linear(self.hidden_dim, n_cls * scale_factor**2)
+        self.apply(init_weights)
+
+    @torch.jit.ignore
+    def no_weight_decay(self):
+        return set()
+
+    def forward(self, x, im_size):
+        H, W = im_size
+        GS = H // self.patch_size
+        if self.num_prefix > 0:
+            x = x[:, self.num_prefix :]
+        x = self.fc2(self.act(self.fc1(self.norm(x))))
+        s = self.scale_factor
+        if s > 1:
+            x = rearrange(x, "b (h w) (sh sw n) -> b n (h sh) (w sw)", h=GS, sh=s, sw=s)
+        else:
+            x = rearrange(x, "b (h w) n -> b n h w", h=GS)
+        return x
+
+
 class CosineSegmentationHead(nn.Module):
     """Cosine-similarity segmentation head with learnable class prototypes.
 

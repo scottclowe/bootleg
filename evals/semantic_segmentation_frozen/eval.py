@@ -318,6 +318,19 @@ def main(
             ckwargs["classifier_type"] = "Lin"
             ckwargs["classifier_type_sh"] = "Lin"
 
+        elif ctype == "MLP":
+            classifier = segmentation.MLPSegmentationHead(
+                n_cls=num_classes,
+                patch_size=patch_size,
+                d_encoder=encoder.embed_dim,
+                num_prefix=num_prefix,
+                scale_factor=scale_factor,
+                mlp_ratio=ckwargs.get("mlp_ratio", 4.0),
+            )
+            classifier_code = f"MLP({encoder.embed_dim}x{classifier.hidden_dim})"
+            ckwargs["classifier_type"] = "MLP"
+            ckwargs["classifier_type_sh"] = "MLP"
+
         elif ctype == "Cosine":
             classifier = segmentation.CosineSegmentationHead(
                 n_cls=num_classes,

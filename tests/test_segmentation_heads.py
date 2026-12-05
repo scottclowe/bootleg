@@ -6,6 +6,7 @@ from evals.semantic_segmentation_finetune.segmentation import (
     CosineSegmentationHead,
     LinearSegmentationHead,
     MaskTransformer,
+    MLPSegmentationHead,
 )
 
 # Test dimensions: ViT-S/16 with 512x512 input, ADE20K (150 classes), 5 prefix tokens
@@ -271,6 +272,51 @@ def test_pixel_shuffle_ordering_cosine():
                         f"At patch ({ph},{pw}) sub ({sh},{sw}): "
                         f"expected {expected} at grid[{row},{col}], got {actual}"
                     )
+
+
+# ============================================================
+# 8. MLP head: shapes, per-token independence, parameter count
+# ============================================================
+
+
+def test_mlp_shapes():
+    for s in (1, 2, 4):
+        head = MLPSegmentationHead(N_CLS, PATCH_SIZE, D, num_prefix=NUM_PREFIX, scale_factor=s)
+        out = head(make_input(), (H, W))
+        assert out.shape == (B, N_CLS, GS_H * s, GS_W * s), f"s={s}: got {out.shape}"
+
+
+def test_mlp_nonsquare():
+    h_ns, w_ns = 256, 512
+    gs_h, gs_w = h_ns // PATCH_SIZE, w_ns // PATCH_SIZE
+    x = torch.randn(B, gs_h * gs_w + NUM_PREFIX, D)
+    head = MLPSegmentationHead(N_CLS, PATCH_SIZE, D, num_prefix=NUM_PREFIX, scale_factor=2)
+    assert head(x, (h_ns, w_ns)).shape == (B, N_CLS, gs_h * 2, gs_w * 2)
+
+
+def test_mlp_tokens_independent():
+    """Perturbing one patch token (or a prefix token) changes only that patch's s x s output block."""
+    s = 4
+    head = MLPSegmentationHead(N_CLS, PATCH_SIZE, D, num_prefix=NUM_PREFIX, scale_factor=s).eval()
+    x = make_input()
+    ph, pw = 5, 7
+    x2 = x.clone()
+    x2[:, NUM_PREFIX + ph * GS_W + pw] += 1.0
+    x2[:, 0] += 1.0  # prefix tokens are dropped, so this must have no effect
+    with torch.no_grad():
+        diff = (head(x2, (H, W)) - head(x, (H, W))).abs().amax(dim=(0, 1))
+    changed = diff > 0
+    expected = torch.zeros_like(changed)
+    expected[ph * s : (ph + 1) * s, pw * s : (pw + 1) * s] = True
+    assert torch.equal(changed, expected), "MLP head mixed information across patch tokens"
+
+
+def test_mlp_param_count():
+    for s, ratio in ((1, 4.0), (4, 1.0)):
+        head = MLPSegmentationHead(N_CLS, PATCH_SIZE, D, num_prefix=NUM_PREFIX, scale_factor=s, mlp_ratio=ratio)
+        hid = int(round(D * ratio))
+        expected = 2 * D + (D * hid + hid) + (hid * N_CLS * s * s + N_CLS * s * s)
+        assert sum(p.numel() for p in head.parameters()) == expected
 
 
 # ============================================================
