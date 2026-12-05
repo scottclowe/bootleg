@@ -166,7 +166,9 @@ def main(
     lr_layer_decay = args_opt["lr_layer_decay"]
     use_grad_clipping = args_opt["use_grad_clipping"] = args_opt.get("use_grad_clipping", False)
     classifiers_kwargs = args_eval["classifiers"] = args_eval.get("classifiers", args_opt.get("multihead_kwargs"))
-    args_opt["lr_base_bs"] = LR_BASE_BATCH_SIZE
+    # lr = lr_ref * total_batch_size / lr_base_bs (MAE convention). Honour a configured base batch size; it used to be
+    # overwritten with the default.
+    lr_base_bs = args_opt["lr_base_bs"] = int(args_opt.get("lr_base_bs", LR_BASE_BATCH_SIZE))
 
     # -- ENCODER OVERWRITE ARGS
     drop_path_rate = args_eval["encoder"]["drop_path_rate"]
@@ -509,7 +511,7 @@ def main(
             classifier, weight_decay=ckwargs["wd_ref"], layer_decay=1.0, verbose=True
         )
 
-    lr_start = float(classifiers_kwargs[0]["lr_start"]) * total_batch_size / LR_BASE_BATCH_SIZE
+    lr_start = float(classifiers_kwargs[0]["lr_start"]) * total_batch_size / lr_base_bs
     optimizer = torch.optim.AdamW(param_groups, lr=lr_start)
     optimizers = [optimizer]
 
@@ -519,9 +521,9 @@ def main(
     for ckwargs in classifiers_kwargs:
         T_max = int(float(ckwargs["ipe_scale"]) * num_epochs * ipe)
         warmup_steps = float(ckwargs["warmup"]) * ipe
-        lr_start = float(ckwargs["lr_start"]) * total_batch_size / LR_BASE_BATCH_SIZE
-        lr_ref = float(ckwargs["lr_ref"]) * total_batch_size / LR_BASE_BATCH_SIZE
-        lr_final = float(ckwargs["lr_final"]) * total_batch_size / LR_BASE_BATCH_SIZE
+        lr_start = float(ckwargs["lr_start"]) * total_batch_size / lr_base_bs
+        lr_ref = float(ckwargs["lr_ref"]) * total_batch_size / lr_base_bs
+        lr_final = float(ckwargs["lr_final"]) * total_batch_size / lr_base_bs
         schedulers.append(
             WarmupCosineSchedule(
                 optimizer, T_max=T_max, warmup_steps=warmup_steps, lr_start=lr_start, lr_ref=lr_ref, lr_final=lr_final

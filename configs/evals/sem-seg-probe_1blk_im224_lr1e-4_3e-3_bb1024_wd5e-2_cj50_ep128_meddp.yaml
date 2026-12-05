@@ -17,7 +17,7 @@ data:
 optimization:
   num_epochs: 128
   batch_size: 64
-  lr_base_bs: 1024
+  lr_base_bs: 1024  # NB: the frozen probe ignored this before 2026-12-05; earlier runs of this config trained unscaled
   use_bfloat16: true
   label_smoothing: 0.0
 encoder:

@@ -152,6 +152,13 @@ def main(
     use_grad_scaler = args_opt["use_grad_scaler"] = args_opt.get("use_grad_scaler", use_grad_scaler_default)
     use_grad_clipping = args_opt["use_grad_clipping"] = args_opt.get("use_grad_clipping", False)
     classifiers_kwargs = args_eval["classifiers"] = args_eval.get("classifiers", args_opt.get("multihead_kwargs"))
+    # Optional MAE-style batch scaling: lr = lr_ref * total_batch_size / lr_base_bs. Without lr_base_bs the configured
+    # LRs are used as given (the frozen probe's historical behaviour). Until 2026-12-05 lr_base_bs was silently
+    # ignored here, so runs from configs that set it trained at the unscaled LRs.
+    lr_base_bs = args_opt.get("lr_base_bs")
+    lr_scale = 1.0 if lr_base_bs is None else total_batch_size / float(lr_base_bs)
+    if lr_base_bs is not None:
+        logger.info(f"Scaling classifier LRs by total_batch_size / lr_base_bs = {total_batch_size}/{lr_base_bs}")
 
     # -- ENCODER OVERWRITE ARGS
     drop_path_rate = args_eval["encoder"]["drop_path_rate"]
@@ -496,6 +503,7 @@ def main(
         iterations_per_epoch=ipe,
         num_epochs=num_epochs,
         use_grad_scaler=use_grad_scaler,
+        lr_scale=lr_scale,
     )
 
     criterion = torch.nn.CrossEntropyLoss(ignore_index=IGNORE_CLASS_INDEX)
@@ -734,7 +742,7 @@ def main(
         wandb.finish(exit_code=0)
 
 
-def init_opt(classifiers, iterations_per_epoch, opt_kwargs, num_epochs, use_grad_scaler=False):
+def init_opt(classifiers, iterations_per_epoch, opt_kwargs, num_epochs, use_grad_scaler=False, lr_scale=1.0):
     optimizers, schedulers, wd_schedulers, scalers = [], [], [], []
     if not use_grad_scaler:
         scalers = None
@@ -742,9 +750,9 @@ def init_opt(classifiers, iterations_per_epoch, opt_kwargs, num_epochs, use_grad
         param_groups = lr_decay.param_groups_lrd(c, weight_decay=kwargs["wd_ref"], layer_decay=1.0)
         for pg in param_groups:
             pg["mc_warmup_steps"] = int(float(kwargs.get("warmup")) * iterations_per_epoch)
-            pg["mc_lr_start"] = float(kwargs.get("lr_start"))
-            pg["mc_lr_ref"] = float(kwargs.get("lr_ref"))
-            pg["mc_lr_final"] = float(kwargs.get("lr_final"))
+            pg["mc_lr_start"] = float(kwargs.get("lr_start")) * lr_scale
+            pg["mc_lr_ref"] = float(kwargs.get("lr_ref")) * lr_scale
+            pg["mc_lr_final"] = float(kwargs.get("lr_final")) * lr_scale
             pg["mc_wd_ref"] = float(kwargs.get("wd_ref"))
             pg["mc_wd_final"] = float(kwargs.get("wd_final"))
         ipe_scale = float(kwargs.get("ipe_scale", 1.0))
