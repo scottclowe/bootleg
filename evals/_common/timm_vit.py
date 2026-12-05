@@ -96,7 +96,21 @@ class TimmViTWrapper(nn.Module):
         torch.Tensor
             Features of shape (B, num_tokens, D) or (B, D) depending on model.
         """
-        features = self.model.forward_features(x)
+        # Mirror timm's VisionTransformer.forward_features, but finish with ``self.norm`` rather than
+        # ``self.model.norm``. They are the same module unless the caller removed the final norm with
+        # ``encoder.norm = nn.Identity()``, which every eval's ``remove_final_norm`` does; calling
+        # ``self.model.forward_features`` would silently keep it.
+        features = self.model.patch_embed(x)
+        features = self.model._pos_embed(features)
+        features = self.model.patch_drop(features)
+        features = self.model.norm_pre(features)
+        if self.model.grad_checkpointing and not torch.jit.is_scripting():
+            from timm.models._manipulate import checkpoint_seq
+
+            features = checkpoint_seq(self.model.blocks, features)
+        else:
+            features = self.model.blocks(features)
+        features = self.norm(features)
 
         # Remove register tokens if requested (timm models typically don't have registers)
         if remove_reg_tokens and self.num_reg_tokens > 0:
@@ -162,9 +176,9 @@ class TimmViTWrapper(nn.Module):
             if layer_name in requested:
                 reps[layer_name] = x
 
-        # Final norm
-        if self.model.norm is not None:
-            x = self.model.norm(x)
+        # Final norm (``self.norm``, so that removing it with ``encoder.norm = nn.Identity()`` takes effect)
+        if self.norm is not None:
+            x = self.norm(x)
             if f"block{len(self.model.blocks)-1}.out.norm" in requested:
                 reps[f"block{len(self.model.blocks)-1}.out.norm"] = x
 

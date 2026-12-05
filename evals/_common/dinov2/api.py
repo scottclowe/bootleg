@@ -269,6 +269,11 @@ class DINOv2Wrapper(nn.Module):
         self.num_cls_tokens = 1
         self.num_reg_tokens = self.num_register_tokens
 
+        # Final norm, aliased but deliberately NOT registered as a submodule, so the state dict (and every saved
+        # checkpoint) is unchanged. ``encoder.norm = nn.Identity()`` -- what every eval's ``remove_final_norm`` does --
+        # then registers the Identity under this name and shadows the alias, and ``forward`` honours it.
+        object.__setattr__(self, "norm", model.norm)
+
     def forward(self, x):
         """
         Forward pass extracting features.
@@ -288,26 +293,14 @@ class DINOv2Wrapper(nn.Module):
             # DINOv2's default forward returns CLS token
             return self.model(x)
         else:
-            # Get intermediate features with patch tokens
-            # forward_features returns dict with 'x_norm_clstoken', 'x_norm_regtokens', 'x_norm_patchtokens'
+            # DINOv2's forward_features returns x_norm_* = self.model.norm(x_prenorm) sliced into CLS / registers /
+            # patches; rebuild the same [CLS | registers | patches] sequence from x_prenorm with ``self.norm``.
             features = self.model.forward_features(x)
-
-            if isinstance(features, dict):
-                # Reconstruct full sequence: [CLS | registers | patches]
-                cls_token = features["x_norm_clstoken"]
-                if cls_token.dim() == 2:
-                    cls_token = cls_token.unsqueeze(1)  # (B, D) -> (B, 1, D)
-
-                patch_tokens = features["x_norm_patchtokens"]
-
-                if self.num_register_tokens > 0 and "x_norm_regtokens" in features:
-                    reg_tokens = features["x_norm_regtokens"]
-                    return torch.cat([cls_token, reg_tokens, patch_tokens], dim=1)
-                else:
-                    return torch.cat([cls_token, patch_tokens], dim=1)
-            else:
-                # Fallback: features already tensor [B, 1 + num_reg + num_patches, D]
-                return features
+            if isinstance(features, dict) and "x_prenorm" in features:
+                return self.norm(features["x_prenorm"])
+            raise RuntimeError(
+                f"{type(self.model).__name__}.forward_features did not return 'x_prenorm'; cannot apply self.norm"
+            )
 
     def forward_features(self, x):
         """Alias for forward() for compatibility with timm-style models."""

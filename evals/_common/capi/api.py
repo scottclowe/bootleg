@@ -79,6 +79,11 @@ class CAPIEncoderWrapper(nn.Module):
         # Attention is inside residual1.fn in our implementation
         self.num_heads = model.encoder.blocks[0].residual1.fn.num_heads
 
+        # Final norm, aliased but deliberately NOT registered as a submodule, so the state dict (and every saved
+        # checkpoint) is unchanged. ``encoder.norm = nn.Identity()`` -- what every eval's ``remove_final_norm`` does --
+        # then registers the Identity under this name and shadows the alias, and ``forward`` honours it.
+        object.__setattr__(self, "norm", model.enc_norm)
+
     def forward(self, x):
         """
         Forward pass extracting encoder features.
@@ -96,7 +101,15 @@ class CAPIEncoderWrapper(nn.Module):
         """
         # Skip the 12-layer decoder — it's only needed for CaPI's training
         # objective, not for feature extraction.
-        _, registers, feature_map = self.model(x, use_decoder=False)
+        # EncoderDecoder.forward applies ``enc_norm`` internally; run its encoder path directly so ``self.norm`` (the
+        # same module unless the final norm was removed) is the one applied.
+        m = self.model
+        tokens, coords, _ = m.prepare_tokens_and_drop(x, None)
+        enc_out = m.encoder(tokens, coords=coords, return_layers={m.out_layer})[m.out_layer]
+        enc_out = self.norm(enc_out)
+        B, _, H, W = x.shape
+        registers = enc_out[:, : m.num_prefix_tokens]
+        feature_map = enc_out[:, m.num_prefix_tokens :].reshape(B, H // m.patch_size, W // m.patch_size, m.embed_dim)
 
         if self.global_pool:
             # Mean-pool encoder patch features

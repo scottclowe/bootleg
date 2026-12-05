@@ -115,7 +115,12 @@ from evals._common.data2vec.models_d2v import (
 )
 from evals._common.data2vec.models_d2v import random_masking as d2v_random_masking
 from evals._common.data2vec.models_d2v import teacher_targets as d2v_teacher_targets
-from evals._common.helper import init_model, relativize_pretrain_folder
+from evals._common.helper import (
+    init_model,
+    keep_final_norm_for_legacy_checkpoint,
+    relativize_pretrain_folder,
+    remove_final_norm_,
+)
 from evals._common.mae.api import (
     is_crossmae_model_name,
     load_pretrained_crossmae_decoder,
@@ -2707,11 +2712,8 @@ def main(
             num_classes=num_classes,
         )
         if remove_final_norm:
-            is_post_norm = getattr(encoder, "layer_norm_first", True) is False
-            if is_post_norm:
-                logger.warning("Skipping remove_final_norm for POST-norm model")
-            else:
-                encoder.norm = torch.nn.Identity()
+            # The built-in head was trained on the model's own normalised output; removing the norm would break it.
+            logger.warning("Ignoring remove_final_norm for a direct model: its built-in head needs the final norm")
     elif is_finetuned:
         ft_pretrain = ckpt_pretrain
         ft_meta = ckpt_config.get("meta", ft_pretrain)
@@ -2761,7 +2763,7 @@ def main(
             # Apply remove_final_norm BEFORE loading state dict so the model
             # structure matches the checkpoint (which was saved without norm params).
             if remove_final_norm:
-                encoder.norm = torch.nn.Identity()
+                remove_final_norm_(encoder)
 
         # Load fine-tuned weights (overriding pretrained weights for third-party models)
         encoder_state_dict = ckpt["encoder"]
@@ -2771,23 +2773,21 @@ def main(
             # For third-party FT models, the checkpoint may have been trained with
             # or without remove_final_norm. Match model structure to the checkpoint
             # before loading, then apply remove_final_norm afterwards if needed.
-            ckpt_has_norm = "norm.weight" in encoder_state_dict
-            model_has_norm = hasattr(encoder, "norm") and not isinstance(encoder.norm, torch.nn.Identity)
-            if model_has_norm and not ckpt_has_norm:
+            if "norm" in encoder._modules:
+                ft_removed_norm = "norm.weight" not in encoder_state_dict
+            else:  # DINOv2 / Franca / CAPI wrappers alias the norm without registering it
+                ft_removed_norm = bool(ckpt_config.get("encoder", {}).get("remove_final_norm", False))
+            if ft_removed_norm:
                 # FT was trained with remove_final_norm — remove norm from model to match
-                encoder.norm = torch.nn.Identity()
+                remove_final_norm_(encoder)
 
         msg = encoder.load_state_dict(encoder_state_dict, strict=True)
         logger.info(f"Loaded encoder weights from fine-tuned checkpoint with msg: {msg}")
 
-        if third_party_checkpoint is not None and remove_final_norm:
-            # Apply remove_final_norm after loading for third-party FT models
-            if not isinstance(encoder.norm, torch.nn.Identity):
-                is_post_norm = getattr(encoder, "layer_norm_first", True) is False
-                if is_post_norm:
-                    logger.warning("Skipping remove_final_norm for POST-norm model")
-                else:
-                    encoder.norm = torch.nn.Identity()
+        if third_party_checkpoint is not None:
+            if remove_final_norm:
+                remove_final_norm_(encoder)
+            keep_final_norm_for_legacy_checkpoint(encoder, ckpt)
 
         encoder.to(device)
         pretraining_info = {
@@ -2804,11 +2804,9 @@ def main(
             checkpoint_key=checkpoint_key,
         )
         if remove_final_norm:
-            is_post_norm = getattr(encoder, "layer_norm_first", True) is False
-            if is_post_norm:
-                logger.warning("Skipping remove_final_norm for POST-norm model")
-            else:
-                encoder.norm = torch.nn.Identity()
+            remove_final_norm_(encoder)
+            # Probe heads trained before the 2026-12-05 fix saw normalised features (the wrapper ignored the removal)
+            keep_final_norm_for_legacy_checkpoint(encoder, ckpt)
     else:
         encoder, pretraining_info = init_model(
             crop_size=resolution,

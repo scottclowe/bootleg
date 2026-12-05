@@ -96,7 +96,7 @@ class TorchvisionViTWrapper(nn.Module):
         x = self.model.encoder.dropout(x)
         for block in self.model.encoder.layers:
             x = block(x)
-        x = self.model.encoder.ln(x)
+        x = self.norm(x)  # == self.model.encoder.ln unless the final norm was removed
         return x
 
     def forward_features(self, x: torch.Tensor) -> torch.Tensor:
@@ -154,7 +154,7 @@ class TorchvisionViTWrapper(nn.Module):
                 reps[layer_name] = x
 
         # Final norm
-        x = self.model.encoder.ln(x)
+        x = self.norm(x)  # == self.model.encoder.ln unless the final norm was removed
         if f"block{len(self.model.encoder.layers)-1}.out.norm" in requested:
             reps[f"block{len(self.model.encoder.layers)-1}.out.norm"] = x
 

@@ -41,7 +41,7 @@ import torch.multiprocessing as mp
 import torch.nn.functional as F
 from torch import Tensor, nn
 
-from evals._common.helper import init_model
+from evals._common.helper import init_model, remove_final_norm_
 from evals._common.third_party import load_pretrained_model as load_third_party_model
 from evals._common.utils import resample_abs_pos_embed
 from evals.ood_detection.feature_extraction import get_layer_names_for_model
@@ -1064,6 +1064,10 @@ def main(
         ds_suffix = "" if dataset_name.lower() == "ade20k" else f"_{dataset_name.lower()}"
         key_suffix = "" if checkpoint_key == "target_encoder" else f"_{checkpoint_key}"
         norm_suffix = "_nonorm" if remove_final_norm else ""
+        if remove_final_norm and third_party_checkpoint is not None:
+            # Third-party "_nonorm" caches from before 2026-12-05 hold *normalised* features: the wrappers ignored
+            # the removal. A new name stops them being reused.
+            norm_suffix = "_nonorm2"
         features_fname = f"features{ds_suffix}{key_suffix}{norm_suffix}.pt"
         features_path = os.path.join(base_folder, features_fname)
     elif features_path is None:
@@ -1100,19 +1104,9 @@ def main(
             device=device,
             checkpoint_key=checkpoint_key,
         )
-        # Apply remove_final_norm (same as init_model does)
+        # Apply remove_final_norm (same as init_model does; skips POST-norm models such as data2vec2)
         if remove_final_norm:
-            # For POST-norm models (e.g. data2vec2), self.norm is the INITIAL norm
-            # (applied before blocks), not a final norm. Removing it would corrupt
-            # the input to the first transformer block.
-            is_post_norm = getattr(encoder, "layer_norm_first", True) is False
-            if is_post_norm:
-                logger.warning(
-                    "Skipping remove_final_norm for POST-norm model: "
-                    "self.norm is the initial norm, not a final norm."
-                )
-            else:
-                encoder.norm = torch.nn.Identity()
+            remove_final_norm_(encoder)
         patch_size = encoder.patch_size
     else:
         encoder, pretraining_info = init_model(

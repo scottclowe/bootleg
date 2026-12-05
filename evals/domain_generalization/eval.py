@@ -34,7 +34,7 @@ import torch.multiprocessing as mp
 import torchvision.transforms as transforms
 from torch.nn.parallel import DistributedDataParallel
 
-from evals._common.helper import init_model
+from evals._common.helper import init_model, remove_final_norm_
 from evals._common.third_party import load_pretrained_model as load_third_party_model
 from evals.image_classification_frozen.eval import (
     init_opt,
@@ -374,9 +374,7 @@ def main(
             checkpoint_key=checkpoint_key,
         )
         if remove_final_norm:
-            is_post_norm = getattr(encoder, "layer_norm_first", True) is False
-            if not is_post_norm:
-                encoder.norm = torch.nn.Identity()
+            remove_final_norm_(encoder)
     else:
         encoder, pretraining_info = init_model(
             crop_size=resolution,

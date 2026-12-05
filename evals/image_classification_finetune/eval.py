@@ -40,7 +40,13 @@ from timm.loss import LabelSmoothingCrossEntropy, SoftTargetCrossEntropy
 from torch.nn.parallel import DistributedDataParallel
 
 from evals._common import lr_decay
-from evals._common.helper import init_model, load_checkpoint
+from evals._common.helper import (
+    FINAL_NORM_MARKER,
+    init_model,
+    keep_final_norm_for_legacy_checkpoint,
+    load_checkpoint,
+    remove_final_norm_,
+)
 from evals._common.third_party import load_pretrained_model as load_third_party_model
 from evals.image_classification_frozen.eval import make_dataloader, run_one_epoch
 from src.models.classifiers import make_classifier_head
@@ -204,19 +210,9 @@ def main(
             device=device,
             checkpoint_key=checkpoint_key,
         )
-        # Apply remove_final_norm (same as init_model does)
+        # Apply remove_final_norm (same as init_model does; skips POST-norm models such as data2vec2)
         if remove_final_norm:
-            # For POST-norm models (e.g. data2vec2), self.norm is the INITIAL norm
-            # (applied before blocks), not a final norm. Removing it would corrupt
-            # the input to the first transformer block.
-            is_post_norm = getattr(encoder, "layer_norm_first", True) is False
-            if is_post_norm:
-                logger.warning(
-                    "Skipping remove_final_norm for POST-norm model: "
-                    "self.norm is the initial norm, not a final norm."
-                )
-            else:
-                encoder.norm = torch.nn.Identity()
+            remove_final_norm_(encoder)
     else:
         encoder, pretraining_info = init_model(
             crop_size=resolution,
@@ -386,6 +382,7 @@ def main(
 
     # -- load checkpoint to resume (need to know start_epoch now for seeding transforms)
     start_epoch = 0
+    norm_honoured = True  # saved as FINAL_NORM_MARKER; False only when resuming a legacy run
     if load_model:
         checkpoint = torch.load(load_path, map_location=torch.device("cpu"))
         start_epoch = checkpoint["epoch"]
@@ -523,6 +520,9 @@ def main(
                 frozen_encoder=False,
                 checkpoint=checkpoint,
             )
+            # Checkpoints from before the 2026-12-05 final-norm fix were trained with the norm in place for some
+            # third-party wrappers; keep it so resumed training / re-evaluation sees the same features.
+            norm_honoured = not keep_final_norm_for_legacy_checkpoint(encoder, checkpoint)
         # Ensure model is on the correct device after loading CPU-mapped checkpoint
         encoder.to(device)
         for classifier in classifiers:
@@ -603,6 +603,7 @@ def main(
             encoder_sd = encoder.state_dict()
 
         save_dict = {
+            FINAL_NORM_MARKER: norm_honoured,
             "encoder": encoder_sd,
             "classifiers": all_classifier_dicts,
             "opt": all_opt_dicts,
