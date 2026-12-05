@@ -61,7 +61,7 @@ from src.utils.logging import AverageMeter, CSVLogger
 from src.utils.schedulers import CosineWDSchedule, WarmupCosineSchedule
 
 from .._common.utils import resample_abs_pos_embed
-from . import segmentation
+from . import mmseg_protocol, segmentation
 from .ade20k import ADE20K_CLASSES, DEFAULT_NORMALIZATION, IGNORE_CLASS_INDEX, get_ADE
 from .cityscapes import get_cityscapes
 from .cocostuff import get_cocostuff
@@ -147,6 +147,26 @@ def main(
     augmentation_args["grid_distort_prob"] = args_data["grid_distort_prob"] = args_data.get("grid_distort_prob", 0.0)
     augmentation_args["cutout_holes"] = args_data["cutout_holes"] = args_data.get("cutout_holes", (1, 1))
     augmentation_args["cutout_prob"] = args_data["cutout_prob"] = args_data.get("cutout_prob", 0.0)
+    # data.protocol: "legacy" (default; random 0.5-2x rescale of the native image + crop, centre-crop eval) or "mmseg"
+    # (single resize to eval_scale x r, sliding-window eval at the original label resolution; see mmseg_protocol.py)
+    protocol = args_data["protocol"] = args_data.get("protocol", "legacy")
+    protocol_args = None
+    slide_cfg = None
+    if protocol == "mmseg":
+        protocol_args = {
+            "protocol": protocol,
+            "eval_scale": args_data["eval_scale"],
+            "scale_range": args_data.setdefault("scale_range", [0.5, 2.0]),
+            "scale_sampling": args_data.setdefault("scale_sampling", "log"),
+            "cat_max_ratio": args_data.setdefault("cat_max_ratio", 0.75),
+        }
+        slide_cfg = {
+            "crop": resolution,
+            "stride": args_data.setdefault("slide_stride", int(round(resolution * 2 / 3))),
+            "max_windows_per_batch": args_data.setdefault("slide_max_windows", 64),
+        }
+    elif protocol != "legacy":
+        raise ValueError(f"Unknown data.protocol {protocol!r} (expected 'legacy' or 'mmseg')")
 
     # -- OPTIMIZATION
     args_opt = args_eval["optimization"]
@@ -483,18 +503,20 @@ def main(
         epoch=start_epoch,
         seed=global_seed,
         copy_data=copy_data,
+        protocol_args=protocol_args,
     )
     val_loader = get_dataset_fn(
         is_train=False,
         img_size=resolution,
         augmentation_args=augmentation_args,
-        batch_size=batch_size,
+        batch_size=1 if protocol == "mmseg" else batch_size,
         num_workers=num_workers,
         persistent_workers=persistent_workers,
         world_size=world_size,
         rank=rank,
         use_multi_epochs_loader=use_multi_epochs_loader,
         copy_data=copy_data,
+        protocol_args=protocol_args,
     )
     ipe = len(train_loader)
     logger.info(f"Dataloader created... iterations per epoch: {ipe}")
@@ -697,6 +719,7 @@ def main(
             wandb_prefix=wandb_prefix,
             classifiers_kwargs=classifiers_kwargs,
             encoder_resolution=encoder_resolution,
+            slide_cfg=slide_cfg,
         )
 
         logger.info(
@@ -767,6 +790,7 @@ def main(
             wandb_prefix=wandb_prefix,
             classifiers_kwargs=classifiers_kwargs,
             encoder_resolution=encoder_resolution,
+            slide_cfg=slide_cfg,
         )
         logger.info("[final] test: %.3f%% test IoU: %.3f%%" % (val_acc, val_iou_score))
 
@@ -797,7 +821,26 @@ def run_one_epoch(
     wandb_prefix="SemSeg",
     classifiers_kwargs=None,
     encoder_resolution=None,
+    slide_cfg=None,
 ):
+    if not training and slide_cfg is not None:
+        # data.protocol == "mmseg": sliding-window inference, IoU at the original label resolution
+        return run_slide_val(
+            device=device,
+            encoder=encoder,
+            classifiers=classifiers,
+            data_loader=data_loader,
+            amp_dtype=amp_dtype,
+            criterion=criterion,
+            epoch=epoch,
+            num_epochs=num_epochs,
+            num_class=num_class,
+            use_wandb=use_wandb,
+            total_batches=total_batches,
+            wandb_prefix=wandb_prefix,
+            classifiers_kwargs=classifiers_kwargs,
+            slide_cfg=slide_cfg,
+        )
     if use_wandb:
         if epoch is None:
             raise ValueError("Epoch must be provided when logging with wandb.")
@@ -1191,72 +1234,18 @@ def run_one_epoch(
             f"{wandb_prefix}/epochwise/{partition}/duration/classifier": time_clf_meter.sum / 1000,
             f"{wandb_prefix}/epochwise/{partition}/duration/overall": time.time() - t_start_epoch,
         }
-        top1_by_type = {}
-        name_top1_by_type = {}
-        loss_by_type = {}
-        name_loss_by_type = {}
-        pixacc_by_type = {}
-        name_pixacc_by_type = {}
-        iou_by_type = {}
-        name_iou_by_type = {}
-        iou_excl0_by_type = {}
-        name_iou_excl0_by_type = {}
-        for ckwargs, t1m, lm, pixacc, iou, iou_excl0 in zip(
-            classifiers_kwargs, top1_meters, loss_meters, pixaccs, iou_scores, iou_excl0_scores
-        ):
-            maybe_code = "" if len(classifiers_kwargs) == 1 else f"/{ckwargs['classifier_code']}"
-            log_dict[f"{wandb_prefix}/epochwise/{partition}{maybe_code}/top1"] = t1m.avg
-            log_dict[f"{wandb_prefix}/epochwise/{partition}{maybe_code}/loss"] = lm.avg
-            log_dict[f"{wandb_prefix}/epochwise/{partition}{maybe_code}/pixacc"] = pixacc
-            log_dict[f"{wandb_prefix}/epochwise/{partition}{maybe_code}/iou"] = iou
-            log_dict[f"{wandb_prefix}/epochwise/{partition}{maybe_code}/iou_excl0"] = iou_excl0
-            clf_type = ckwargs["classifier_type"]
-            if clf_type not in top1_by_type:
-                top1_by_type[clf_type] = t1m.avg
-                name_top1_by_type[clf_type] = ckwargs["classifier_code"]
-                loss_by_type[clf_type] = lm.avg
-                name_loss_by_type[clf_type] = ckwargs["classifier_code"]
-                pixacc_by_type[clf_type] = pixacc
-                name_pixacc_by_type[clf_type] = ckwargs["classifier_code"]
-                iou_by_type[clf_type] = iou
-                name_iou_by_type[clf_type] = ckwargs["classifier_code"]
-                iou_excl0_by_type[clf_type] = iou_excl0
-                name_iou_excl0_by_type[clf_type] = ckwargs["classifier_code"]
-            else:
-                if t1m.avg > top1_by_type[clf_type]:
-                    top1_by_type[clf_type] = t1m.avg
-                    name_top1_by_type[clf_type] = ckwargs["classifier_code"]
-                if lm.avg < loss_by_type[clf_type]:
-                    loss_by_type[clf_type] = lm.avg
-                    name_loss_by_type[clf_type] = ckwargs["classifier_code"]
-                if pixacc > pixacc_by_type[clf_type]:
-                    pixacc_by_type[clf_type] = pixacc
-                    name_pixacc_by_type[clf_type] = ckwargs["classifier_code"]
-                if iou > iou_by_type[clf_type]:
-                    iou_by_type[clf_type] = iou
-                    name_iou_by_type[clf_type] = ckwargs["classifier_code"]
-                if iou_excl0 > iou_excl0_by_type[clf_type]:
-                    iou_excl0_by_type[clf_type] = iou_excl0
-                    name_iou_excl0_by_type[clf_type] = ckwargs["classifier_code"]
-        for clf_type, top1 in top1_by_type.items():
-            log_dict[f"{wandb_prefix}/epochwise/{partition}/best_{clf_type}/top1"] = top1
-            log_dict[f"{wandb_prefix}/epochwise/{partition}/best_{clf_type}/top1_name"] = name_top1_by_type[clf_type]
-        for clf_type, loss in loss_by_type.items():
-            log_dict[f"{wandb_prefix}/epochwise/{partition}/best_{clf_type}/loss"] = loss
-            log_dict[f"{wandb_prefix}/epochwise/{partition}/best_{clf_type}/loss_name"] = name_loss_by_type[clf_type]
-        for clf_type, pixacc in pixacc_by_type.items():
-            log_dict[f"{wandb_prefix}/epochwise/{partition}/best_{clf_type}/pixacc"] = pixacc
-            log_dict[f"{wandb_prefix}/epochwise/{partition}/best_{clf_type}/pixacc_name"] = name_pixacc_by_type[
-                clf_type
-            ]
-        for clf_type, iou in iou_by_type.items():
-            log_dict[f"{wandb_prefix}/epochwise/{partition}/best_{clf_type}/iou"] = iou
-            log_dict[f"{wandb_prefix}/epochwise/{partition}/best_{clf_type}/iou_name"] = name_iou_by_type[clf_type]
-        for clf_type, iou_excl0 in iou_excl0_by_type.items():
-            log_dict[f"{wandb_prefix}/epochwise/{partition}/best_{clf_type}/iou_excl0"] = iou_excl0
-            log_dict[f"{wandb_prefix}/epochwise/{partition}/best_{clf_type}/iou_excl0_name"] = name_iou_excl0_by_type[
-                clf_type
-            ]
+        log_dict.update(
+            _epochwise_head_metrics(
+                classifiers_kwargs,
+                [t1m.avg for t1m in top1_meters],
+                [lm.avg for lm in loss_meters],
+                pixaccs,
+                iou_scores,
+                iou_excl0_scores,
+                wandb_prefix,
+                partition,
+            )
+        )
         if training:
             log_dict[f"{wandb_prefix}/stepwise/{partition}/epoch"] = epoch
             log_dict[f"{wandb_prefix}/stepwise/{partition}/epoch_progress"] = epoch + 1
@@ -1268,3 +1257,140 @@ def run_one_epoch(
 
     _agg_top1 = np.array([t1m.avg for t1m in top1_meters])
     return _agg_top1.max(), best_iou_score, total_batches
+
+
+@torch.no_grad()
+def run_slide_val(
+    device,
+    encoder,
+    classifiers,
+    data_loader,
+    amp_dtype,
+    criterion=None,
+    epoch=None,
+    num_epochs=None,
+    num_class=150,
+    use_wandb=False,
+    total_batches=None,
+    wandb_prefix="SemSeg",
+    classifiers_kwargs=None,
+    slide_cfg=None,
+):
+    """Validation with mmseg's sliding-window protocol (see ``mmseg_protocol``).
+
+    ``data_loader`` yields one image per step: the image resized to the eval scale and its label at the ORIGINAL
+    resolution. Every head shares one encoder pass per window batch; overlapping window logits are averaged, resized to
+    the label size, and the per-class intersection / union, pixel accuracy and summed CE loss are tallied there and
+    all-reduced at the end. Logs the same epochwise keys as ``run_one_epoch``.
+    """
+    crop, stride = int(slide_cfg["crop"]), int(slide_cfg["stride"])
+    max_windows = int(slide_cfg.get("max_windows_per_batch", 64))
+    use_amp = amp_dtype is not None
+    encoder.eval()
+    for c in classifiers:
+        c.eval()
+    enc = encoder.module if hasattr(encoder, "module") else encoder
+    patch_size = enc.patch_size
+    if crop % patch_size:
+        raise ValueError(f"slide crop {crop} must be a multiple of the patch size {patch_size}")
+    encoder_kwargs = {}
+    if hasattr(enc, "reg_tokens"):
+        encoder_kwargs["remove_reg_tokens"] = False
+    if criterion is None:
+        criterion = torch.nn.CrossEntropyLoss(ignore_index=IGNORE_CLASS_INDEX)
+    ignore_index = getattr(criterion, "ignore_index", IGNORE_CLASS_INDEX)
+
+    world_size = torch.distributed.get_world_size() if torch.distributed.is_initialized() else 1
+    rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
+    dataset_length = len(data_loader.dataset)
+    if getattr(data_loader, "batch_size", 1) != 1:
+        raise ValueError("data.protocol 'mmseg' evaluates one (variable-size) image per step: use val batch_size 1")
+    n_heads = len(classifiers)
+    inter = torch.zeros(n_heads, num_class, dtype=torch.float64, device=device)
+    union = torch.zeros(n_heads, num_class, dtype=torch.float64, device=device)
+    correct = torch.zeros(n_heads, dtype=torch.float64, device=device)
+    loss_sum = torch.zeros(n_heads, dtype=torch.float64, device=device)
+    labelled = torch.zeros((), dtype=torch.float64, device=device)
+
+    def logits_fn(crops):
+        h, w = crops.shape[-2:]
+        if h < crop or w < crop:  # a side shorter than the window: pad (bottom/right, mean colour = 0 after norm)
+            crops = F.pad(crops, (0, crop - w, 0, crop - h))
+        with torch.amp.autocast("cuda", dtype=amp_dtype or torch.float32, enabled=use_amp):
+            feats = encoder(crops, **encoder_kwargs)
+            outs = [c(feats, (crop, crop)) for c in classifiers]
+        return [F.interpolate(o.float().contiguous(), size=(crop, crop), mode="bilinear")[:, :, :h, :w] for o in outs]
+
+    t0 = time.time()
+    for itr, data in enumerate(data_loader):
+        img, label = data[0].to(device, non_blocking=True), data[1].to(device, non_blocking=True).long()
+        if itr == 0:
+            logger.info(
+                f"slide val: image {tuple(img.shape)}, label {tuple(label.shape)}, crop {crop}, stride {stride}"
+            )
+        is_real = itr * world_size + rank < dataset_length  # DistributedSampler pads the last round with repeats
+        seg_logits = mmseg_protocol.slide_inference(img, logits_fn, num_class, crop, stride, max_windows)
+        if not is_real:
+            continue
+        valid = (label >= 0) & (label < num_class)
+        labelled += valid.sum()
+        lab = label[valid]
+        for i, logits in enumerate(seg_logits):
+            logits = mmseg_protocol.resize_logits_to_label(logits, label.shape[-2:])
+            loss_sum[i] += F.cross_entropy(logits, label, ignore_index=ignore_index, reduction="sum")
+            pred = logits.argmax(dim=1)[valid]
+            correct[i] += (pred == lab).sum()
+            cm = torch.bincount(lab * num_class + pred, minlength=num_class * num_class).reshape(num_class, num_class)
+            area_inter = cm.diag().double()
+            inter[i] += area_inter
+            union[i] += cm.sum(dim=0).double() + cm.sum(dim=1).double() - area_inter
+        if itr % 100 == 0:
+            logger.info(f"[slide val {itr + 1:5d}/{len(data_loader):5d}] {time.time() - t0:.0f}s")
+    if world_size > 1:
+        for t in (inter, union, correct, loss_sum, labelled):
+            torch.distributed.all_reduce(t)
+
+    denom = labelled.clamp(min=1)
+    pixaccs = [float(100.0 * correct[i] / denom) for i in range(n_heads)]
+    losses = [float(loss_sum[i] / denom) for i in range(n_heads)]
+    per_class = inter / union.clamp(min=1)
+    ious = [float(per_class[i].mean() * 100.0) for i in range(n_heads)]
+    iou_excl0s = [float(per_class[i, 1:].sum() / num_class * 100.0) for i in range(n_heads)]
+    logger.info(f"slide val done in {time.time() - t0:.0f}s: best iou {max(ious):.3f}, best pixacc {max(pixaccs):.3f}")
+    if use_wandb:
+        import wandb
+
+        log_dict = {
+            f"{wandb_prefix}/epochwise/epoch": epoch,
+            f"{wandb_prefix}/epochwise/val/duration/overall": time.time() - t0,
+        }
+        # top1 (the per-batch pixel accuracy in run_one_epoch) is the dataset-level pixel accuracy here
+        log_dict.update(
+            _epochwise_head_metrics(classifiers_kwargs, pixaccs, losses, pixaccs, ious, iou_excl0s, wandb_prefix, "val")
+        )
+        wandb.log(log_dict, step=total_batches)
+    return max(pixaccs), max(ious), total_batches
+
+
+def _epochwise_head_metrics(classifiers_kwargs, top1s, losses, pixaccs, ious, iou_excl0s, wandb_prefix, partition):
+    """Per-head epochwise wandb metrics plus the ``best_{classifier_type}`` rollups (and the winning head's code)."""
+    log_dict = {}
+    best = {}  # metric -> clf_type -> (value, code)
+    higher_is_better = {"top1": True, "loss": False, "pixacc": True, "iou": True, "iou_excl0": True}
+    for ckwargs, top1, loss, pixacc, iou, iou_excl0 in zip(
+        classifiers_kwargs, top1s, losses, pixaccs, ious, iou_excl0s
+    ):
+        maybe_code = "" if len(classifiers_kwargs) == 1 else f"/{ckwargs['classifier_code']}"
+        values = {"top1": top1, "loss": loss, "pixacc": pixacc, "iou": iou, "iou_excl0": iou_excl0}
+        for metric, value in values.items():
+            log_dict[f"{wandb_prefix}/epochwise/{partition}{maybe_code}/{metric}"] = value
+            by_type = best.setdefault(metric, {})
+            cur = by_type.get(ckwargs["classifier_type"])
+            better = cur is None or (value > cur[0] if higher_is_better[metric] else value < cur[0])
+            if better:
+                by_type[ckwargs["classifier_type"]] = (value, ckwargs["classifier_code"])
+    for metric, by_type in best.items():
+        for clf_type, (value, code) in by_type.items():
+            log_dict[f"{wandb_prefix}/epochwise/{partition}/best_{clf_type}/{metric}"] = value
+            log_dict[f"{wandb_prefix}/epochwise/{partition}/best_{clf_type}/{metric}_name"] = code
+    return log_dict

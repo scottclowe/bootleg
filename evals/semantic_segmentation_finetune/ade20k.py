@@ -11,6 +11,7 @@ from timm.data.loader import MultiEpochsDataLoader
 from torch.utils.data import Dataset
 
 from datasets import load_dataset, load_from_disk
+from evals.semantic_segmentation_finetune import mmseg_protocol
 from src.datasets.image_dataset import worker_seed_fn
 from src.utils.samplers import MultiEpochsDataLoaderDDP
 
@@ -125,6 +126,7 @@ class ADE(Dataset):
         cutout_holes=(1, 1),
         cutout_prob=0.0,
         copy_data=None,
+        protocol_args=None,
     ):
         # Determine whether to copy data to local scratch
         if copy_data is None:
@@ -220,6 +222,28 @@ class ADE(Dataset):
             ]
         )
         self.transform = A.Compose(transforms)
+        # data.protocol == "mmseg": mmsegmentation-style resize / crop / sliding-window eval (see mmseg_protocol.py)
+        self.protocol = (protocol_args or {}).get("protocol", "legacy")
+        if self.protocol == "mmseg":
+            self.transform = mmseg_protocol.build_transform(
+                split,
+                img_size,
+                protocol_args,
+                {
+                    "hflip_prob": hflip_prob,
+                    "brightness_shift": brightness_shift,
+                    "contrast_shift": contrast_shift,
+                    "saturation_shift": saturation_shift,
+                    "hue_shift": hue_shift,
+                    "color_jitter_prob": color_jitter_prob,
+                    "grid_distort_prob": grid_distort_prob,
+                    "cutout_holes": cutout_holes,
+                    "cutout_prob": cutout_prob,
+                },
+                ignore_index=self.ignore_index,
+            )
+        elif self.protocol != "legacy":
+            raise ValueError(f"Unknown data.protocol {self.protocol!r} (expected 'legacy' or 'mmseg')")
 
     def __len__(self):
         return len(self.dataset)
@@ -261,6 +285,7 @@ def get_ADE(
     epoch=None,
     seed=0,
     copy_data=None,
+    protocol_args=None,
 ):
     if drop_last is None:
         drop_last = is_train
@@ -269,7 +294,7 @@ def get_ADE(
 
     if augmentation_args is None:
         augmentation_args = {}
-    dataset = ADE(split, img_size=img_size, copy_data=copy_data, **augmentation_args)
+    dataset = ADE(split, img_size=img_size, copy_data=copy_data, protocol_args=protocol_args, **augmentation_args)
 
     dist_sampler = torch.utils.data.distributed.DistributedSampler(
         dataset=dataset,

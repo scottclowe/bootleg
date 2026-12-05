@@ -134,6 +134,26 @@ def main(
     augmentation_args["grid_distort_prob"] = args_data["grid_distort_prob"] = args_data.get("grid_distort_prob", 0.0)
     augmentation_args["cutout_holes"] = args_data["cutout_holes"] = args_data.get("cutout_holes", (1, 1))
     augmentation_args["cutout_prob"] = args_data["cutout_prob"] = args_data.get("cutout_prob", 0.0)
+    # data.protocol: "legacy" (default; random 0.5-2x rescale of the native image + crop, centre-crop eval) or "mmseg"
+    # (single resize to eval_scale x r, sliding-window eval at the original label resolution; see mmseg_protocol.py)
+    protocol = args_data["protocol"] = args_data.get("protocol", "legacy")
+    protocol_args = None
+    slide_cfg = None
+    if protocol == "mmseg":
+        protocol_args = {
+            "protocol": protocol,
+            "eval_scale": args_data["eval_scale"],
+            "scale_range": args_data.setdefault("scale_range", [0.5, 2.0]),
+            "scale_sampling": args_data.setdefault("scale_sampling", "log"),
+            "cat_max_ratio": args_data.setdefault("cat_max_ratio", 0.75),
+        }
+        slide_cfg = {
+            "crop": resolution,
+            "stride": args_data.setdefault("slide_stride", int(round(resolution * 2 / 3))),
+            "max_windows_per_batch": args_data.setdefault("slide_max_windows", 64),
+        }
+    elif protocol != "legacy":
+        raise ValueError(f"Unknown data.protocol {protocol!r} (expected 'legacy' or 'mmseg')")
 
     # -- OPTIMIZATION
     args_opt = args_eval["optimization"]
@@ -480,18 +500,20 @@ def main(
         epoch=start_epoch,
         seed=global_seed,
         copy_data=copy_data,
+        protocol_args=protocol_args,
     )
     val_loader = get_dataset_fn(
         is_train=False,
         img_size=resolution,
         augmentation_args=augmentation_args,
-        batch_size=batch_size,
+        batch_size=1 if protocol == "mmseg" else batch_size,
         num_workers=num_workers,
         persistent_workers=persistent_workers,
         world_size=world_size,
         rank=rank,
         use_multi_epochs_loader=use_multi_epochs_loader,
         copy_data=copy_data,
+        protocol_args=protocol_args,
     )
     ipe = len(train_loader)
     logger.info(f"Dataloader created... iterations per epoch: {ipe}")
@@ -665,6 +687,7 @@ def main(
             total_batches=total_batches,
             wandb_prefix=wandb_prefix,
             classifiers_kwargs=classifiers_kwargs,
+            slide_cfg=slide_cfg,
         )
 
         logger.info(
@@ -734,6 +757,7 @@ def main(
             total_batches=total_batches,
             wandb_prefix=wandb_prefix,
             classifiers_kwargs=classifiers_kwargs,
+            slide_cfg=slide_cfg,
         )
         logger.info("[final] test: %.3f%% test IoU: %.3f%%" % (val_acc, val_iou_score))
 
