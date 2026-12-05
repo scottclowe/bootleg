@@ -1062,6 +1062,9 @@ def main(
     if features_path is _UNSET:
         # Build filename: features[_<dataset>][_<key>][_nonorm].pt
         ds_suffix = "" if dataset_name.lower() == "ade20k" else f"_{dataset_name.lower()}"
+        if dataset_name.lower() == "cocostuff":
+            # Caches from before 2026-12-05 hold labels decoded with the wrong (1-based) COCO-Stuff mapping
+            ds_suffix = "_cocostuff2"
         key_suffix = "" if checkpoint_key == "target_encoder" else f"_{checkpoint_key}"
         norm_suffix = "_nonorm" if remove_final_norm else ""
         if remove_final_norm and third_party_checkpoint is not None:
