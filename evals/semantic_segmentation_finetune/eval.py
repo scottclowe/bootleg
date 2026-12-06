@@ -947,10 +947,10 @@ def run_one_epoch(
                 if encoder_resolution is not None and encoder_resolution != H_ori:
                     # Upsample directly to eval resolution (encoder_resolution is
                     # divisible by patch_size, so no padding was added)
-                    logits = [F.interpolate(m.contiguous(), size=(H_ori, W_ori), mode="bilinear") for m in masks]
+                    logits = [segmentation.upsample_bilinear(m, (H_ori, W_ori)) for m in masks]
                 else:
                     # Standard: upsample to padded encoder size, then crop padding
-                    masks = [F.interpolate(m.contiguous(), size=(H, W), mode="bilinear") for m in masks]
+                    masks = [segmentation.upsample_bilinear(m, (H, W)) for m in masks]
                     logits = [segmentation.unpadding(m, (H_ori, W_ori)) for m in masks]
                 if itr == 0:
                     logger.info(f"classifiers[0] output shape.: {logits[0].shape}")

@@ -244,6 +244,30 @@ class MaskTransformer(nn.Module):
         return masks
 
 
+def _linear_interp_matrix(n_in, n_out, device):
+    """(n_in, n_out) matrix whose product with a length-n_in signal is F.interpolate(mode="linear") to n_out."""
+    eye = torch.eye(n_in, device=device, dtype=torch.float32).unsqueeze(1)
+    return F.interpolate(eye, size=n_out, mode="linear", align_corners=False).squeeze(1)
+
+
+def upsample_bilinear(x, size):
+    """Exact equivalent of ``F.interpolate(x, size, mode="bilinear", align_corners=False)``, as two matmuls.
+
+    Bilinear resizing is separable, so it equals ``A_h^T @ x @ A_w`` with the 1-D linear-interpolation matrices built
+    by F.interpolate itself (same weights to ~1e-13 in float64). The point is the backward pass: F.interpolate's
+    backward scatters every output gradient into the low-res input with atomic adds, which contend badly when a 14x14
+    or 7x7 logit map is upsampled to 224x224 (it was ~85% of the step time of a 7-head frozen probe, more for ResNets'
+    stride 32). A matmul backward has no such contention (~7x faster per step for ViT/16, ~15x for ResNet).
+    Computed in float32, which is also what F.interpolate returns under bf16 autocast.
+    """
+    h_out, w_out = size
+    with torch.autocast(device_type=x.device.type, enabled=False):
+        x = x.float()
+        a_h = _linear_interp_matrix(x.shape[-2], h_out, x.device)
+        a_w = _linear_interp_matrix(x.shape[-1], w_out, x.device)
+        return torch.einsum("bchw,hH,wW->bcHW", x, a_h, a_w)
+
+
 def padding(im, patch_size, fill_value=0):
     # make the image sizes divisible by patch_size
     H, W = im.size(2), im.size(3)
