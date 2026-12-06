@@ -440,6 +440,16 @@ def main(
 
     # -- log/checkpointing paths
     folder = os.path.join(pretrain_folder, "semantic_segmentation_frozen/")
+    # Optional logging.output_root (env vars expanded, e.g. "$SCRATCH/eval_outputs") mirrors that layout under another
+    # filesystem, e.g. to keep probe checkpoints off a full project space. Ignored if a variable in it is unset, so one
+    # config works on clusters that do and don't define it.
+    output_root = args_logging.get("output_root")
+    if output_root:
+        expanded = os.path.expandvars(output_root)
+        if "$" in expanded:
+            logger.info(f"logging.output_root {output_root!r} has an unset variable; using the pretrain folder")
+        else:
+            folder = os.path.join(expanded, pretrain_folder.lstrip("/"), "semantic_segmentation_frozen/")
     if eval_tag is not None:
         folder = os.path.join(folder, eval_tag)
     if not os.path.exists(folder):
@@ -542,7 +552,7 @@ def main(
             classifiers=classifiers,
             opt=optimizers,
             scalers=scalers,
-            frozen_encoder=False,
+            frozen_encoder=True,
             checkpoint=checkpoint,
         )
         # Checkpoints from before the 2026-12-05 final-norm fix were trained with the norm in place for some
@@ -616,7 +626,8 @@ def main(
 
         save_dict = {
             FINAL_NORM_MARKER: norm_honoured,
-            "encoder": encoder.state_dict(),
+            # The encoder is frozen and reloaded from its pretrained weights on resume, so it is not saved (it made each
+            # ViT-L checkpoint ~1.2 GB larger). Older checkpoints that contain it still load.
             "classifiers": all_classifier_dicts,
             "opt": all_opt_dicts,
             "scaler": None if scalers is None else [s.state_dict() for s in scalers],
