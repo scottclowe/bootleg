@@ -7,6 +7,7 @@ eval_name: semantic_segmentation_frozen
 resume_checkpoint: true
 logging:
   use_wandb: true
+  output_root: $SCRATCH/eval_outputs  # probe checkpoints off the (full) Killarney /project; ignored where SCRATCH is unset
 data:
   num_classes: 171
   resolution: 224
