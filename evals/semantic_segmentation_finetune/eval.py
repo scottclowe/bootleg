@@ -956,11 +956,20 @@ def run_one_epoch(
                     logger.info(f"classifiers[0] output shape.: {logits[0].shape}")
 
         losses = [criterion(o, labels) for o in logits]
+        # Training metrics (pixel accuracy, IoU, loss meters) are only for logging, and with many heads the full-
+        # resolution argmax / confusion matrices / GPU syncs cost a large share of each step. Compute them on the
+        # logged steps only (every log_freq-th step and the last); epoch-level train metrics are then estimated
+        # from that subsample. Validation always uses every sample.
+        compute_metrics = (not training) or (itr % log_freq == 0) or (itr == len(data_loader) - 1)
         with torch.no_grad():
+            if not compute_metrics:
+                top1_accs = iou_scores = None
             # Get predictions for each classifier
-            preds_list = [o.argmax(dim=1) for o in logits]
+            preds_list = [o.argmax(dim=1) for o in logits] if compute_metrics else None
 
-            if training:
+            if not compute_metrics:
+                pass
+            elif training:
                 # For training: use the original per-batch accuracy with AllReduce
                 valid_mask = labels != IGNORE_CLASS_INDEX
                 top1_accs = []
@@ -1060,12 +1069,13 @@ def run_one_epoch(
 
                 total_labelled += n_labelled.cpu()
 
-        for t1m, t1a in zip(top1_meters, top1_accs):
-            t1m.update(t1a)
-        for lm, lv in zip(loss_meters, losses):
-            lm.update(float(lv))
-        for ioum, iou in zip(iou_meters, iou_scores):
-            ioum.update(float(iou))
+        if compute_metrics:
+            for t1m, t1a in zip(top1_meters, top1_accs):
+                t1m.update(t1a)
+            for lm, lv in zip(loss_meters, losses):
+                lm.update(float(lv))
+            for ioum, iou in zip(iou_meters, iou_scores):
+                ioum.update(float(iou))
 
         classifier_end.record()
         torch.cuda.synchronize()
