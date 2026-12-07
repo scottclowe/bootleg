@@ -349,3 +349,60 @@ class Segmenter(nn.Module):
         masks = unpadding(masks, (H_ori, W_ori))
 
         return masks
+
+
+TARGET_MODES = ("full", "coarse", "native")
+
+
+def soft_block_targets(labels, grid_hw, num_class, ignore_index=255):
+    """Area-averaged one-hot targets on a coarse grid.
+
+    Each grid cell gets the class distribution of the labelled pixels inside it (ignored pixels excluded), plus the
+    fraction of its pixels that are labelled, which is used as the cell's loss weight so that the loss weights pixels
+    as the full-resolution loss does. ``labels`` is (B, H, W) with H, W divisible by the grid. Returns
+    ``probs`` (B, num_class, gh, gw), float32, rows summing to 1 where labelled, and ``weight`` (B, gh, gw).
+    """
+    B, H, W = labels.shape
+    gh, gw = grid_hw
+    if H % gh or W % gw:
+        raise ValueError(f"label size {(H, W)} is not divisible by the target grid {(gh, gw)}")
+    valid = labels != ignore_index
+    onehot = F.one_hot(torch.where(valid, labels, 0).long(), num_class).permute(0, 3, 1, 2).float()
+    onehot = onehot * valid.unsqueeze(1)
+    kh, kw = H // gh, W // gw
+    counts = F.avg_pool2d(onehot, (kh, kw))  # fraction of the cell's pixels per class
+    weight = counts.sum(1)  # fraction of the cell's pixels that are labelled
+    probs = counts / weight.clamp_min(1e-12).unsqueeze(1)
+    return probs, weight
+
+
+def soft_cross_entropy(logits, probs, weight):
+    """Cross-entropy against soft targets, weighted per cell and normalised by the total weight (labelled area)."""
+    logp = F.log_softmax(logits.float(), dim=1)
+    loss_map = -(probs * logp).sum(1)
+    return (loss_map * weight).sum() / weight.sum().clamp_min(1e-12)
+
+
+def native_target_loss(native_logits, labels, mode, patch_size, num_class, ignore_index=255):
+    """Train a head on soft targets at its own output resolution instead of on bilinearly upsampled logits.
+
+    ``native_logits`` is the head's raw output (B, C, gh, gw) for an input of the label's size, where
+    gh = H / patch_size * sf. ``mode``:
+      * ``"native"``: the class distribution over each output cell, i.e. (patch_size / sf)^2 pixels -- the finest
+        target an sf x sf head can represent;
+      * ``"coarse"``: the class distribution over each whole patch (the sf=1 coarseness), repeated over the patch's
+        sf x sf output cells -- the same information an sf=1 head is trained on, at the sf head's resolution.
+    """
+    B, H, W = labels.shape
+    gh, gw = native_logits.shape[-2:]
+    if mode == "native":
+        probs, weight = soft_block_targets(labels, (gh, gw), num_class, ignore_index)
+    elif mode == "coarse":
+        ph, pw = H // patch_size, W // patch_size
+        probs, weight = soft_block_targets(labels, (ph, pw), num_class, ignore_index)
+        rh, rw = gh // ph, gw // pw
+        probs = probs.repeat_interleave(rh, dim=2).repeat_interleave(rw, dim=3)
+        weight = weight.repeat_interleave(rh, dim=1).repeat_interleave(rw, dim=2)
+    else:
+        raise ValueError(f"native_target_loss: unknown mode {mode!r}")
+    return soft_cross_entropy(native_logits, probs, weight)

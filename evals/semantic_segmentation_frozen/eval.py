@@ -399,6 +399,11 @@ def main(
 
         if scale_factor > 1:
             classifier_code = f"{classifier_code}_s{scale_factor}"
+        target_mode = ckwargs.get("target_mode", "full")
+        if target_mode not in segmentation.TARGET_MODES:
+            raise ValueError(f"target_mode must be one of {segmentation.TARGET_MODES}, got {target_mode!r}")
+        if target_mode != "full":
+            classifier_code = f"{classifier_code}_t{target_mode}"
 
         classifier = classifier.to(device)
         classifiers.append(classifier)

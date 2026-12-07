@@ -944,6 +944,7 @@ def run_one_epoch(
 
             with nullcontext() if training else torch.no_grad():
                 masks = [c(features, (H, W)) for c in classifiers]
+                native_masks = masks  # head-resolution logits, for heads trained on native-resolution soft targets
                 if encoder_resolution is not None and encoder_resolution != H_ori:
                     # Upsample directly to eval resolution (encoder_resolution is
                     # divisible by patch_size, so no padding was added)
@@ -955,7 +956,23 @@ def run_one_epoch(
                 if itr == 0:
                     logger.info(f"classifiers[0] output shape.: {logits[0].shape}")
 
-        losses = [criterion(o, labels) for o in logits]
+        # classifier kwarg target_mode: "full" (default) trains on the bilinearly upsampled logits against the hard
+        # full-resolution labels; "coarse" / "native" train on the head's own-resolution logits against area-averaged
+        # soft targets (segmentation.native_target_loss). Validation and the metrics below always use `logits`.
+        target_modes = [(k or {}).get("target_mode", "full") for k in (classifiers_kwargs or [None] * len(logits))]
+        if training and any(m != "full" for m in target_modes):
+            if (H, W) != (H_ori, W_ori) or (encoder_resolution is not None and encoder_resolution != H_ori):
+                raise ValueError(
+                    "target_mode coarse/native needs crops divisible by the patch size, at the encoder size"
+                )
+        losses = [
+            (
+                criterion(o, labels)
+                if (m == "full" or not training)
+                else segmentation.native_target_loss(nm, labels, m, patch_size, num_class, IGNORE_CLASS_INDEX)
+            )
+            for o, nm, m in zip(logits, native_masks, target_modes)
+        ]
         # Training metrics (pixel accuracy, IoU, loss meters) are only for logging, and with many heads the full-
         # resolution argmax / confusion matrices / GPU syncs cost a large share of each step. Compute them on the
         # logged steps only (every log_freq-th step and the last); epoch-level train metrics are then estimated
