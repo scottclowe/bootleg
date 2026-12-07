@@ -1,0 +1,234 @@
+# Sub-token information study (does a frozen encoder's patch token carry sub-patch layout?), Cityscapes, mmseg protocol.
+# Per-token LINEAR head (LinearSegmentationHead) at sf (pixel-shuffle factor) 1/2/4 x the table's 7-point LR grid, in one
+# job. sf=k predicts a k x k block of logits per token; no head mixes tokens, so an sf>1 gain must come from information
+# inside each token. Pair with ..._mlp-sf124_... (nonlinear decoding). Otherwise identical to
+# sem-seg-probe_cityscapes_truelin_mms_im224_lr3e-4_3e-1_ep215 (whose sf1 heads it reproduces).
+eval_name: semantic_segmentation_frozen
+seed: 1  # second seed of the sub-token study
+resume_checkpoint: true
+logging:
+  use_wandb: true
+  output_root: $SCRATCH/eval_outputs  # probe checkpoints off the (full) Killarney /project; ignored where SCRATCH is unset
+data:
+  num_classes: 19
+  resolution: 224
+  dataset_name: Cityscapes
+  num_workers: 16
+  protocol: mmseg
+  eval_scale: [2048, 1024]
+  scale_range: [0.5, 2.0]
+  scale_sampling: log
+  cat_max_ratio: 0.75
+  brightness_shift: 0.0625
+  contrast_shift: 0.25
+  saturation_shift: 0.25
+  hue_shift: 0.035
+  color_jitter_prob: 0.5
+  hflip_prob: 0.5
+  grid_distort_prob: 0.0
+  cutout_prob: 0.5
+  persistent_workers: true
+  use_multi_epochs_loader: ddp
+optimization:
+  num_epochs: 215
+  batch_size: 64
+  use_bfloat16: true
+  label_smoothing: 0.0
+encoder:
+  drop_path_rate: 0.0
+  remove_final_norm: true
+classifiers:
+  - classifier_type: Linear
+    scale_factor: 1
+    ipe_scale: 1.0
+    lr_final: 0.0
+    lr_ref: 0.0003
+    lr_start: 0.0
+    warmup: 5.0
+    wd_final: 0.0001
+    wd_ref: 0.0001
+  - classifier_type: Linear
+    scale_factor: 1
+    ipe_scale: 1.0
+    lr_final: 0.0
+    lr_ref: 0.001
+    lr_start: 0.0
+    warmup: 5.0
+    wd_final: 0.0001
+    wd_ref: 0.0001
+  - classifier_type: Linear
+    scale_factor: 1
+    ipe_scale: 1.0
+    lr_final: 0.0
+    lr_ref: 0.003
+    lr_start: 0.0
+    warmup: 5.0
+    wd_final: 0.0001
+    wd_ref: 0.0001
+  - classifier_type: Linear
+    scale_factor: 1
+    ipe_scale: 1.0
+    lr_final: 0.0
+    lr_ref: 0.01
+    lr_start: 0.0
+    warmup: 5.0
+    wd_final: 0.0001
+    wd_ref: 0.0001
+  - classifier_type: Linear
+    scale_factor: 1
+    ipe_scale: 1.0
+    lr_final: 0.0
+    lr_ref: 0.03
+    lr_start: 0.0
+    warmup: 5.0
+    wd_final: 0.0001
+    wd_ref: 0.0001
+  - classifier_type: Linear
+    scale_factor: 1
+    ipe_scale: 1.0
+    lr_final: 0.0
+    lr_ref: 0.1
+    lr_start: 0.0
+    warmup: 5.0
+    wd_final: 0.0001
+    wd_ref: 0.0001
+  - classifier_type: Linear
+    scale_factor: 1
+    ipe_scale: 1.0
+    lr_final: 0.0
+    lr_ref: 0.3
+    lr_start: 0.0
+    warmup: 5.0
+    wd_final: 0.0001
+    wd_ref: 0.0001
+  - classifier_type: Linear
+    scale_factor: 2
+    ipe_scale: 1.0
+    lr_final: 0.0
+    lr_ref: 0.0003
+    lr_start: 0.0
+    warmup: 5.0
+    wd_final: 0.0001
+    wd_ref: 0.0001
+  - classifier_type: Linear
+    scale_factor: 2
+    ipe_scale: 1.0
+    lr_final: 0.0
+    lr_ref: 0.001
+    lr_start: 0.0
+    warmup: 5.0
+    wd_final: 0.0001
+    wd_ref: 0.0001
+  - classifier_type: Linear
+    scale_factor: 2
+    ipe_scale: 1.0
+    lr_final: 0.0
+    lr_ref: 0.003
+    lr_start: 0.0
+    warmup: 5.0
+    wd_final: 0.0001
+    wd_ref: 0.0001
+  - classifier_type: Linear
+    scale_factor: 2
+    ipe_scale: 1.0
+    lr_final: 0.0
+    lr_ref: 0.01
+    lr_start: 0.0
+    warmup: 5.0
+    wd_final: 0.0001
+    wd_ref: 0.0001
+  - classifier_type: Linear
+    scale_factor: 2
+    ipe_scale: 1.0
+    lr_final: 0.0
+    lr_ref: 0.03
+    lr_start: 0.0
+    warmup: 5.0
+    wd_final: 0.0001
+    wd_ref: 0.0001
+  - classifier_type: Linear
+    scale_factor: 2
+    ipe_scale: 1.0
+    lr_final: 0.0
+    lr_ref: 0.1
+    lr_start: 0.0
+    warmup: 5.0
+    wd_final: 0.0001
+    wd_ref: 0.0001
+  - classifier_type: Linear
+    scale_factor: 2
+    ipe_scale: 1.0
+    lr_final: 0.0
+    lr_ref: 0.3
+    lr_start: 0.0
+    warmup: 5.0
+    wd_final: 0.0001
+    wd_ref: 0.0001
+  - classifier_type: Linear
+    scale_factor: 4
+    ipe_scale: 1.0
+    lr_final: 0.0
+    lr_ref: 0.0003
+    lr_start: 0.0
+    warmup: 5.0
+    wd_final: 0.0001
+    wd_ref: 0.0001
+  - classifier_type: Linear
+    scale_factor: 4
+    ipe_scale: 1.0
+    lr_final: 0.0
+    lr_ref: 0.001
+    lr_start: 0.0
+    warmup: 5.0
+    wd_final: 0.0001
+    wd_ref: 0.0001
+  - classifier_type: Linear
+    scale_factor: 4
+    ipe_scale: 1.0
+    lr_final: 0.0
+    lr_ref: 0.003
+    lr_start: 0.0
+    warmup: 5.0
+    wd_final: 0.0001
+    wd_ref: 0.0001
+  - classifier_type: Linear
+    scale_factor: 4
+    ipe_scale: 1.0
+    lr_final: 0.0
+    lr_ref: 0.01
+    lr_start: 0.0
+    warmup: 5.0
+    wd_final: 0.0001
+    wd_ref: 0.0001
+  - classifier_type: Linear
+    scale_factor: 4
+    ipe_scale: 1.0
+    lr_final: 0.0
+    lr_ref: 0.03
+    lr_start: 0.0
+    warmup: 5.0
+    wd_final: 0.0001
+    wd_ref: 0.0001
+  - classifier_type: Linear
+    scale_factor: 4
+    ipe_scale: 1.0
+    lr_final: 0.0
+    lr_ref: 0.1
+    lr_start: 0.0
+    warmup: 5.0
+    wd_final: 0.0001
+    wd_ref: 0.0001
+  - classifier_type: Linear
+    scale_factor: 4
+    ipe_scale: 1.0
+    lr_final: 0.0
+    lr_ref: 0.3
+    lr_start: 0.0
+    warmup: 5.0
+    wd_final: 0.0001
+    wd_ref: 0.0001
+pretrain:
+  checkpoint_key: target_encoder
+  use_sdpa: true
+  folder: checkpoints/in1k_vits16_ep300
+  checkpoint: model-latest.pth.tar  # name of pretrained model file inside folder
