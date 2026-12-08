@@ -95,9 +95,14 @@ To use another location without symlinks, change `data.root_path` in the config.
 
 Experiments are defined by YAML files under `configs/`:
 
-- `configs/pretrain/revised/bootleg/`: Bootleg ViT-S/B/L/H, 600 epochs (the main models).
-- `configs/pretrain/revised/ijepa/`: I-JEPA baselines trained with the same recipe.
-- `configs/pretrain/revised/*-ablations*/`: ablation studies (ViT-S, 300 epochs).
+- `configs/pretrain/bootleg/`: Bootleg ViT-S/B/L/H, 600 epochs (the main models).
+- `configs/pretrain/ijepa/`: I-JEPA baselines trained with the same recipe.
+- `configs/pretrain/ablations/`: ablation studies (ViT-S), one directory per study:
+  - `bootleg/{training-length,targets,masking,ema,optimizer,batch-size,predictor,vjepa21,seeds}/`, each a delta on `bootleg/in1k_vits16_bootleg_ep300.yaml`;
+  - `bootleg-final-layer-only/`: the same sweeps with only the final block as target;
+  - `bootleg-to-ijepa/`, `bootleg-to-data2vec/`: Bootleg with one component swapped for the other method's;
+  - `ijepa/`, `data2vec/`, `crossmae/`: the other methods with Bootleg components added.
+- `configs/pretrain/ijepa-original/`: the configs shipped with the original I-JEPA release.
 - `configs/evals/`: evaluation configs. The config filename (without extension) is used as the run tag.
 
 Pretrained weights are not yet available for download; they will be released soon.
@@ -107,14 +112,14 @@ Pretrained weights are not yet available for download; they will be released soo
 **Local training:**
 ```bash
 python main.py \
-  --fname configs/pretrain/revised/bootleg/in1k_vits16_bootleg_ep600.yaml \
+  --fname configs/pretrain/bootleg/in1k_vits16_bootleg_ep600.yaml \
   --devices cuda:0 cuda:1
 ```
 
 **Distributed training on SLURM:**
 ```bash
 python main_distributed.py \
-  --fname configs/pretrain/revised/bootleg/in1k_vitb16_bootleg_ep600.yaml \
+  --fname configs/pretrain/bootleg/in1k_vitb16_bootleg_ep600.yaml \
   --folder slogs \
   --partition $PARTITION \
   --nodes 2 --tasks-per-node 8 \
