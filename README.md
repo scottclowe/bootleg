@@ -169,7 +169,7 @@ This codebase is an extended fork of the [official I-JEPA implementation](https:
 If you find this repository useful, please consider citing:
 
 ```bibtex
-@article{lowe2026bootleg,
+@article{Lowe2026_Bootleg,
   title={Self-Distillation of Hidden Layers for Masked Self-Supervised Representation Learning},
   author={Lowe, Scott C. and Fuller, Anthony and Oore, Sageev and Shelhamer, Evan and Taylor, Graham W.},
   journal={arXiv preprint arXiv:2603.15553},
