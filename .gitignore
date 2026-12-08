@@ -11,7 +11,9 @@ checkpoints*
 *.swo
 __pycache__
 
-.claude/worktrees
+# Local assistant notes and settings (kept out of the repository)
+CLAUDE.md
+.claude/
 
 
 ##---------------------------------------------------
