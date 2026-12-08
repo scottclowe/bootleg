@@ -49,7 +49,7 @@ Bootleg significantly outperforms single-view masked SSL methods on both classif
 
 ```
 .
-├── configs/                  # Experiment config files (YAML)
+├── configs/                 # Experiment config files (YAML)
 │   ├── pretrain/            # Pretraining configs for ViT-S/B/L
 │   └── evals/               # Evaluation configs (probes, fine-tuning, segmentation)
 ├── src/                     # Core package
