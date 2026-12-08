@@ -91,19 +91,30 @@ ln -s /path/to/shared/imagenet ~/datasets/imagenet
 This keeps the configs identical across machines; only the symlinks differ.
 To use another location without symlinks, change `data.root_path` in the config.
 
+### Configs
+
+Experiments are defined by YAML files under `configs/`:
+
+- `configs/pretrain/revised/bootleg/`: Bootleg ViT-S/B/L/H, 600 epochs (the main models).
+- `configs/pretrain/revised/ijepa/`: I-JEPA baselines trained with the same recipe.
+- `configs/pretrain/revised/*-ablations*/`: ablation studies (ViT-S, 300 epochs).
+- `configs/evals/`: evaluation configs. The config filename (without extension) is used as the run tag.
+
+Pretrained weights are not yet available for download; they will be released soon.
+
 ### Pretraining
 
 **Local training:**
 ```bash
 python main.py \
-  --fname configs/pretrain/vits/in1k_vits16_bootleg_ep300.yaml \
+  --fname configs/pretrain/revised/bootleg/in1k_vits16_bootleg_ep600.yaml \
   --devices cuda:0 cuda:1
 ```
 
 **Distributed training on SLURM:**
 ```bash
 python main_distributed.py \
-  --fname configs/pretrain/vitb/in1k_vitb16_bootleg_ep300.yaml \
+  --fname configs/pretrain/revised/bootleg/in1k_vitb16_bootleg_ep600.yaml \
   --folder slogs \
   --partition $PARTITION \
   --nodes 2 --tasks-per-node 8 \
@@ -115,15 +126,15 @@ python main_distributed.py \
 **Frozen probes on ImageNet-1k:**
 ```bash
 python evals/main.py \
-  --fname configs/evals/vitb16_in1k_probe.yaml \
+  --fname configs/evals/probe-lrs3-cs30_base-aug_rfn.yaml \
   --devices cuda:0 \
   --pretrained-checkpoint path/to/checkpoint.pth.tar
 ```
 
-**Semantic segmentation on ADE20K:**
+**Semantic segmentation on ADE20K (linear probe):**
 ```bash
 python evals/main.py \
-  --fname configs/evals/ade20k_semseg.yaml \
+  --fname configs/evals/sem-seg-probe_truelin_mms_im224_lr3e-4_3e-1_ep128.yaml \
   --devices cuda:0 \
   --pretrained-checkpoint path/to/checkpoint.pth.tar
 ```
@@ -133,7 +144,7 @@ python evals/main.py \
 python evals/main.py \
   --fname configs/evals/robustness_in1k.yaml \
   --devices cuda:0 \
-  --probe-checkpoint path/to/probe-latest.pth.tar
+  --pretrained-checkpoint path/to/probe-latest.pth.tar
 ```
 
 ## Relation to I-JEPA
