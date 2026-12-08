@@ -103,7 +103,7 @@ Experiments are defined by YAML files under `configs/`:
   - `bootleg-to-ijepa/`, `bootleg-to-data2vec/`: Bootleg with one component swapped for the other method's;
   - `ijepa/`, `data2vec/`, `crossmae/`: the other methods with Bootleg components added.
 - `configs/pretrain/ijepa-original/`: the configs shipped with the original I-JEPA release.
-- `configs/evals/`: evaluation configs. The config filename (without extension) is used as the run tag.
+- `configs/evals/<eval_name>/`: evaluation configs, one directory per eval module (mirroring `evals/<eval_name>/`). The config filename (without extension) is used as the run tag.
 
 Pretrained weights are not yet available for download; they will be released soon.
 
@@ -131,7 +131,7 @@ python main_distributed.py \
 **Frozen probes on ImageNet-1k:**
 ```bash
 python evals/main.py \
-  --fname configs/evals/probe-lrs3-cs30_base-aug_rfn.yaml \
+  --fname configs/evals/image_classification_frozen/probe-lrs3-cs30_base-aug_rfn.yaml \
   --devices cuda:0 \
   --pretrained-checkpoint path/to/checkpoint.pth.tar
 ```
@@ -139,7 +139,7 @@ python evals/main.py \
 **Semantic segmentation on ADE20K (linear probe):**
 ```bash
 python evals/main.py \
-  --fname configs/evals/sem-seg-probe_truelin_mms_im224_lr3e-4_3e-1_ep128.yaml \
+  --fname configs/evals/semantic_segmentation_frozen/sem-seg-probe_truelin_mms_im224_lr3e-4_3e-1_ep128.yaml \
   --devices cuda:0 \
   --pretrained-checkpoint path/to/checkpoint.pth.tar
 ```
@@ -147,7 +147,7 @@ python evals/main.py \
 **Robustness evaluation (ImageNet-V2, R, Sketch, A, C):**
 ```bash
 python evals/main.py \
-  --fname configs/evals/robustness_in1k.yaml \
+  --fname configs/evals/robustness_eval/robustness_in1k.yaml \
   --devices cuda:0 \
   --pretrained-checkpoint path/to/probe-latest.pth.tar
 ```
