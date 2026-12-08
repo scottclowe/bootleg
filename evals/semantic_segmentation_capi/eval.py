@@ -1,4 +1,5 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates.
+# Modifications copyright (c) Scott C. Lowe.
 #
 # This source code is licensed under the Apache License, Version 2.0.
 # See https://github.com/facebookresearch/capi/blob/main/LICENSE for details.

@@ -1,36 +1,23 @@
-# Contributing to ijepa
-We want to make contributing to this project as easy and transparent as
-possible.
+# Contributing to Bootleg
 
-## Pull Requests
-We actively welcome your pull requests.
-
-1. Fork the repo and create your branch from `main`.
-2. If you've added code that should be tested, add tests.
-3. If you've changed APIs, update the documentation.
-4. Ensure the test suite passes.
-5. Make sure your code lints.
-6. If you haven't already, complete the Contributor License Agreement ("CLA").
-
-## Contributor License Agreement ("CLA")
-In order to accept your pull request, we need you to submit a CLA. You only need
-to do this once to work on any of Meta's open source projects.
-
-Complete your CLA here: <https://code.facebook.com/cla>
+Bug reports and pull requests are welcome.
 
 ## Issues
-We use GitHub issues to track public bugs. Please ensure your description is
-clear and has sufficient instructions to be able to reproduce the issue.
 
-Meta has a [bounty program](https://www.facebook.com/whitehat/) for the safe
-disclosure of security bugs. In those cases, please go through the process
-outlined on that page and do not file a public issue.
+Please open a GitHub issue with enough detail to reproduce the problem: the command and config you ran, the full error, and your PyTorch version.
 
-## Coding Style  
-* 4 spaces for indentation rather than tabs
-* 80 character line length
-* PEP8 formatting
+## Pull requests
+
+1. Fork the repository and create your branch from `main`.
+2. Install the development tools and the pre-commit hooks:
+   ```bash
+   pip install -r requirements-dev.txt
+   pre-commit install
+   ```
+3. Format your changes with `black` and `isort` (line length and other settings are configured in the repository).
+4. Run the tests with `pytest tests/`.
+5. Prefix the commit subject with one of `ENH:`, `BUG:`, `CFG:`, `MNT:`, `RF:`, `DOC:`, `TST:` (optionally preceded by `Eval:` for changes to the evaluation code).
 
 ## License
-By contributing to this repository, you agree that your contributions will be licensed
-under the LICENSE file in the root directory of this source tree.
+
+By contributing, you agree that your contributions will be licensed under the [LICENSE](./LICENSE) file in the root directory of this source tree.

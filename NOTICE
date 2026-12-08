@@ -1,0 +1,67 @@
+Bootleg: Self-Distillation of Hidden Layers for Self-Supervised Representation Learning
+
+Copyright (c) Scott C. Lowe.
+Portions copyright (c) Meta Platforms, Inc. and affiliates.
+
+This repository is released under the Creative Commons Attribution-NonCommercial
+4.0 International license (CC BY-NC 4.0); see the LICENSE file.
+
+Unless a file says otherwise in its header, it is copyright (c) Scott C. Lowe
+and licensed under CC BY-NC 4.0.
+
+
+Origin
+------
+
+This codebase began as a fork of I-JEPA,
+    https://github.com/facebookresearch/ijepa  (CC BY-NC 4.0),
+copyright (c) Meta Platforms, Inc. and affiliates, and has since been
+extensively modified and extended. Files that still derive from I-JEPA carry
+both copyright notices and state that they were modified.
+
+
+Third-party material
+--------------------
+
+Some files are derived from, port, or reimplement parts of other projects.
+Each such file names its source in its header or module docstring. Those
+portions remain under their original licenses:
+
+CC BY-NC 4.0
+  - V-JEPA           https://github.com/facebookresearch/jepa
+      evaluation scaffold, frozen-probe and fine-tuning evals, attentive
+      pooler, and src/models/utils/
+  - MAE              https://github.com/facebookresearch/mae
+      evals/_common/mae/, evals/_common/lr_decay.py
+  - CrossMAE         https://github.com/TonyLianLong/CrossMAE
+      evals/_common/mae/models_crossmae.py, evals/_common/lr_decay.py
+
+Apache License 2.0
+  - DINOv2           https://github.com/facebookresearch/dinov2
+      src/knn.py
+  - CAPI             https://github.com/facebookresearch/capi
+      evals/semantic_segmentation_capi/, evals/_common/capi/
+  - MMSegmentation   https://github.com/open-mmlab/mmsegmentation
+      evals/semantic_segmentation_finetune/mmseg_protocol.py
+  - timm             https://github.com/huggingface/pytorch-image-models
+      evals/_common/utils.py
+  - Franca           https://github.com/valeoai/Franca
+      src/masks/cyclic.py
+  - BYOL             https://github.com/google-deepmind/deepmind-research
+      evals/_common/byol/
+
+MIT License
+  - fairseq / data2vec 2.0   https://github.com/facebookresearch/fairseq
+      evals/_common/data2vec/
+  - V-JEPA 2         https://github.com/facebookresearch/vjepa2
+      src/masks/vjepa.py and the V-JEPA 2.1 objective options
+  - T3A              https://github.com/matsuolab/T3A
+      evals/t3a/
+
+BSD 3-Clause License
+  - SAR              https://github.com/mr-eggplant/SAR
+      evals/sar/
+
+The loaders under evals/_common/<name>/ download pretrained weights from their
+official releases at run time. Those weights are not part of this repository
+and are subject to the licenses of their respective projects.

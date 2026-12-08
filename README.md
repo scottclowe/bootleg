@@ -78,6 +78,19 @@ Bootleg significantly outperforms single-view masked SSL methods on both classif
 - submitit (for SLURM)
 - wandb (optional, for logging)
 
+### Datasets
+
+Every config assumes datasets live under `~/datasets/` (`data.root_path: ~/datasets/`), one directory per dataset, e.g. `~/datasets/imagenet/`.
+You do not need to store the data in your home directory: keep it wherever suits your system (a shared project space, a scratch disk) and symlink it into place.
+
+```bash
+mkdir -p ~/datasets
+ln -s /path/to/shared/imagenet ~/datasets/imagenet
+```
+
+This keeps the configs identical across machines; only the symlinks differ.
+To use another location without symlinks, change `data.root_path` in the config.
+
 ### Pretraining
 
 **Local training:**
@@ -159,4 +172,7 @@ For the original I-JEPA paper:
 
 ## License
 
-See the [LICENSE](./LICENSE) file for details about the license under which this code is made available.
+This code is released under the [CC BY-NC 4.0](./LICENSE) license (non-commercial use only).
+
+The codebase began as a fork of Meta's [I-JEPA](https://github.com/facebookresearch/ijepa), which is itself CC BY-NC 4.0, and parts of the evaluation code derive from other open-source projects.
+See [NOTICE](./NOTICE) for copyright and third-party attributions.

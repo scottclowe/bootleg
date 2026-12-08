@@ -1,4 +1,5 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates.
+# Modifications copyright (c) Scott C. Lowe.
 #
 # This source code is adapted from the original at
 # https://github.com/facebookresearch/dinov2/blob/592541c/dinov2/eval/knn.py
