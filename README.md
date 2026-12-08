@@ -1,5 +1,7 @@
 # Bootleg: Self-Distillation of Hidden Layers for Self-Supervised Learning
 
+**Paper:** [Self-Distillation of Hidden Layers for Masked Self-Supervised Representation Learning](https://arxiv.org/abs/2603.15553) (arXiv:2603.15553)
+
 This repository contains the official PyTorch implementation of **Bootleg**, a self-supervised learning method that bridges generative (MAE) and predictive (I-JEPA) paradigms by predicting representations from multiple hidden layers of a teacher network.
 
 ## Method
@@ -167,11 +169,15 @@ This codebase is an extended fork of the [official I-JEPA implementation](https:
 If you find this repository useful, please consider citing:
 
 ```bibtex
-@article{lowe2025bootleg,
-  title={Self-Distillation of Hidden Layers for Self-Supervised Representation Learning},
+@article{lowe2026bootleg,
+  title={Self-Distillation of Hidden Layers for Masked Self-Supervised Representation Learning},
   author={Lowe, Scott C. and Fuller, Anthony and Oore, Sageev and Shelhamer, Evan and Taylor, Graham W.},
-  journal={arXiv preprint},
-  year={2025}
+  journal={arXiv preprint arXiv:2603.15553},
+  year={2026},
+  eprint={2603.15553},
+  archivePrefix={arXiv},
+  primaryClass={cs.CV},
+  doi={10.48550/arxiv.2603.15553}
 }
 ```
 
