@@ -1,4 +1,4 @@
-# Bootleg: Self-Distillation of Hidden Layers for Self-Supervised Learning
+# Bootleg: Self-Distillation of Masked Hidden Layers for Self-Supervised Learning
 
 **Paper:** [Self-Distillation of Hidden Layers for Masked Self-Supervised Representation Learning](https://arxiv.org/abs/2603.15553) (arXiv:2603.15553)
 
